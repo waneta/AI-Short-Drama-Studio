@@ -1,5 +1,5 @@
 import { generationRecord } from './generationRecord'
-import { isNativeH3VideoProfile } from './nativeH3VideoSettings'
+import { isNativeH3VideoProfile, isH3WritingProfile } from './nativeH3VideoSettings'
 import type { GenerationRecord } from '@/types'
 /**
  * AI 视频生成（AutoDL.art ComfyUI 工作流 API）
@@ -21,7 +21,7 @@ import { comfyPromptGenerate, httpCustomMediaGenerate, isApimartHost, resolveVid
 import { apimartGenerateVideo, isApimartEndpoint } from './apimart'
 import { autodlVideoProfileId, getVideoConfig, getVideoPromptStyle, getTtsConfig } from './runtime'
 import { generateMockVideo } from './mock'
-import { composeH3VideoPrompt, ensureFl2vaLead, isRef2VA, type H3ImageSlot } from './h3Prompt'
+import { composeH3VideoPrompt, buildH3ImageSlots, type H3ImageSlot } from './h3Prompt'
 import {
   VIDEO_AUTODL_ROOT,
   VIDEO_DEFAULT_WORKFLOW_ID,
@@ -38,7 +38,7 @@ import type { VideoPromptStyle } from '@/utils/shotPrompt'
 import { blobFromPath, desktop, isDesktop } from '@/services/desktop'
 import { isLandscapeAspect } from '@/utils/aspect'
 import { toDigitalHumanWav } from '@/services/ffmpeg'
-import { videoPromptWithSpeechPolicy, limitVideoSpeechPrompt, speechPolicyIssue, type VideoSpeechPolicy } from './videoSpeechPolicy'
+import { videoPromptWithSpeechPolicy, speechPolicyIssue, type VideoSpeechPolicy } from './videoSpeechPolicy'
 import { normalizeZealmanBaseUrl, zealmanWorkflowById } from './zealman'
 import { compileVideoReferenceTokens, type VideoReferenceBinding } from './videoReferenceTokens'
 import { resolveImageReferenceMentions } from './imageReferenceMentions'
@@ -51,10 +51,10 @@ export interface VideoGenInput {
   /** 其余参考图，按角色设计图 → 场景图 → 故事看板的顺序 */
   referenceImages?: Blob[]
   /**
-   * 发给出视频接口的提示词。promptAsIs 为真时不套H3模板；显式TTS人声控制仍会追加。
+   * 节点原稿。H3 编译为对应模式的字段，其他模型沿用接入自身的格式。
    */
   prompt: string
-  /** 不套 H3 模板；转换 @ 引用，另执行显式的TTS人声方案 */
+  /** 兼容旧节点的原稿标记。H3 按实际素材用途编译提交副本。 */
   promptAsIs?: boolean
   /** Explicit shot TTS plan: request no speech while keeping the returned source audio intact. */
   suppressSpeech?: boolean
@@ -376,7 +376,7 @@ export async function autodlRequest(
   if (isDesktop()) {
     const api = desktop()
     if (typeof api.autodlFetch !== 'function') {
-      throw new Error('请完全退出并重启剧流 Studio（桌面端需要新的 AutoDL 通道）')
+      throw new Error('请完全退出并重启Mesa Studio（桌面端需要新的 AutoDL 通道）')
     }
     const headers = init.headers || {}
     const res = await api.autodlFetch({
@@ -441,7 +441,7 @@ async function dashscopeRequest(
   if (isDesktop()) {
     const api = desktop()
     if (typeof api.dashscopeFetch !== 'function') {
-      throw new Error('请完全退出并重启剧流 Studio（桌面端需要新的百炼通道）')
+      throw new Error('请完全退出并重启Mesa Studio（桌面端需要新的百炼通道）')
     }
     const res = await api.dashscopeFetch({
       url,
@@ -702,10 +702,10 @@ async function realWorkflowVideo(
     onProgress?.(`视频时长 clamp 到 ${targetDuration} 秒（接口限制 ${MIN_DUR}-${MAX_DUR}s）`)
   }
 
-  let finalPrompt = isAudioSync ? (input.prompt || input.voiceover || '数字人口播').trim() : buildPrompt(input)
+  const finalPrompt = isAudioSync ? (input.prompt || input.voiceover || '数字人口播').trim()
+    : buildPrompt({ ...input, duration: targetDuration }, true)
   if (finalPrompt.length > 10000) {
-    finalPrompt = limitVideoSpeechPrompt(finalPrompt, inputSpeechPolicy(input))
-    onProgress?.('提示词超过 10000 字，已截断')
+    throw Error('H3 提示词超过接口的 10000 字限制，请缩短这一段后再生成。')
   }
 
   const resolution = autodlResolution(input)
@@ -1079,20 +1079,15 @@ export function composeVideoPrompt(input: VideoGenInput): string {
   return buildPrompt(input)
 }
 
-function inferH3Mode(input: VideoGenInput): 'I2VA' | 'T2VA' | 'R2VA' {
+function inferH3Mode(input: VideoGenInput): NonNullable<import('./h3Prompt').H3PromptInput['mode']> {
+  if (input.h3GenMode === 'fl2va' || input.videoGenerationMode === 'first-last') return 'FL2VA'
+  if (input.videoGenerationMode === 'image') return 'I2VA'
+  if (input.videoGenerationMode === 'text') return 'T2VA'
+  if (input.h3GenMode === 'reference' || ['reference','omni'].includes(input.videoGenerationMode || '')) return 'R2VA'
   if (input.mode) return input.mode
-  if (
-    isRef2VA({
-      prompt: input.prompt,
-      duration: input.duration,
-      imageSlots: input.imageSlots,
-      imageAssignments: input.imageAssignments
-    })
-  ) {
-    return 'R2VA'
-  }
-  if (input.imageBlob || input.referenceImages?.length) return 'I2VA'
-  return 'T2VA'
+  if (input.lastFrameBlob) return input.imageBlob ? 'FL2VA' : 'L2VA'
+  if (input.referenceImages?.length || input.imageSlots?.length || input.imageAssignments?.length) return 'R2VA'
+  return input.imageBlob ? 'I2VA' : 'T2VA'
 }
 
 function inputSpeechPolicy(input: VideoGenInput): VideoSpeechPolicy | boolean | undefined {
@@ -1100,7 +1095,7 @@ function inputSpeechPolicy(input: VideoGenInput): VideoSpeechPolicy | boolean | 
   return input.shotAudioMode ? { mode: input.shotAudioMode, speech: input.voiceover } : input.suppressSpeech === true ? true : undefined
 }
 
-function buildPrompt(input: VideoGenInput, nativeH3 = input.videoModel !== 'wan-prime'): string {
+function buildPrompt(input: VideoGenInput, nativeH3 = input.videoModel !== 'wan-prime' && isH3WritingProfile(videoConfig(input))): string {
   const count = input.h3GenMode === 'fl2va'
     ? Number(Boolean(input.imageBlob)) + Number(Boolean(input.lastFrameBlob))
     : Number(Boolean(input.imageBlob)) + (input.audioSync ? 0 : input.referenceImages?.length || 0)
@@ -1111,39 +1106,18 @@ function buildPrompt(input: VideoGenInput, nativeH3 = input.videoModel !== 'wan-
   ]
   // Keep user prose intact; compile references and apply only explicitly requested speech policy.
   const resolveMentions = (prompt: string) => resolveImageReferenceMentions(compileVideoReferenceTokens(prompt, bindings, nativeH3), count, nativeH3 ? 'h3' : false)
-  if (input.promptAsIs) return videoPromptWithSpeechPolicy(resolveMentions(input.prompt), inputSpeechPolicy(input))
-  const raw = resolveMentions(
-    input.videoModel === 'wan-prime'
-      ? input.prompt
-      : composeH3VideoPrompt({
-          prompt: input.prompt,
-          aesthetic: input.aesthetic,
-          audioDescription: input.audioDescription,
-          voiceover: input.voiceover,
-          voiceMode: input.voiceMode,
-          speakerHint: input.speakerHint,
-          speakerVoice: input.speakerVoice,
-          speakerName: input.speakerName,
-          sceneName: input.sceneName,
-          sceneDescription: input.sceneDescription,
-          sceneLighting: input.sceneLighting,
-          sceneAnchor: input.sceneAnchor,
-          shotTitle: input.shotTitle,
-          imageAssignments: input.imageAssignments,
-          imageSlots: input.imageSlots,
-          onScreenNames: input.onScreenNames,
-          duration: input.duration,
-          width: input.width,
-          height: input.height,
-          aspectRatio: input.aspectRatio,
-          cameraMovement: input.cameraMovement,
-          mode: inferH3Mode(input),
-          promptStyle: input.promptStyle ?? getVideoPromptStyle()
-        }))
-  if (input.h3GenMode === 'fl2va' && input.videoModel !== 'wan-prime') {
-    return videoPromptWithSpeechPolicy(ensureFl2vaLead(raw, input.duration), inputSpeechPolicy(input))
-  }
-  return videoPromptWithSpeechPolicy(raw, inputSpeechPolicy(input))
+  const source = resolveMentions(input.prompt)
+  const policy = inputSpeechPolicy(input)
+  if (!nativeH3 || input.audioSync || !source.trim()) return videoPromptWithSpeechPolicy(source, policy)
+  const mode = inferH3Mode(input)
+  const imageSlots = input.imageSlots?.length || input.imageAssignments?.length ? input.imageSlots
+    : buildH3ImageSlots(Array.from({length:count}, () => ({kind:'extra'})))
+  const voiceMode: VideoGenInput['voiceMode'] = policy === true || (policy && (policy.mode === 'none' || policy.mode === 'tts')) ? 'none'
+    : policy && policy.mode === 'h3-voiceover' ? 'voiceover' : policy && policy.mode === 'h3-dialogue' ? 'dialogue' : input.voiceMode
+  const h3 = { ...input, prompt: source, voiceMode, mode, imageSlots,
+    audioReferenceCount: bindings.filter(binding => binding.kind === 'audio').length }
+  return composeH3VideoPrompt(h3)
+
 }
 
 async function realApimartVideo(
@@ -1154,7 +1128,7 @@ async function realApimartVideo(
   if (!cfg.apiKey) {
     throw new Error('[video] 这条 APIMart 视频接入还没有自己的 API Key。不会使用 AutoDL 令牌。')
   }
-  const prompt = videoPromptWithSpeechPolicy(input.prompt, inputSpeechPolicy(input)).trim()
+  const prompt = isH3WritingProfile(cfg) ? buildPrompt(input, true) : videoPromptWithSpeechPolicy(input.prompt, inputSpeechPolicy(input)).trim()
   if (!prompt) throw new Error('[video] 请填写视频内容描述')
   const images: Blob[] = []
   if (input.imageBlob) images.push(input.imageBlob)
@@ -1190,7 +1164,7 @@ async function realHttpCustomVideo(
   if (isApimartHost(cfg.baseUrl) && !modelName) {
     throw new Error('[video] APIMart 需要在这条视频接入的工作流 ID 里填写模型名，例如 MiniMax-H3。')
   }
-  const prompt = buildPrompt(input)
+  const prompt = buildPrompt(input, isH3WritingProfile(cfg))
   onProgress?.('自定义 HTTP 出视频…')
   const images: string[] = []
   if (input.imageBlob) images.push(await blobToDataUrl(input.imageBlob))
@@ -1246,8 +1220,9 @@ async function realZealmanVideo(
   onProgress?.(`准备 Zealman ${workflow.mode === 'fl2va' ? '首尾帧' : '多图参考'}工作流…`)
   const images: string[] = []
   for (const blob of blobs) images.push(await blobToVideoImageDataUrl(blob))
-  const prompt = buildPrompt(input).slice(0, 10000)
   const duration = Math.max(1, Math.min(workflow.maxDuration, Math.round(input.duration) || 5))
+  const prompt = buildPrompt({ ...input, duration, h3GenMode: workflow.mode === 'fl2va' ? 'fl2va' : 'reference' }, true)
+  if (prompt.length > 10000) throw Error('H3 提示词超过接口的 10000 字限制，请缩短这一段后再生成。')
   const width = Math.max(256, Math.round(input.width) || 864)
   const height = Math.max(256, Math.round(input.height) || 480)
   const inputValues: Record<string, string | number> = {
@@ -1464,7 +1439,7 @@ export async function generateVideo(input: VideoGenInput, onProgress?: (msg: str
   if (input.videoModel === 'h3-v5' && !id) throw new Error('内置H3 v5需要配置AutoDL接入，请先配置或选择具体视频接入。')
   const cfg: ReturnType<typeof getVideoConfig> = JSON.parse(JSON.stringify(getVideoConfig(id)))
   if (input.videoModel === 'h3-v5' && cfg.provider !== 'autodl' && !/autodl\.art/i.test(cfg.baseUrl)) throw new Error('内置H3 v5不能使用当前接入，请选择AutoDL模型接入。')
-  const workflow = autodlWorkflowForProfile(cfg)
+  const workflow = input.videoModel === 'wan-prime' ? undefined : autodlWorkflowForProfile(cfg)
   if (workflow && input.videoGenerationMode && input.videoGenerationMode !== (workflow.mode === 'audio-sync' ? 'audio-sync' : workflow.mode === 'fl2va' ? 'first-last' : workflow.maxAudios ? 'omni' : 'reference')) throw new Error(`[AutoDL] ${workflow.name}不支持当前生成模式，请重新选择。`)
   if (workflow?.mode === 'audio-sync' && (input.referenceAudioBlobs?.length || (input.referenceAudioBlob ? 1 : 0)) > 1) throw new Error('[AutoDL] 数字人口播仅支持一段驱动音频')
   const request = { ...input, ...(workflow ? { videoModel: 'h3' as const, videoResolution: autodlVideoResolution(input.videoResolution, workflow),

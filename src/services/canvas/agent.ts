@@ -1,5 +1,7 @@
-import { callLLM, getAIMode } from '@/services/ai/client'
-import { skillContextForAgent } from '@/skills'
+import { validateToolAction } from './toolRegistry'
+import { canvasHint, forbidsMedia } from './canvasOperations'
+import { callLLM, getAIMode, type LLMRequest } from '@/services/ai/client'
+import { explicitSkillPrompt, skillContextForAgent, type Skill } from '@/skills'
 import { useProjectStore } from '@/stores'
 import type { Project } from '@/types'
 import { needsShotFrames, shotsMissingKeyframe, shotsMissingStoryboard } from '@/utils/videoStill'
@@ -49,8 +51,9 @@ export interface AgentToolResult {
 }
 
 export interface AgentEvent {
-  kind?: 'log' | 'step' | 'focus' | 'think' | 'intent' | 'plan'
+  kind?: 'log' | 'step' | 'focus' | 'think' | 'intent' | 'plan' | 'text'
   label: string
+  detail?: string
   step?: string
   status?: 'running' | 'done' | 'fail'
   nodeId?: string
@@ -63,6 +66,8 @@ export type AgentProgress = (ev: AgentEvent) => void
 const MAX_ACTIONS_PER_TURN = 12
 
 export interface AgentTurnResult {
+  taskId?: string
+  tokenUsage?: { input:number; output:number }
   reply: string
   results: AgentToolResult[]
   chips: { label: string; text: string }[]
@@ -73,17 +78,19 @@ export interface AgentRunOptions {
   /** 已废弃：合并后不再按模式分叉，路线由意图与画布状态决定 */
   mode?: 'drama' | 'freeform'
   /** 当前在画布上选中的自由生成节点 */
+  selectedNodeIds?: string[]
   selectedNodeId?: string
   /** Explicit batch from the director composer; only optimize these prompts. */
   promptNodeIds?: string[]
   /** 用户在对话框附加的本地文件（文本内容已读入） */
   attachments?: AgentAttachment[]
+  skills?: readonly Skill[]
 }
 
-export const TOOLS_HINT = `你是剧流 Studio 画布上的现场助理。一边干活一边告诉用户画布上发生了什么。
+export const TOOLS_HINT = `你是Mesa Studio 画布上的现场助理。一边干活一边告诉用户画布上发生了什么。
 
 硬性规则：
-1. 只输出 JSON：{ "say": "给用户看的话", "actions": [ ... ], "done": false }。actions 是“下一小批”真实画布操作，不是一次性的建议清单；工具执行后你会重新看到最新画布并继续判断。确认用户目标已经落到画布上时返回 done=true、actions=[]。
+1. 画布任务优先查节点与端口，再执行 canvas_edit。提到“分镜图”也可能只要操作节点。“各接一个视频”使用 prepareVideos。只输出 JSON：{ "say": "给用户看的话", "actions": [ ... ], "done": false }。actions 是“下一小批”真实画布操作，不是一次性的建议清单；工具执行后你会重新看到最新画布并继续判断。确认用户目标已经落到画布上时返回 done=true、actions=[]。
 1b. 你的本职是「动手帮忙」：操作画布（建/连/改/删/重跑节点、整理排布）、检查并修复错误、写专业剧本与分镜。默认直接动手把它做完，只在会烧掉大量额度或不可逆的批量生成上才先跟用户确认。没把握的地方宁可问清楚再动，但不要因为怕动画布而只给建议。
 2. 需求含糊（「帮我做」「开始」这类）时 actions 必须是空数组，say 里主动问主题、时长、只要剧本还是全流程。
 3. 剧本严格两步、默认不同轮：generate_play 只写完整 Markdown 剧本。写剧本、改编、续写必须按 ai-short-film-screenwriter 的故事引擎、改编硬约束、节拍、AI 制作约束和逐场规则来；成稿前自检。必须含一句话故事、对抗引擎、完整梗概、人物小传（主角/对手/关键亲人，含欲望恐惧弧光）、环境与场景、每场场次任务、分场动作和对白；禁止口播/画面/时长四格表；禁止把传说压成高潮切片；禁止默片，相认/唤名/对峙/问答必须有出镜对白往来；不创建人物/场景/分镜节点。用户再说「继续 / 提炼节点」才 extract_cast。禁止同一轮既 generate_play 又 extract_cast，除非用户说了「全流程」。
@@ -101,8 +108,13 @@ export const TOOLS_HINT = `你是剧流 Studio 画布上的现场助理。一边
 10. 用户说「给某个节点 / 给选中的节点加一个图片或视频节点」「接上」「连起来」这类派生/接续需求，create_image_node / create_video_node 必须带 sourceNodeId（没点名就填「用户当前选中的节点」的 id），工具会把它放在上游节点右边并自动连线、把上游产出作为参考图传给下游；已有两个节点要连起来用 connect_nodes。禁止只创建不连线。
 
 可用工具：
+${canvasHint}
+查询选区的完整 action 示例：{"tool":"canvas_query","operation":"findCanvasNodes","args":{"selectedOnly":true}}。
+给选区里的每张图接一个 5 秒视频节点的 action 示例：{"tool":"canvas_edit","operation":"prepareVideos","args":{"duration":5,"arrange":true}}。按本轮任务填写 operation 和 args，时长使用用户指定的值。
 { "tool": "seed_script", "text": "用户这几轮的故事原文，必须完整" }
-{ "tool": "generate_play", "text": "可选，与 seed_script 相同的故事原文" }
+{ "tool": "save_play", "text": "已经写好并经用户确认的完整 Markdown 剧本原文，不能填要求或梗概；直接保存，不调用模型" }
+{ "tool": "generate_play", "text": "尚无完整稿时才填写创作要求并生成；generate_storyboard 是旧别名，也会重写剧本" }
+保存规则：对话中已有完整稿、用户选择「写进项目/保存定稿」时，用 save_play 原文落盘，不再 seed_script 或 generate_play。禁止把源材料/摘要冒充定稿。用户同时要求分镜时，保存后用 extract_cast 的 subjects、scenes、shots 依次提炼，不能用 generate_storyboard 生成分镜。模型长度超限、过载或超时会停止本轮，请保留已有成果。
 { "tool": "continue_play", "text": "续写方向，可选。例如再写两场、写父亲回家之后" }
 { "tool": "extract_cast" }
 { "tool": "extract_cast", "extractStage": "subjects|scenes|shots" }
@@ -127,12 +139,15 @@ export const TOOLS_HINT = `你是剧流 Studio 画布上的现场助理。一边
 { "tool": "create_image_node", "text": "完整出图提示词", "sourceNodeId": "可选，上游节点 id；填了会把新节点放在该节点右边并自动连线" }
 { "tool": "create_video_node", "text": "完整动态导演提示词", "duration": 8, "sourceNodeId": "可选，上游节点 id；「给某个节点加个视频节点」时必填" }
 { "tool": "connect_nodes", "sourceNodeId": "上游节点 id", "targetNodeId": "下游节点 id" }
-{ "tool": "delete_node", "nodeId": "要删的自由图片/视频节点 id" }
+{ "tool": "delete_node", "nodeId": "要删的空闲角色/道具/场景/分镜或自由节点 id" }
 { "tool": "arrange_canvas" }
 { "tool": "check_project" }
-{ "tool": "update_node", "nodeId": "imageGen_xxx 或 videoGen_xxx", "text": "新的完整提示词", "nodeLabel": "新的节点名，可选", "duration": 8 }
+{ "tool": "set_node_prompt", "nodeId": "从 getNodeTools 返回的节点ID", "text": "实际要写入的提示词或口播文案；首尾帧另传 frame 为 start 或 end" }
+{ "tool": "update_node", "nodeId": "imageGen_xxx 或 videoGen_xxx", "text": "新的完整提示词", "nodeLabel": "新的节点名，可选", "videoProfileName": "可选，用户指定的已配置视频接入名称", "duration": 8 }
+{ "tool": "update_node", "nodeId": "角色、道具或场景的实际节点ID", "imageProfileName": "已配置的图片接入名称，可选", "imageModel": "图片模型名" }
+{ "tool": "update_node", "nodeId": "自由视频或分镜视频的实际节点ID", "videoProfileName": "已配置接入名，或改用 videoModel 指定 h3、h3-v5、wan-prime", "duration": 5 }
 { "tool": "run_node", "nodeId": "画布上下文中的节点 id" }
-{ "tool": "optimize_node_prompt", "nodeId": "imageGen_xxx 或 videoGen_xxx", "text": "优化方向，可选，例如：更有画面感、写清动作表情" }
+{ "tool": "optimize_node_prompt", "nodeId": "imageGen_xxx、videoGen_xxx 或 shotVideo:镜头ID", "text": "优化方向，可选，例如：更有画面感、写清动作表情" }
 { "tool": "remember", "text": "要长期记住的用户偏好或事实（用户说「记住/以后都」时必用）" }
 { "tool": "forget", "text": "要忘掉的记忆关键词" }
 
@@ -141,18 +156,32 @@ export const TOOLS_HINT = `你是剧流 Studio 画布上的现场助理。一边
 10. 用户说「记住…/以后都…」→ 用 remember；说「忘掉…」→ 用 forget。这类操作不需要其他动作。`
 
 function parseAgentJson(text: string): { say: string; actions: any[]; done: boolean } {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start < 0 || end <= start) return { say: text.slice(0, 400), actions: [], done: true }
+  // Some compatible providers wrap a valid JSON object in a Markdown fence.
+  const json = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+  const plan = JSON.parse(json)
+  if (!plan || !Array.isArray(plan.actions)) throw new Error('计划的 actions 必须是数组')
+  if (plan.done === true && plan.actions.length) throw new Error('还有待执行动作时 done 必须为 false')
+  for (const action of plan.actions) validateToolAction(action)
+  return { say: typeof plan.say === 'string' ? plan.say : '', actions: plan.actions, done: plan.done === true }
+}
+
+async function requestAgentPlan(request: LLMRequest) {
+  const response = await callLLM(request)
   try {
-    const obj = JSON.parse(text.slice(start, end + 1))
-    return {
-      say: String(obj.say || '好的'),
-      actions: Array.isArray(obj.actions) ? obj.actions : [],
-      done: obj.done === true
-    }
-  } catch {
-    return { say: text.slice(0, 400), actions: [], done: true }
+    return parseAgentJson(response.content)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    const corrected = await callLLM({
+      ...request,
+      messages: [
+        ...request.messages,
+        { role: 'assistant', content: response.content },
+        { role: 'user', content: `本批画布动作尚未执行。请修正动作格式并返回完整计划，保留原任务、选区和限制。校验错误：${reason}。每个画布动作都要有顶层 tool、operation 和对象 args。` }
+      ]
+    })
+    const retry = parseAgentJson(corrected.content)
+    if (!retry.actions.length) throw new Error('助手未能修正画布操作，本批未执行。')
+    return retry
   }
 }
 
@@ -237,17 +266,22 @@ export async function runAgentTurn(
   }
 
   const p0 = project.current
+  const selection = options.selectedNodeIds || (options.selectedNodeId ? [options.selectedNodeId] : [])
 
   // ── 意图识别：先判断这句话想干什么，再决定走哪条路 ──
   // 附件 / 消息里的本地文件路径 → 读成材料块。材料只拼给模型看，不参与意图分类。
   const baseText = userText
+  const skillPrompt = explicitSkillPrompt(options.skills)
   const material = await buildMaterialBlock(userText, options.attachments, (label) =>
     onEvent({ kind: 'log', label })
   )
   if (material) userText = `${material}\n\n${userText}`
   const hasPipeline = hasPipelineData(p0)
   // 意图分类全部由 LLM 完成（正式模式）；演示模式退回 detectIntent 规则兜底
-  const intent: AgentIntent = options.promptNodeIds?.length
+  const canvasRequest = /(?:画布|选中|节点|连线|断线|接线|框选)/.test(baseText) && /(?:接|连|移|排|断|整理|查看|查找|上游|下游|列出|定位|重命名|改名|添加|新建|选择|配一个)/.test(baseText) && !/(?:怎么|如何|能否|能不能|吗[？?]?$)/.test(baseText)
+  const intent: AgentIntent = canvasRequest && !options.promptNodeIds?.length
+    ? {kind: 'edit_canvas', label: '操作画布', needsTools: true, confidence: 'high'}
+    : options.promptNodeIds?.length
     ? { kind: 'prompt_polish', label: '批量优化提示词', needsTools: true, confidence: 'high' }
     : await detectIntentSmart(
     baseText,
@@ -278,7 +312,7 @@ export async function runAgentTurn(
   }
 
   // 合并模式：不再按项目模式分叉，而是按「这句话 + 画布当前状态」决定走节点路径还是流水线路径
-  const nodePath = resolveNodePath(intent, p0, baseText)
+  const nodePath = canvasRequest || resolveNodePath(intent, p0, baseText)
   // 只在「这句话明确是单个节点需求」时才收紧工具集；意图含糊时不硬拦，避免模型想做却被静默过滤掉
   const restrictToNodes =
     !hasPipeline && (intent.kind === 'create_asset' || intent.kind === 'prompt_polish')
@@ -311,7 +345,7 @@ export async function runAgentTurn(
   }
   // 进度查询 / 质检：确定性汇总，不消耗模型调用。
   // 但带着附件问「状态」时，多半是在问材料本身，交给模型结合材料回答。
-  if (intent.kind === 'status' && material) {
+  if (intent.kind === 'status' && (material || skillPrompt)) {
     return answerQuestion(userText, history, p0, onEvent, options)
   }
   if (intent.kind === 'status') {
@@ -324,7 +358,7 @@ export async function runAgentTurn(
   }
   // 选中节点的提示词优化：快路径，不等规划
   if (intent.kind === 'prompt_polish' || options.promptNodeIds?.length) {
-    const batchIds = [...new Set(options.promptNodeIds || [])].filter(id => p0.canvas?.nodes.some(n => n.id === id && ['imageGen', 'videoGen'].includes(n.type)))
+    const batchIds = [...new Set(options.promptNodeIds || [])].filter(id => p0.canvas?.nodes.some(n => n.id === id && ['imageGen', 'videoGen', 'shotVideo'].includes(n.type)))
     const nodeId = batchIds[0] || options.selectedNodeId || findGenNodeInText(p0, baseText)
     if (nodeId) {
       const nodeIds = batchIds.length ? batchIds : [nodeId]
@@ -335,9 +369,11 @@ export async function runAgentTurn(
       onEvent({ kind: 'plan', label: `计划 ${nodeIds.length} 步：优化节点提示词`, plan: buildPlanFromActions(plan0.actions as any, intent.label) })
       onEvent({ kind: 'log', label: '开始在画布上干活' })
       const loop0 = await runAgentLoop(plan0.actions, {
-        request: userText,
+        request: baseText, selection, projectId: p0.id,
         autonomy: options.autonomy ?? getAgentState().autonomy,
         signal: options.signal,
+        skillPrompt,
+        skills: options.skills,
         onEvent
       })
       const r0 = loop0.results
@@ -380,12 +416,16 @@ export async function runAgentTurn(
     return { reply: clarifyMessage(p0), results: [], chips: clarifyChips(p0) }
   }
 
-  const skillPack = skillContextForAgent(skillSelectContext(baseText))
+  const skillPack = skillContextForAgent(skillSelectContext(baseText), options.skills)
   const wantQa = skillPack.selected.some((s) => s.id === 'qa-verify')
 
   let plan: { say: string; actions: any[]; done?: boolean }
 
-  if (isContinueRequest(baseText) && !wantAll(baseText)) {
+  if (getAIMode() !== 'real' && canvasRequest && /(?:各|分别|每).{0,12}视频节点/.test(baseText) && selection.length && forbidsMedia(baseText)) {
+    const seconds = baseText.match(/(\d+)\s*秒/)
+    if (!seconds) return {reply:'要设置几秒的视频节点？',results:[],chips:[]}
+    plan = { say: '已准备下游视频节点。', actions:[{tool:'canvas_edit',operation:'prepareVideos',args:{duration:Number(seconds[1]),arrange:/排|整理/.test(baseText)}}] }
+  } else if (isContinueRequest(baseText) && !wantAll(baseText)) {
     plan = continuePlan(p0)
   } else if (getAIMode() === 'real' && !isContinueRequest(baseText)) {
     onEvent({ kind: 'think', label: '在想怎么做…' })
@@ -394,7 +434,7 @@ export async function runAgentTurn(
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .slice(-8)
       .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
-    const resp = await callLLM({
+    plan = await requestAgentPlan({
       messages: [
         {
           role: 'system',
@@ -402,7 +442,7 @@ export async function runAgentTurn(
         },
         {
           role: 'user',
-          content: `当前项目上下文（按本轮需求摘录的摘要，明细不全；工具执行时读的是实时数据，需要更多信息就用工具查）：\n${projectContextPrompt(baseText)}\n\n上面是状态。下面对话里最后一句才是本轮任务。若用户在讲一个和当前剧本无关的新故事，不要沿用旧剧本。需求含糊就提问，不要瞎做。只修改用户点名的范围。${options.selectedNodeId ? `\n用户当前选中的节点：${options.selectedNodeId}（没点名其他节点时默认操作它）` : ''}${material ? `\n\n${material}\n\n上面这些是用户本轮附上的材料（附件 / 本地文件），优先直接使用，不要要求用户重新粘贴。` : ''}`
+          content: `当前项目上下文（按本轮需求摘录的摘要，明细不全；工具执行时读的是实时数据，需要更多信息就用工具查）：\n${projectContextPrompt(baseText)}\n\n上面是状态。发送时选区：${JSON.stringify(selection)}。本轮任务：${baseText}。历史对话只作参考。若用户在讲一个和当前剧本无关的新故事，不要沿用旧剧本。需求含糊就提问，不要瞎做。只修改用户点名的范围。${options.selectedNodeId ? `\n用户当前选中的节点：${options.selectedNodeId}（没点名其他节点时默认操作它）` : ''}${material ? `\n\n${material}\n\n上面这些是用户本轮附上的材料（附件 / 本地文件），优先直接使用，不要要求用户重新粘贴。` : ''}`
         },
         ...chat
       ],
@@ -412,7 +452,6 @@ export async function runAgentTurn(
       signal: options.signal,
       timeoutMs: 120_000
     })
-    plan = parseAgentJson(resp.content)
     plan.actions = gateModeActions(
       applyPlayGate(
         dedupeActions(alignNewStoryActions(sanitizeActions(plan.actions, baseText), baseText, history)),
@@ -475,17 +514,19 @@ export async function runAgentTurn(
   onEvent({ kind: 'log', label: '开始在画布上干活' })
   const autonomy = options.autonomy ?? getAgentState().autonomy
   const loop = await runAgentLoop(plan.actions.slice(0, MAX_ACTIONS_PER_TURN), {
-    request: userText,
+    request: baseText, selection, projectId: p0.id,
     autonomy,
     signal: options.signal,
+    skillPrompt,
+    skills: options.skills,
     onEvent,
     replan: getAIMode() === 'real'
       ? async ({ error, completed, remaining, attempt }) => {
-          const response = await callLLM({
+          const repaired = await requestAgentPlan({
             messages: [
               {
                 role: 'system',
-                content: `${TOOLS_HINT}\n\n你正在做失败恢复。只输出 JSON。先根据错误、已完成步骤和最新项目状态判断根因属于：缺少上游产物、输入不合法、产物验收失败、临时服务错误，还是鉴权/额度/用户权限问题。\n- 缺上游：先补最小依赖，再让原目标继续。\n- 输入或产物质量问题：只修改有问题的局部节点，再重试目标。\n- 临时服务错误：允许一次同目标重试。\n- 鉴权、额度、内容安全或必须由用户决定的问题：actions 返回空，不得绕过。\n不要重复已经成功的工具，不要扩大用户授权范围，不要重做无关产物。最多给 4 个修复 actions；AgentLoop 会在修复动作后自动重新验收原目标。`
+                content: `${TOOLS_HINT}\n\n${skillPrompt}\n\n你正在做失败恢复。只输出 JSON。先根据错误、已完成步骤和最新项目状态判断根因属于：缺少上游产物、输入不合法、产物验收失败、临时服务错误，还是鉴权/额度/用户权限问题。\n- 缺上游：先补最小依赖，再让原目标继续。\n- 输入或产物质量问题：只修改有问题的局部节点，再重试目标。\n- 临时服务错误：允许一次同目标重试。\n- 鉴权、额度、内容安全或必须由用户决定的问题：actions 返回空，不得绕过。\n不要重复已经成功的工具，不要扩大用户授权范围，不要重做无关产物。最多给 4 个修复 actions；AgentLoop 会在修复动作后自动重新验收原目标。`
               },
               {
                 role: 'user',
@@ -498,20 +539,19 @@ export async function runAgentTurn(
             signal: options.signal,
             timeoutMs: 90_000
           })
-          const repaired = parseAgentJson(response.content)
           return applyPlayGate(
             dedupeActions(alignNewStoryActions(sanitizeActions(repaired.actions, baseText), baseText, history)),
             baseText
           ).slice(0, 4)
         }
       : undefined,
-    continue: getAIMode() === 'real' && autonomy !== 'assist'
+    continue: getAIMode() === 'real' && (autonomy !== 'assist' || plan.actions.some(a => a.tool === 'canvas_query'))
       ? async ({ completed, results: observedResults, round }) => {
-          const response = await callLLM({
+          const next = await requestAgentPlan({
             messages: [
               {
                 role: 'system',
-                content: `${TOOLS_HINT}\n\n你现在处于同一个任务的第 ${round} 次观察。工具已经真实执行，项目状态已经改变。请对照原始任务逐项验收：\n- 需要写/改提示词：确认目标分镜字段已经具体、可拍、动态，不是静态模板。\n- 需要出图/视频：确认对应资产字段已经存在；如果提示词刚改导致旧资产失效，再生成一次。\n- 需要操控节点：使用 focus_node、run_node、sync_canvas 或对应的精确生成工具。\n- 目标已经完成：done=true 且 actions=[]，say 简洁报告实际完成内容。\n- 仍缺一步：done=false，只给下一小批必要动作。\n禁止重复已成功且未被后续修改失效的工具，禁止扩大原始请求范围，禁止把“建议用户自己点”冒充完成。`
+                content: `${TOOLS_HINT}\n\n${skillPrompt}\n\n你现在处于同一个任务的第 ${round} 次观察。工具已经真实执行，项目状态已经改变。请对照原始任务逐项验收：\n- 需要写/改提示词：确认目标分镜字段已经具体、可拍、动态，不是静态模板。\n- 需要出图/视频：确认本次结果版本回执和生成输入。adopted=false 是候选，原已采用资产仍保留；不要因旧输出仍存在而跳过用户要求的重做，也不要因候选未采用而重复生成。\n- 需要操控节点：使用 focus_node、run_node、sync_canvas 或对应的精确生成工具。\n- 目标已经完成：done=true 且 actions=[]，say 简洁报告实际完成内容。\n- 仍缺一步：done=false，只给下一小批必要动作。\n禁止重复已成功且未被后续修改失效的工具，禁止扩大原始请求范围，禁止把“建议用户自己点”冒充完成。`
               },
               {
                 role: 'user',
@@ -524,7 +564,6 @@ export async function runAgentTurn(
             signal: options.signal,
             timeoutMs: 120_000
           })
-          const next = parseAgentJson(response.content)
           const actions = applyPlayGate(
             dedupeActions(alignNewStoryActions(sanitizeActions(next.actions, baseText), baseText, history)),
             baseText
@@ -539,8 +578,8 @@ export async function runAgentTurn(
   })
   const results = loop.results
 
-  if (project.current) {
-    const alreadyOnCanvas = nodePath || results.some(
+  if (project.current?.id === p0.id) {
+    const alreadyOnCanvas = nodePath || results.some(r => r.tool === 'canvas_edit' || r.tool === 'canvas_query') || results.some(
       (r) => r.ok && (r.tool === 'extract_cast' || r.tool === 'generate_play' || r.tool === 'continue_play')
     )
     if (!alreadyOnCanvas) {
@@ -557,7 +596,7 @@ export async function runAgentTurn(
     const ok = results.filter((result) => result.ok).length
     const failed = [...results].reverse().find((result) => !result.ok)
     return {
-      reply: `已暂停，没有继续污染下游。${ok ? `前面 ${ok} 步已保留。` : ''}\n失败位置：${TOOL_LABEL[failed?.tool || ''] || failed?.tool}\n原因：${failed?.detail || loop.error?.message}`,
+      reply: `本轮已暂停。${ok ? `前面 ${ok} 步已保留。` : ''}\n失败位置：${TOOL_LABEL[failed?.tool || ''] || (failed?.tool === 'agent' ? '后续步骤' : failed?.tool)}\n原因：${failed?.detail || loop.error?.message}`,
       results,
       chips: [
         { label: '重试失败步骤', text: `重试${TOOL_LABEL[failed?.tool || ''] || '失败步骤'}` },
@@ -624,7 +663,7 @@ function isDownstreamAction(a: any, p: Project | null | undefined): boolean {
   if (tool === 'run_node') {
     const node = (p?.canvas?.nodes ?? []).find((n) => n.id === a.nodeId)
     if (!node) return false
-    return node.type !== 'imageGen' && node.type !== 'videoGen'
+    return !['imageGen', 'videoGen', 'audioGen', 'prop'].includes(node.type)
   }
   return /^(generate_|extract_)/.test(tool)
 }
@@ -633,6 +672,7 @@ function isDownstreamAction(a: any, p: Project | null | undefined): boolean {
 function gateModeActions(actions: any[], restrictToNodes: boolean): any[] {
   if (!restrictToNodes) return actions
   const allowed = new Set([
+    'canvas_edit', 'canvas_query',
     'create_image_node',
     'create_video_node',
     'connect_nodes',
@@ -733,13 +773,14 @@ async function answerQuestion(
       messages: [
         {
           role: 'system',
-          content: `你是剧流 Studio（AI 短剧工作台）画布上的智能助手，精通 AI 短剧、AI 图片与视频制作流程、提示词写法。用户在创作过程中向你提问或求建议。
+          content: `你是Mesa Studio（AI 原生影视创作工作台）画布上的智能助手，精通 AI 短剧、AI 图片与视频制作流程、提示词写法。用户在创作过程中向你提问或求建议。
 要求：
 - 直接回答，不要假装执行了画布操作，不要输出 JSON。
 - 结合给出的项目状态${memoryText ? '、用户记忆' : ''}作答，答得具体，别泛泛而谈。
 - 口语化，可以分点，但别写成八股文。答完可以顺嘴提一个可行的下一步。
 - 用 Markdown 排版：要点用「- 」列表，关键结论用 **加粗**，提示词 / 示例用三个反引号围起来的代码块，超过三个要点就用小标题分段。
-- 正文控制在 500 字以内，能短就短。
+- 正文控制在 500 字以内，能短就短。历史消息中的技能指令只用于回顾。
+${explicitSkillPrompt(options.skills)}
 ${memoryText ? `\n${memoryText}` : ''}`
         },
         {
@@ -1063,6 +1104,7 @@ function alignNewStoryActions(
 }
 
 function sanitizeActions(actions: any[], userText: string): any[] {
+  actions = actions.map(a => a?.tool === 'nodeTools' ? validateToolAction(a) : a)
   const all = wantAll(userText)
   const t = userText
   // 只有「批量」动作（会一次性烧掉大量额度）才需要用户的话里有对应意图，
@@ -1092,7 +1134,7 @@ function sanitizeActions(actions: any[], userText: string): any[] {
 function dedupeActions(actions: any[]): any[] {
   const seen = new Set<string>()
   return actions.filter((a) => {
-    const key = `${a.tool}:${a.subjectId || ''}:${a.sceneId || ''}:${a.shotId || ''}:${a.nodeId || ''}`
+    const key = JSON.stringify(a)
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -1102,6 +1144,7 @@ function dedupeActions(actions: any[]): any[] {
 function applyPlayGate(actions: any[], userText: string): any[] {
   const all = wantAll(userText)
   const p = useProjectStore().current
+  if (actions.length && actions.every(a => ['canvas_query','canvas_edit'].includes(a.tool))) return actions
   if (all) {
     const out = [...actions]
     const hasBoard = out.some(

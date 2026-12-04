@@ -33,6 +33,19 @@ export function getLlmConfig() {
   }
 }
 
+// Bind shared chat material to the original provider and full endpoint without persisting its URL.
+export function chatEndpoint() {
+  const {baseUrl, provider, model} = getLlmConfig()
+  return JSON.stringify([provider || '', baseUrl, model])
+}
+
+export async function chatEndpointId() {
+  if (!globalThis.crypto?.subtle) return undefined
+  const data = new TextEncoder().encode(chatEndpoint())
+  const hash = await crypto.subtle.digest('SHA-256',data)
+  return Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,'0')).join('')
+}
+
 export function getVisionConfig() {
   const d = envDefaults().vision
   const s = pick()?.vision

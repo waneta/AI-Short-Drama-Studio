@@ -21,7 +21,20 @@ import { fileURLToPath } from 'node:url'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import https from 'node:https'
+import { PiAgentRuntime } from '../scripts/pi-agent/runtime'
+import { adoptLegacyAgent } from '../scripts/workspaces/agent'
+import { Serial } from '../scripts/workspaces/files'
+import { registerPiAgentIpc } from '../scripts/pi-agent/electron'
 import { closeAppDb, getDbPath, kvGet, kvSet, openAppDb } from './sqlite'
+
+// Keep the existing profile after the public product/package rename.
+// Electron installations may have used either the product name or package name.
+const legacyProfileNames = app.isPackaged ? ['剧流 Studio', 'ai-cut'] : ['ai-cut', '剧流 Studio']
+const legacyProfile = legacyProfileNames.map(name => path.join(app.getPath('appData'), name))
+  .find(directory => existsSync(directory))
+if (legacyProfile) app.setPath('userData', legacyProfile)
+
+let piAgentRuntime: PiAgentRuntime | undefined
 
 const mainDir = path.dirname(fileURLToPath(import.meta.url))
 
@@ -428,7 +441,7 @@ function createWindow() {
     height: 960,
     minWidth: 1100,
     minHeight: 720,
-    title: '剧流 Studio',
+    title: 'Mesa Studio',
     icon: resolveAppIcon(),
     backgroundColor: '#101012',
     frame: false,
@@ -475,6 +488,18 @@ app.whenReady().then(async () => {
   activeRoot = root
   await ensureDir(root)
   await openAppDb(root)
+  const agentMigration=new Serial()
+  piAgentRuntime = new PiAgentRuntime({ root: path.join(app.getPath('userData'), 'juliu-agent-private'), bundledTools: path.join(app.getAppPath(), 'build/tools'),resolveWorkspace:async input=>agentMigration.run(async()=>{
+    for(const entry of await fs.readdir(currentRoot(),{withFileTypes:true})){
+      if(!entry.isDirectory()||entry.name.startsWith('_'))continue
+      const dir=path.join(currentRoot(),entry.name)
+      let saved:any
+      try{saved=JSON.parse(await fs.readFile(path.join(dir,'project.json'),'utf8'))}catch(error:any){if(error.code==='ENOENT')continue;throw error}
+      if(saved.id===input.projectId){await adoptLegacyAgent(dir,path.join(app.getPath('userData'),'juliu-agent-private'),input.clientId,input.projectId);return dir}
+    }
+    throw Error('项目目录不存在，请先保存项目')
+  }) })
+  registerPiAgentIpc(ipcMain, piAgentRuntime)
 
   protocol.handle('aicut-app', appAssetResponse)
 
@@ -972,6 +997,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('before-quit', () => {
+  piAgentRuntime?.close()
   closeAppDb()
 })
 

@@ -21,10 +21,12 @@ export function videoNodeCapabilities(data: CanvasNode['data'], profile?: Partia
   let modes: VideoGenerationMode[] = [], maxImages = 9, min = 1, max = data.videoModel === 'h3-v5' ? 10 : 15
   let durations: number[] | undefined, ratios = [...RATIOS], audio = false, audioOutput = false, aspectControl = true, adaptiveAspect = false, durationControl = true, note = ''
   const reasons: Partial<Record<VideoGenerationMode, string>> = {}
-  const autodlWorkflow = autodlWorkflowForProfile(profile)
+  const autodlWorkflow = data.videoModel === 'wan-prime' ? undefined : autodlWorkflowForProfile(profile)
   const audioSync = autodlWorkflow?.mode === 'audio-sync'
   const native = !isAutodlProfile(profile) && data.videoModel !== 'wan-prime' && data.videoModel !== 'h3-v5' && isNativeH3VideoProfile(profile)
-  if (isAutodlProfile(profile)) {
+  if (data.videoModel === 'wan-prime') {
+    modes = ['image', 'reference']; maxImages = 10; min = 2; max = 30
+  } else if (isAutodlProfile(profile)) {
     if (autodlWorkflow) {
       modes = [audioSync ? 'audio-sync' : autodlWorkflow.mode === 'fl2va' ? 'first-last' : autodlWorkflow.maxAudios ? 'omni' : 'reference']
       maxImages = autodlWorkflow.maxImages; min = autodlWorkflow.minDuration; max = autodlWorkflow.maxDuration
@@ -32,8 +34,6 @@ export function videoNodeCapabilities(data: CanvasNode['data'], profile?: Partia
       note = audioSync ? '人物图＋一段驱动音频；时长按音频确定，短音频补至5秒，超过15秒截取前15秒。此工作流不读取提示词。'
         : `${autodlWorkflow.note}。音轨由云端工作流决定。`
     } else note = '当前AutoDL工作流尚未适配，请选择设置页提供的H3接入。'
-  } else if (data.videoModel === 'wan-prime') {
-    modes = ['image', 'reference']; maxImages = 10; min = 2; max = 30
   } else if (!profile) {
     note = '视频接入已删除或尚未配置，请重新选择模型。'
   } else if (native) {

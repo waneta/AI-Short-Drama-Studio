@@ -52,7 +52,7 @@ triggers: 原创电影,电影章节,亲身经历,章节剧本,彩色故事板,�
 - `videoPrompt` 必须像导演说戏：从0秒到镜头结束按实际拍点分2–5段，每段写当前行动者、动作表情、说话人和原词、其他人物站位视线与反应、运镜与落点。说话者可以在后面。禁止合影看镜头，禁止机械等分填空，不要只写「禁止呆脸空眼」。
 - 改编原则写进每一镜：不拍伤口特写、不拍神像和宗教仪式、不把流浪汉拍成怪物或笑料。善意是端来一盆热水、让出一枚游戏币，不是救世主登场。
 - 运镜先服从情绪与模型稳定性。大全景、复杂建筑、多人背景优先固定镜头；只有叙事需要时才推、拉、摇或跟拍。
-- 选 H3 时按 `h3-prompt-writing` 写 `integrated_multimodal_description` + `overall_soundscape` + `non_diegetic_music`。人设/场景/看板不是 I2VA 首帧。
+- 选 H3 时按 `h3-prompt-writing` 按实际模式编译 Toonflow H3 三字段或 Ref2VA 六字段。人设/场景/看板不是 I2VA 首帧。
 - `[Shot 1]` 不加时间戳。后续内部镜写 `[Shot 2] At 00:03.000, ...`。不要写 `From 0.00s to 1.50s`。画布一镜一条成片；成片内部可切镜。运镜写成句内动作，例如 `The camera pushes in with small amplitude at slow speed`。
 - 风格、构图、人物外貌与声线写在 `[Shot 1]` 开头。人物用 `the man (S1)` 这种英文外貌 + 编号，禁止把中文名写进 d 标签外。
 - 对话只放在 `<d>[Chinese] 原词</d>`，每句一个标签。画外音用 `says in an off-screen voiceover` 并让嘴唇闭合。没有台词就明确 `No dialogue. No lips moving.`

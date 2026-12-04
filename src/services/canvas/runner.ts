@@ -1,6 +1,19 @@
+import { withRecoverableExtraction, savedExtractions } from './extractRecovery'
+import { extractionInput } from '@/services/assistant/runRecovery'
+import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from './resourceVersionActions'
+import { resourceInputProject, resourceOutputs, assignResourceOutputs, allResourceTargets, writeResourceOutputs } from './resourceVersions'
+import { mergePlannedShotAssets } from '@/utils/storyboardPlanning'
+import { optimizeSceneImagePrompt } from '@/services/ai/scenePromptOptimization'
+import { assetStyleBrief } from '@/utils/assetSheetPrompt'
+import { optimizeAssetImagePrompt } from '@/services/ai/assetPromptOptimization'
+import { VIDEO_H3_V5_10S_WORKFLOW_ID } from '@/services/ai/env'
 import { autodlWorkflowForProfile, autodlVideoResolution } from '@/services/ai/autodl'
 import { shotSpeechPolicy, speechPolicyIssue } from '@/services/ai/videoSpeechPolicy'
-import { optimizeImagePrompt } from '@/services/ai/promptAssistance'
+import { optimizeImagePrompt, validatePromptTranslation } from '@/services/ai/promptAssistance'
+import { optimizeNodePrompt } from '@/services/ai/promptCoach'
+import type { VideoGenInput } from '@/services/ai/video'
+import type { Skill } from '@/skills'
+import { selectedPromptSkills, withPromptOptimization, withPromptGeneration, type PromptGenerationTrace } from './promptHistory'
 import { videoNodeCapabilities, videoNodeMode, videoNodeDuration, videoNodeInputIssue, videoNodeReferenceIds, videoBatchCount } from '@/services/ai/videoNodeCapabilities'
 import {
   useProjectStore,
@@ -23,8 +36,6 @@ import {
   compileH3OfficialPrompt,
   extractSpokenFromNotes,
   spokenCueLines,
-  ensurePictureIdentity,
-  compiledH3PromptNeedsRebuild,
   enrichVideoPerformance,
   reviewImageQuality,
   reviewVideoQuality,
@@ -46,9 +57,10 @@ import {
   cloneVoiceFromSample,
   synthesizeClonedSpeech
 } from '@/services/ai'
+import { modelAcceptsReferenceAudio, VOICE_CLONE_MODEL } from '@/services/ai/voiceClone'
 import { blobToChatImageUrl } from '@/services/ai/client'
 import { isDashScopeEndpoint } from '@/services/ai/dashscopeMedia'
-import { getVideoPromptStyle, getVideoConfig } from '@/services/ai/runtime'
+import { getTtsConfig, getVideoPromptStyle, getVideoConfig, autodlVideoProfileId } from '@/services/ai/runtime'
 import { collectShotRefIds, collectShotBoardRefIds, collectShotKeyframeRefIds, collectShotVideoEntries, packVideoRefEntries, boundSubjectIds, sceneAssetForShot, sceneForShot, subjectsForShot, sceneHasKeyProps } from '@/utils/consistency'
 import { resolveShotPlace } from '@/utils/shotPlace'
 import { videoRequiresStoryboard } from '@/utils/storyboardGate'
@@ -71,26 +83,28 @@ import { friendlyAiError, isAbortError, isTimeoutAbort } from '@/services/ai/abo
 import { lookFromScript, lookFromTexts, styleLabel, inferVisualStyleFromText } from '@/utils/visualStyle'
 import { aspectToSize } from '@/utils/aspect'
 import {
+  defaultSubjectPropPrompt,
   boardSendPrompt,
+  fillEmptyGeneratePrompt,
   scenePropSendPrompt,
   sceneSendPrompt,
   shotImageSendPrompt,
   defaultShotImagePrompt,
   shotFrameSendPrompt,
   shotVoiceBlock,
+  shotH3PromptInput,
   subjectSendPrompt,
-  videoSendPrompt,
+  propSendPrompt,
   shotDirectorBrief
 } from '@/utils/nodePrompt'
 import { playTitleOf, topicFromBrief } from '@/utils/storyBrief'
 import { isNodeRunning, mapPool, withNodeJob, VIDEO_GEN_CONCURRENCY } from './jobs'
 import { isPlayApproved, PLAY_GATE_MSG } from './playGate'
 import { generateFinalCut } from './exportFinal'
-import { setActiveProjectDir } from '@/services/storage'
 import { toDigitalHumanWav, extractVideoLastFrame } from '@/services/ffmpeg'
 import { referenceAudioIds, videoReferenceBindings } from './videoReferences'
 import { bindLegacyVideoReferences, compileVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
-import type { AspectRatio, CanvasNode, ID, Project, Scene, Shot, Subject, VideoGenModel, VideoResolution } from '@/types'
+import type { Asset, StoryProp, AspectRatio, CanvasNode, GenerationRecord, ID, Project, Scene, Shot, Subject, VideoGenModel, VideoResolution } from '@/types'
 import {
   isH3VideoFamily,
   normalizeH3GenMode,
@@ -101,14 +115,14 @@ import {
   videoMinSeconds
 } from '@/types'
 import { canvasReferenceSlotEntries, resolvedCanvasReferenceAssetIds } from '@/services/canvas/references'
-import { isNativeH3VideoProfile, normalizeNativeH3Resolution } from '@/services/ai/nativeH3VideoSettings'
+import { isNativeH3VideoProfile, isH3WritingProfile, normalizeNativeH3Resolution } from '@/services/ai/nativeH3VideoSettings'
 
 import { h3ImageNodeInput } from '@/services/ai/comfyH3Image'
 import { nodeImageResolution } from './nodeGeneration'
 
 function imageNodeInput(type: CanvasNode['type'], entityId: string) {
   const node = useProjectStore().current?.canvas?.nodes.find(n => n.type === type &&
-    (n.data.subjectId === entityId || n.data.sceneId === entityId || n.data.shotId === entityId))
+    (n.data.propId === entityId || n.data.subjectId === entityId || n.data.sceneId === entityId || n.data.shotId === entityId))
   return imageSettingsForNode(node)
 }
 function imageSettingsForNode(node?: CanvasNode) {
@@ -195,13 +209,6 @@ function resolveLlmModel(override?: string): string | undefined {
   return useSettingsStore().config.llm.model?.trim() || undefined
 }
 
-/** 剧本正文指纹：断点标记只在同一段剧本上复用，文本一变就作废。 */
-function scriptPlayKey(content: string): string {
-  const text = String(content || '')
-  let hash = 5381
-  for (let i = 0; i < text.length; i++) hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0
-  return `${text.length}-${(hash >>> 0).toString(36)}`
-}
 
 function nodeActivityLabel(node: CanvasNode, p: NonNullable<ReturnType<typeof useProjectStore>['current']>) {
   const subjects = p.subjects ?? []
@@ -218,6 +225,8 @@ function nodeActivityLabel(node: CanvasNode, p: NonNullable<ReturnType<typeof us
       return `四视图「${subjects.find((s) => s.id === node.data.subjectId)?.name || '角色'}」`
     case 'subjectProps':
       return `资产图「${subjects.find((s) => s.id === node.data.subjectId)?.name || '角色'}」`
+    case 'prop':
+      return `道具多角度「${node.data.label || '道具'}」`
     case 'scene':
       return `场景锚点「${scenes.find((s) => s.id === node.data.sceneId)?.name || '场景'}」`
     case 'sceneProps':
@@ -284,34 +293,23 @@ async function extraRefBlobs(ids: string[] | undefined, label: string) {
     if (!id || seen.has(id)) continue
     seen.add(id)
     const b = (await assets.getBlob(id)) || (await library.getBlob(id))
-    if (!b) continue
+    if (!b) throw new Error(`参考素材 ${id} 无法读取，请重新选择；不会自动替换参考版本`)
     blobs.push(b)
     labels.push(label)
   }
   return { blobs, labels }
 }
 
-type SharedImageCategory = '角色' | '场景' | '道具' | '其他'
 
-async function saveGeneratedImageToSharedLibrary(
-  blob: Blob,
-  category: SharedImageCategory,
-  filename: string,
-  prompt: string,
-  onProgress?: (msg: string) => void
-) {
-  onProgress?.(`保存到共用资产库 · ${category}...`)
-  const existing = useAssetsStore().all?.find(asset => asset.filename === filename && asset.generation)
-  return useLibraryStore().addCategorized(blob, category, 'ai-generated', { filename, prompt, generation: existing?.generation })
-}
-
-export async function generateSubjectSheet(sub: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateSubjectSheetUnversioned(sub: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
-  const latest = (project.current.subjects ?? []).find((s) => s.id === sub.id) || sub
-  const look = lookFromScript(project.current.script)
+  const source = resourceInputProject(project.current, { type: 'subject', id: sub.id })
+  const latest = (source.subjects ?? []).find((s) => s.id === sub.id) || sub
+  const generationSettings = imageNodeInput('subject', latest.id)
+  const look = lookFromScript(source.script)
   const style = look.style
   const product = await productRefBlobs()
   const extras = await extraRefBlobs(latest.referenceAssetIds, `角色「${latest.name}」补充参考，外貌必须一致`)
@@ -321,20 +319,22 @@ export async function generateSubjectSheet(sub: Subject, onProgress?: (msg: stri
     ...(useProduct ? product.map(() => `角色「${latest.name}」参考照片，外貌必须一致`) : []),
     ...extras.labels
   ].slice(0, 10)
-  const prompt = subjectSendPrompt(latest, project.current)
+  const prompt = subjectSendPrompt(latest, source)
   if (prompt !== (latest.sheetPrompt || '')) {
     project.updateSubject(latest.id, { sheetPrompt: prompt })
   }
   onProgress?.(refs.length ? `生成四视图（${refs.length} 张参考）...` : '生成四视图...')
   const size = imageGenSize('sheet')
+  if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'subject', id: latest.id })
   const result = await generateImage(
     {
       prompt,
       style,
-      ...imageNodeInput('subject', latest.id),
+      ...generationSettings,
       width: size.width,
       height: size.height,
       aspectRatio: '16:9',
+      outputBackground: 'white',
       referenceImages: refs.length ? refs : undefined,
       referenceLabels: labels.length ? labels : undefined,
       signal
@@ -345,25 +345,55 @@ export async function generateSubjectSheet(sub: Subject, onProgress?: (msg: stri
     generation: result.generation,
     filename: `turnaround_${latest.name}_${Date.now().toString(36)}`,
     prompt,
-    projectId: project.current.id
+    projectId: source.id
   })
   onProgress?.('校验人设图片文件...')
   const quality = await reviewImageQuality(result.blob, prompt, signal)
   if (!quality.passed) throw new Error(`四视图文件无效：${quality.issues.join('；')}`)
-  await saveGeneratedImageToSharedLibrary(result.blob, '角色', asset.filename, prompt, onProgress)
-  project.updateSubject(latest.id, {
-    designSheetAssetId: asset.id,
-    designSheetHistoryIds: pushHistory(
-      latest.designSheetAssetId,
-      asset.id,
-      latest.designSheetHistoryIds
-    )
-  })
+  await publishGeneratedResource(source.id, { type: 'subject', id: latest.id }, { output: asset.id })
   await project.save()
   return asset
 }
 
-export async function generateScenePropSheet(
+async function generatePropSheetUnversioned(prop: StoryProp, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+  ensureNotCancelled(signal)
+  const project = useProjectStore()
+  const assets = useAssetsStore()
+  const current = project.current && resourceInputProject(project.current, { type: 'prop', id: prop.id })
+  const latest = current?.props?.find(item => item.id === prop.id)
+  if (!current || !latest) throw new Error('找不到道具')
+  const node = current.canvas?.nodes.find(item => item.type === 'prop' && item.data.propId === latest.id)
+  const prompt = propSendPrompt(latest, current)
+  const generationSettings = imageNodeInput('prop', latest.id)
+  const refs = await extraRefBlobs(latest.referenceAssetIds, `道具「${latest.name}」参考，外观保持一致`)
+  const size = imageGenSize('sheet')
+  onProgress?.('生成道具多角度图…')
+  if (project.current?.id === current.id) captureResourceRunInput(project.current, { type: 'prop', id: latest.id })
+  const result = await generateImage({
+    prompt,
+    style: lookFromScript(current.script).style,
+    ...generationSettings,
+    ...size,
+    aspectRatio: '16:9',
+    outputBackground: 'white',
+    referenceImages: refs.blobs.length ? refs.blobs : undefined,
+    referenceLabels: refs.labels.length ? refs.labels : undefined,
+    signal
+  }, onProgress)
+  const quality = await reviewImageQuality(result.blob, prompt, signal)
+  if (!quality.passed) throw new Error(`道具图片无效：${quality.issues.join('；')}`)
+  ensureNotCancelled(signal)
+  const asset = await assets.add(result.blob, 'image', 'ai-generated', {
+    generation: result.generation,
+    filename: `prop_${latest.name}_${Date.now().toString(36)}`,
+    prompt,
+    projectId: current.id
+  })
+  await publishGeneratedResource(current.id, { type: 'prop', id: latest.id }, { output: asset.id })
+  return asset
+}
+
+async function generateScenePropSheetUnversioned(
   scn: Scene,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
@@ -372,11 +402,13 @@ export async function generateScenePropSheet(
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
-  const latest = (project.current.scenes ?? []).find((s) => s.id === scn.id) || scn
+  const source = resourceInputProject(project.current, { type: 'sceneProps', id: scn.id })
+  const latest = (source.scenes ?? []).find((s) => s.id === scn.id) || scn
   if (!sceneHasKeyProps(latest)) throw new Error('当前场景没有关键道具；请先填写 1—4 件明显或推动剧情的道具')
-  const look = lookFromScript(project.current.script)
+  const generationSettings = imageNodeInput('sceneProps', latest.id)
+  const look = lookFromScript(source.script)
   const style = look.style
-  const prompt = scenePropSendPrompt(latest, project.current)
+  const prompt = scenePropSendPrompt(latest, source)
   if (!latest.propSheetPrompt?.trim()) {
     project.updateScene(latest.id, { propSheetPrompt: prompt })
   }
@@ -396,11 +428,12 @@ export async function generateScenePropSheet(
   const clippedLabels = labels.slice(0, 10)
   onProgress?.(clippedRefs.length ? `生成关键道具图（${clippedRefs.length} 张参考）...` : '生成关键道具图...')
   const size = imageGenSize('sheet')
+  if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'sceneProps', id: latest.id })
   const result = await generateImage(
     {
       prompt,
       style,
-      ...imageNodeInput('sceneProps', latest.id),
+      ...generationSettings,
       width: size.width,
       height: size.height,
       aspectRatio: '16:9',
@@ -414,40 +447,39 @@ export async function generateScenePropSheet(
     generation: result.generation,
     filename: `scene_props_${latest.name}_${Date.now().toString(36)}`,
     prompt,
-    projectId: project.current.id
+    projectId: source.id
   })
   onProgress?.('校验关键道具图文件...')
   const quality = await reviewImageQuality(result.blob, prompt, signal)
   if (!quality.passed) throw new Error(`关键道具图文件无效：${quality.issues.join('；')}`)
-  await saveGeneratedImageToSharedLibrary(result.blob, '道具', asset.filename, prompt, onProgress)
-  project.updateScene(latest.id, {
-    propSheetAssetId: asset.id,
-    propSheetHistoryIds: pushHistory(latest.propSheetAssetId, asset.id, latest.propSheetHistoryIds)
-  })
+  await publishGeneratedResource(source.id, { type: 'sceneProps', id: latest.id }, { output: asset.id })
   await project.save()
   return asset
 }
 
-export async function generateScenePlate(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateScenePlateUnversioned(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
-  const latest = (project.current.scenes ?? []).find((s) => s.id === scn.id) || scn
-  const look = lookFromScript(project.current.script)
+  const source = resourceInputProject(project.current, { type: 'scene', id: scn.id })
+  const latest = (source.scenes ?? []).find((s) => s.id === scn.id) || scn
+  const generationSettings = imageNodeInput('scene', latest.id)
+  const look = lookFromScript(source.script)
   const style = look.style
   const extras = await extraRefBlobs(latest.referenceAssetIds, `场景「${latest.name}」参考，空间和光线必须一致`)
-  const prompt = sceneSendPrompt(latest, project.current)
+  const prompt = sceneSendPrompt(latest, source)
   if (!latest.platePrompt?.trim()) {
     project.updateScene(latest.id, { platePrompt: prompt })
   }
   onProgress?.(extras.blobs.length ? `生成场景锚点图（${extras.blobs.length} 张参考）...` : '生成场景锚点图...')
   const size = imageGenSize('sheet')
+  if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'scene', id: latest.id })
   const result = await generateImage(
     {
       prompt,
       style,
-      ...imageNodeInput('scene', latest.id),
+      ...generationSettings,
       width: size.width,
       height: size.height,
       aspectRatio: '16:9',
@@ -461,21 +493,17 @@ export async function generateScenePlate(scn: Scene, onProgress?: (msg: string) 
     generation: result.generation,
     filename: `anchors_${latest.name}_${Date.now().toString(36)}`,
     prompt,
-    projectId: project.current.id
+    projectId: source.id
   })
   onProgress?.('校验场景图片文件...')
   const quality = await reviewImageQuality(result.blob, prompt, signal)
   if (!quality.passed) throw new Error(`场景锚点图文件无效：${quality.issues.join('；')}`)
-  await saveGeneratedImageToSharedLibrary(result.blob, '场景', asset.filename, prompt, onProgress)
-  project.updateScene(latest.id, {
-    plateAssetId: asset.id,
-    plateHistoryIds: pushHistory(latest.plateAssetId, asset.id, latest.plateHistoryIds)
-  })
+  await publishGeneratedResource(source.id, { type: 'scene', id: latest.id }, { output: asset.id })
   await project.save()
   return asset
 }
 
-export async function generateShotBoard(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateShotBoardUnversioned(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   if (project.current && !videoRequiresStoryboard(project.current)) {
@@ -488,29 +516,34 @@ export async function generateShotBoard(shot: Shot, onProgress?: (msg: string) =
     project.updateShot(shot.id, { subjectIds: rebound })
     shot = project.current.shots.find((s) => s.id === shot.id) || { ...shot, subjectIds: rebound }
   }
-  const look = lookFromScript(project.current.script)
+  const source = resourceInputProject(project.current!, { type: 'shotBoard', id: shot.id })
+  shot = source.shots.find(s => s.id === shot.id) || shot
+  captureResourceRunInput(source, { type: 'shotBoard', id: shot.id })
+  const generationSettings = imageNodeInput('shotBoard', shot.id)
+  const look = lookFromScript(source.script)
   const style = look.style
-  const bundle = collectShotBoardRefIds(shot, project.current)
+  const bundle = collectShotBoardRefIds(shot, source)
   const blobs: Blob[] = []
   const labels: string[] = []
   for (let i = 0; i < bundle.ids.length; i++) {
     const b = (await assets.getBlob(bundle.ids[i])) || (await useLibraryStore().getBlob(bundle.ids[i]))
-    if (!b) continue
+    if (!b) throw new Error(`参考素材 ${bundle.ids[i]} 无法读取，请重新选择；不会自动替换参考版本`)
     blobs.push(b)
     labels.push(bundle.labels[i])
   }
-  const prompt = boardSendPrompt(shot, project.current)
-  if (!shot.boardPrompt?.trim()) {
+  const prompt = boardSendPrompt(shot, source)
+  if (!shot.boardPrompt?.trim() && project.current?.id === source.id) {
     project.updateShot(shot.id, { boardPrompt: prompt })
   }
   onProgress?.(blobs.length ? `画故事看板（${blobs.length} 张参考）...` : '画故事看板...')
-  const aspectRatio = shotNodeAspect(project.current, shot.id, 'shotBoard')
+  const aspectRatio = shotNodeAspect(source, shot.id, 'shotBoard')
   const size = imageGenSize('shot', aspectRatio)
+  if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'shotBoard', id: shot.id })
   const result = await generateImage(
     {
       prompt,
       style,
-      ...imageNodeInput('shotBoard', shot.id),
+      ...generationSettings,
       width: size.width,
       height: size.height,
       aspectRatio,
@@ -524,23 +557,24 @@ export async function generateShotBoard(shot: Shot, onProgress?: (msg: string) =
     generation: result.generation,
     filename: `board_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt,
-    projectId: project.current.id,
+    projectId: source.id,
     shotId: shot.id
   })
   onProgress?.('校验故事看板文件...')
   const quality = await reviewImageQuality(result.blob, prompt, signal)
   if (!quality.passed) throw new Error(`故事看板文件无效：${quality.issues.join('；')}`)
-  await saveGeneratedImageToSharedLibrary(result.blob, '其他', asset.filename, prompt, onProgress)
-  project.assignShotBoard(shot.id, asset.id)
+  await publishGeneratedResource(source.id, { type: 'shotBoard', id: shot.id }, { output: asset.id })
   await project.save()
   return asset
 }
 
-export async function generateShotImage(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateShotImageUnversioned(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
+  const ownerId = project.current.id
+  const checkOwner = () => { if (project.current?.id !== ownerId) throw new Error('已切换项目，请返回原项目继续生成') }
   const rebound = boundSubjectIds(shot, project.current.subjects ?? [])
   if (rebound.length) {
     project.updateShot(shot.id, { subjectIds: rebound })
@@ -548,6 +582,7 @@ export async function generateShotImage(shot: Shot, onProgress?: (msg: string) =
   }
   if (videoRequiresStoryboard(project.current) && !shot.boardAssetId) {
     await generateShotBoard(shot, onProgress, signal)
+    checkOwner()
     shot = project.current.shots.find((s) => s.id === shot.id) || shot
   } else {
     for (const sub of subjectsForShot(shot, project.current)) {
@@ -555,43 +590,50 @@ export async function generateShotImage(shot: Shot, onProgress?: (msg: string) =
       if (latest.designSheetAssetId) continue
       onProgress?.(`先补「${latest.name}」角色设计图…`)
       await generateSubjectSheet(latest, onProgress, signal)
+      checkOwner()
     }
     const scene = sceneAssetForShot(shot, project.current)
     if (scene && !scene.plateAssetId) {
       onProgress?.(`先补场景「${scene.name}」…`)
       await generateScenePlate(scene, onProgress, signal)
+      checkOwner()
     }
     shot = project.current.shots.find((s) => s.id === shot.id) || shot
   }
-  const look = lookFromScript(project.current.script)
+  const source = resourceInputProject(project.current!, { type: 'shotImage', id: shot.id })
+  shot = source.shots.find(s => s.id === shot.id) || shot
+  captureResourceRunInput(source, { type: 'shotImage', id: shot.id })
+  const generationSettings = imageNodeInput('shotImage', shot.id)
+  const look = lookFromScript(source.script)
   const style = look.style
-  const bundle = videoRequiresStoryboard(project.current)
-    ? collectShotRefIds(shot, project.current)
-    : collectShotKeyframeRefIds(shot, project.current)
+  const bundle = videoRequiresStoryboard(source)
+    ? collectShotRefIds(shot, source)
+    : collectShotKeyframeRefIds(shot, source)
   const blobs: Blob[] = []
   const labels: string[] = []
   const library = useLibraryStore()
   for (let i = 0; i < bundle.ids.length; i++) {
     const b = (await assets.getBlob(bundle.ids[i])) || (await library.getBlob(bundle.ids[i]))
-    if (!b) continue
+    if (!b) throw new Error(`参考素材 ${bundle.ids[i]} 无法读取，请重新选择；不会自动替换参考版本`)
     blobs.push(b)
     labels.push(bundle.labels[i])
   }
-  let prompt = shotImageSendPrompt(shot, project.current)
-  if (!videoRequiresStoryboard(project.current) && !/2\s*列|四宫格|正好\s*4\s*格/.test(prompt)) {
-    prompt = defaultShotImagePrompt(shot, project.current)
+  let prompt = shotImageSendPrompt(shot, source)
+  if (!videoRequiresStoryboard(source) && !/2\s*列|四宫格|正好\s*4\s*格/.test(prompt)) {
+    prompt = defaultShotImagePrompt(shot, source)
   }
-  if (prompt !== (shot.imagePrompt || '')) {
+  if (prompt !== (shot.imagePrompt || '') && project.current?.id === source.id) {
     project.updateShot(shot.id, { imagePrompt: prompt })
   }
   onProgress?.(blobs.length ? `画四宫格关键帧（${blobs.length} 张人物/场景参考）...` : '画四宫格关键帧...')
-  const aspectRatio = shotNodeAspect(project.current, shot.id, 'shotImage')
+  const aspectRatio = shotNodeAspect(source, shot.id, 'shotImage')
   const size = imageGenSize('shot', aspectRatio)
+  if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'shotImage', id: shot.id })
   const result = await generateImage(
     {
       prompt,
       style,
-      ...imageNodeInput('shotImage', shot.id),
+      ...generationSettings,
       width: size.width,
       height: size.height,
       aspectRatio,
@@ -605,14 +647,13 @@ export async function generateShotImage(shot: Shot, onProgress?: (msg: string) =
     generation: result.generation,
     filename: `shot_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt,
-    projectId: project.current.id,
+    projectId: source.id,
     shotId: shot.id
   })
   onProgress?.('校验关键帧文件...')
   const quality = await reviewImageQuality(result.blob, prompt, signal)
   if (!quality.passed) throw new Error(`关键帧文件无效：${quality.issues.join('；')}`)
-  await saveGeneratedImageToSharedLibrary(result.blob, '其他', asset.filename, prompt, onProgress)
-  project.assignShotImage(shot.id, asset.id)
+  await publishGeneratedResource(source.id, { type: 'shotImage', id: shot.id }, { output: asset.id })
   await project.save()
   return asset
 }
@@ -628,7 +669,7 @@ async function collectFrameRefBlobs(
   shot: Shot,
   project: Project,
   onProgress?: (msg: string) => void
-): Promise<{ blobs: Blob[]; labels: string[] }> {
+): Promise<{ blobs: Blob[]; labels: string[]; ids: string[] }> {
   const assets = useAssetsStore()
   const library = useLibraryStore()
   // 帧图要的是「这一格画面长什么样」，所以用完整参考包（四视图 + 道具 + 场景底板），
@@ -638,14 +679,14 @@ async function collectFrameRefBlobs(
   const labels: string[] = []
   for (let i = 0; i < bundle.ids.length; i++) {
     const blob = (await assets.getBlob(bundle.ids[i])) || (await library.getBlob(bundle.ids[i]))
-    if (!blob) continue
+    if (!blob) throw new Error(`参考素材 ${bundle.ids[i]} 无法读取，请重新选择；不会自动替换参考版本`)
     blobs.push(blob)
     labels.push(bundle.labels[i])
   }
   if (!blobs.length) {
     onProgress?.('没有人物/场景参考图，先按分镜描述直接画帧。')
   }
-  return { blobs, labels }
+  return { blobs, labels, ids: bundle.ids }
 }
 
 /** 画一张帧图并落到资源库 */
@@ -655,16 +696,19 @@ async function renderShotFrame(
   blobs: Blob[],
   labels: string[],
   onProgress?: (msg: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  sourceOverride?: Project,
+  referenceIds?: string[]
 ) {
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
-  const prompt = shotFrameSendPrompt(shot, project.current, which)
-  const look = lookFromScript(project.current.script)
-  const frameNode = project.current.canvas?.nodes.find(n => n.type === 'shotFrames' && n.data.shotId === shot.id)
-  const aspectRatio = frameNode ? canvasNodeAspect(frameNode, project.current.settings.aspectRatio)
-    : shotNodeAspect(project.current, shot.id, 'shotImage')
+  const source = sourceOverride || resourceInputProject(project.current, { type: 'shotFrames', id: shot.id })
+  const prompt = shotFrameSendPrompt(shot, source, which)
+  const look = lookFromScript(source.script)
+  const frameNode = source.canvas?.nodes.find(n => n.type === 'shotFrames' && n.data.shotId === shot.id)
+  const aspectRatio = frameNode ? canvasNodeAspect(frameNode, source.settings.aspectRatio)
+    : shotNodeAspect(source, shot.id, 'shotImage')
   const size = imageGenSize('shot', aspectRatio)
   const word = which === 'start' ? '起始帧' : '结束帧'
   onProgress?.(`画这一镜的${word}（${blobs.length} 张人物/场景参考）...`)
@@ -679,7 +723,7 @@ async function renderShotFrame(
       {
         prompt,
         style: look.style,
-        ...imageNodeInput(frameNode ? 'shotFrames' : 'shotImage', shot.id),
+        ...imageSettingsForNode(frameNode),
         width: size.width,
         height: size.height,
         aspectRatio,
@@ -697,10 +741,10 @@ async function renderShotFrame(
   if (!quality.passed) throw fail(new Error(`${word}文件无效：${quality.issues.join('；')}`))
   try {
     const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-      generation: result.generation,
+      generation: result.generation && { ...result.generation, promptReferences: referenceIds?.map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
       filename: `shot${shot.index + 1}_${which}frame_${Date.now().toString(36)}`,
       prompt,
-      projectId: project.current.id,
+      projectId: source.id,
       shotId: shot.id
     })
     return asset
@@ -714,7 +758,7 @@ async function renderShotFrame(
  * 结束帧把刚画好的起始帧也当参考图，保证同一镜内脸、服装、机位、光线一致；
  * 起始帧则把上一镜的结束帧带上，让镜与镜之间接着走。
  */
-export async function generateShotFramePair(
+async function generateShotFramePairUnversioned(
   shot: Shot,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
@@ -723,6 +767,8 @@ export async function generateShotFramePair(
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
+  const ownerId = project.current.id
+  const checkOwner = () => { if (project.current?.id !== ownerId) throw new Error('已切换项目，请返回原项目继续生成') }
   const rebound = boundSubjectIds(shot, project.current.subjects ?? [])
   if (rebound.length) {
     project.updateShot(shot.id, { subjectIds: rebound })
@@ -734,6 +780,7 @@ export async function generateShotFramePair(
   try {
     if (videoRequiresStoryboard(project.current) && !shotUsesFrames(shot, project.current) && !shot.boardAssetId) {
       await generateShotBoard(shot, onProgress, signal)
+      checkOwner()
       shot = refreshShot(shot.id)
     } else {
       for (const sub of subjectsForShot(shot, project.current)) {
@@ -741,58 +788,62 @@ export async function generateShotFramePair(
         if (latest.designSheetAssetId) continue
         onProgress?.(`先补「${latest.name}」角色设计图…`)
         await generateSubjectSheet(latest, onProgress, signal)
+        checkOwner()
       }
       const scene = sceneAssetForShot(shot, project.current)
       if (scene && !scene.plateAssetId) {
         onProgress?.(`先补场景「${scene.name}」…`)
         await generateScenePlate(scene, onProgress, signal)
+        checkOwner()
       }
       shot = refreshShot(shot.id)
     }
   } catch (e: any) {
+    checkOwner()
     onProgress?.(`依赖没补齐（${friendlyAiError(e) || e?.message || '未知原因'}），先按现有参考画帧。`)
     shot = refreshShot(shot.id)
   }
-  const { blobs, labels } = await collectFrameRefBlobs(shot, project.current, onProgress)
+  const source = resourceInputProject(project.current!, { type: 'shotFrames', id: shot.id })
+  shot = source.shots.find(s => s.id === shot.id) || shot
+  captureResourceRunInput(source, { type: 'shotFrames', id: shot.id })
+  const { blobs, labels, ids } = await collectFrameRefBlobs(shot, source, onProgress)
 
   // 起始帧：带上上一镜的结束帧，衔接从上一镜的画面接着走
-  const ordered = [...project.current.shots].sort((a, b) => a.index - b.index)
+  const ordered = [...source.shots].sort((a, b) => a.index - b.index)
   const pos = ordered.findIndex((item) => item.id === shot.id)
   const prevShot = pos > 0 ? ordered[pos - 1] : undefined
   const prevTailId = pos > 0 ? prevShot?.lastFrameAssetId : undefined
   const startBlobs = [...blobs]
   const startLabels = [...labels]
+  const startIds = [...ids]
   if (prevTailId) {
     const tail = await tryLoadRefImageBlob(prevTailId)
     if (tail) {
       startBlobs.push(tail)
+      startIds.push(prevTailId)
       startLabels.push('the last frame of the previous shot; continue from this exact framing and lighting')
     }
   }
-  const startAsset = await renderShotFrame(shot, 'start', startBlobs, startLabels, onProgress, signal)
-  project.updateShot(shot.id, { firstFrameAssetId: startAsset.id })
-  shot = refreshShot(shot.id)
-  await project.save()
+  const startAsset = await renderShotFrame(shot, 'start', startBlobs, startLabels, onProgress, signal, source, startIds)
+  await publishGeneratedResource(source.id, { type: 'shotFrames', id: shot.id }, { first: startAsset.id }, true)
+  shot = { ...shot, firstFrameAssetId: startAsset.id }
 
   // 结束帧：把刚画好的起始帧放进去，锁住同一镜的人物、机位和光线
   const startBlob = await assets.getBlob(startAsset.id)
-  const endBlobs = startBlob ? [...blobs, startBlob] : [...blobs]
+  if (!startBlob) throw new Error('刚生成的首帧无法读取，已保留首帧候选，请重试')
+  const endBlobs = [...blobs, startBlob]
   const endLabels = [
     ...labels,
     'the first frame of this same shot; keep identical camera, lens, outfit and lighting'
   ]
-  const endAsset = await renderShotFrame(shot, 'end', endBlobs, endLabels, onProgress, signal)
-  const patch: Partial<Shot> = { lastFrameAssetId: endAsset.id }
-  if (!shot.startFramePrompt?.trim()) patch.startFramePrompt = shotFrameSendPrompt(shot, project.current, 'start')
-  if (!shot.endFramePrompt?.trim()) patch.endFramePrompt = shotFrameSendPrompt(shot, project.current, 'end')
-  project.updateShot(shot.id, patch)
-  await project.save()
+  const endAsset = await renderShotFrame(shot, 'end', endBlobs, endLabels, onProgress, signal, source, [...ids, startAsset.id])
+  await publishGeneratedResource(source.id, { type: 'shotFrames', id: shot.id }, { first: startAsset.id, last: endAsset.id })
   onProgress?.('起始帧和结束帧都已生成，可以直接出视频了。')
   return { first: startAsset, last: endAsset }
 }
 
 /** 只重画一张帧（起始帧或结束帧） */
-export async function regenerateShotFrame(
+async function regenerateShotFrameUnversioned(
   shot: Shot,
   which: 'start' | 'end',
   onProgress?: (msg: string) => void,
@@ -802,44 +853,45 @@ export async function regenerateShotFrame(
   const project = useProjectStore()
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
-  shot = refreshShot(shot.id)
-  const { blobs, labels } = await collectFrameRefBlobs(shot, project.current, onProgress)
+  const source = resourceInputProject(project.current, { type: 'shotFrames', id: shot.id })
+  shot = source.shots.find(s => s.id === shot.id) || shot
+  const { blobs, labels, ids } = await collectFrameRefBlobs(shot, source, onProgress)
   if (which === 'end') {
     const firstId = shot.firstFrameAssetId
     const first = firstId ? await tryLoadRefImageBlob(firstId) : undefined
     if (first) {
       blobs.push(first)
+      ids.push(firstId!)
       labels.push('the first frame of this same shot; keep identical camera, lens, outfit and lighting')
     }
   } else {
-    const ordered = [...project.current.shots].sort((a, b) => a.index - b.index)
+    const ordered = [...source.shots].sort((a, b) => a.index - b.index)
     const pos = ordered.findIndex((item) => item.id === shot.id)
     const prevTailId = pos > 0 ? ordered[pos - 1]?.lastFrameAssetId : undefined
     const tail = prevTailId ? await tryLoadRefImageBlob(prevTailId) : undefined
     if (tail) {
       blobs.push(tail)
+      ids.push(prevTailId!)
       labels.push('the last frame of the previous shot; continue from this exact framing and lighting')
     }
   }
-  const asset = await renderShotFrame(shot, which, blobs, labels, onProgress, signal)
-  const old = which === 'start' ? shot.firstFrameAssetId : shot.lastFrameAssetId
-  if (old && old !== asset.id) await assets.remove(old).catch(() => undefined)
-  project.updateShot(
-    shot.id,
-    which === 'start' ? { firstFrameAssetId: asset.id } : { lastFrameAssetId: asset.id }
-  )
-  await project.save()
+  const asset = await renderShotFrame(shot, which, blobs, labels, onProgress, signal, source, ids)
+  const outputs = { ...resourceOutputs(source, { type: 'shotFrames', id: shot.id }), [which === 'start' ? 'first' : 'last']: asset.id }
+  await publishGeneratedResource(source.id, { type: 'shotFrames', id: shot.id }, outputs, !(outputs.first && outputs.last))
   return asset
 }
 
 async function ensureShotVideoRefs(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const project = useProjectStore()
   if (!project.current) throw new Error('没有打开的项目')
+  const ownerId = project.current.id
+  const checkOwner = () => { if (project.current?.id !== ownerId) throw new Error('已切换项目，请返回原项目继续生成') }
   for (const sub of subjectsForShot(shot, project.current)) {
     const latest = (project.current.subjects ?? []).find((item) => item.id === sub.id) || sub
     if (latest.designSheetAssetId) continue
     onProgress?.(`先补「${latest.name}」角色设计图…`)
     await generateSubjectSheet(latest, onProgress, signal)
+    checkOwner()
   }
   const scene = sceneAssetForShot(shot, project.current)
   if (scene) {
@@ -850,6 +902,7 @@ async function ensureShotVideoRefs(shot: Shot, onProgress?: (msg: string) => voi
     if (!latestScene.plateAssetId) {
       onProgress?.(`先补场景「${latestScene.name}」…`)
       await generateScenePlate(latestScene, onProgress, signal)
+      checkOwner()
     }
   }
   shot = refreshShot(shot.id)
@@ -862,6 +915,7 @@ async function ensureShotVideoRefs(shot: Shot, onProgress?: (msg: string) => voi
     onProgress?.('先生成本镜四宫格关键帧…')
     await generateShotImage(shot, onProgress, signal)
   }
+  checkOwner()
   return refreshShot(shot.id)
 }
 
@@ -871,12 +925,14 @@ async function ensureShotVideoRefs(shot: Shot, onProgress?: (msg: string) => voi
  */
 async function regenerateDigitalHumanShot(
   shot: Shot,
+  trace: PromptGenerationTrace,
   onProgress?: (msg: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  source?: Project
 ) {
   const project = useProjectStore()
   const assets = useAssetsStore()
-  const p = project.current
+  const p = source || (project.current && resourceInputProject(project.current, { type: 'shotVideo', id: shot.id }))
   const flow = p?.speechWorkflow
   if (!p || p.pipelineMode !== 'smart-speech' || flow?.mode !== 'digital-human') {
     throw new Error('当前不是数字人口播项目')
@@ -902,38 +958,33 @@ async function regenerateDigitalHumanShot(
     if (!sampleBlob) throw new Error('缺少声音样本，无法克隆音色后再按台词合成')
     onProgress?.('正在用上传音频克隆音色…')
     cloned = await cloneVoiceFromSample(sampleBlob, `aicut${p.id.replace(/[^a-z0-9]/gi, '').slice(-8)}`, signal)
-    p.speechWorkflow = {
-      ...flow,
-      clonedVoiceId: cloned.voiceId,
-      clonedVoiceModel: cloned.model,
-      updatedAt: Date.now()
-    }
-    await project.save()
+    const voice = cloned
+    await project.mutateResourceProject(p.id, latest => {
+      if (latest.speechWorkflow) latest.speechWorkflow = { ...latest.speechWorkflow, clonedVoiceId: voice.voiceId, clonedVoiceModel: voice.model, updatedAt: Date.now() }
+    })
   }
-  onProgress?.('正在用克隆音色按台词合成人声…')
-  const rawSpeech = await synthesizeClonedSpeech(spoken, cloned.voiceId, cloned.model, signal)
-  const speechBlob = (await toDigitalHumanWav(rawSpeech, onProgress)).blob
-  const speechAsset = await assets.add(speechBlob, 'audio', 'ai-generated', {
-    filename: `口播_${String(shot.index + 1).padStart(2, '0')}_${Date.now().toString(36)}.wav`,
-    prompt: spoken,
-    projectId: p.id,
-    shotId: shot.id
+  if (project.current?.id !== p.id) throw new Error('已切换项目，已停止提交新的口播请求')
+  const voice = cloned
+  let speechBlob!: Blob
+  const speechAsset = await withResourceRun({ type: 'audio', id: shot.id }, signal, async () => {
+    onProgress?.('正在用克隆音色按台词合成人声…')
+    const rawSpeech = await synthesizeClonedSpeech(spoken, voice.voiceId, voice.model, signal)
+    speechBlob = (await toDigitalHumanWav(rawSpeech, onProgress)).blob
+    const asset = await assets.add(speechBlob, 'audio', 'ai-generated', {
+      generation: { version: 1, kind: 'audio', createdAt: Date.now(), model: voice.model, prompt: spoken, voice: voice.voiceId,
+        promptReferences: (flow.voiceSampleAssetId || flow.audioAssetId) ? [{ assetId: (flow.voiceSampleAssetId || flow.audioAssetId)!, kind: 'audio', number: 1 }] : [] },
+      filename: `口播_${String(shot.index + 1).padStart(2, '0')}_${Date.now().toString(36)}.wav`, prompt: spoken, projectId: p.id, shotId: shot.id
+    })
+    await publishGeneratedResource(p.id, { type: 'audio', id: shot.id }, { output: asset.id })
+    return asset
   })
-  project.assignShotAudio(shot.id, speechAsset.id)
-  const speechIds = [...(flow.generatedSpeechAssetIds || [])]
-  speechIds[shot.index] = speechAsset.id
-  if (p.speechWorkflow) {
-    p.speechWorkflow = { ...p.speechWorkflow, generatedSpeechAssetIds: speechIds, updatedAt: Date.now() }
-  }
+  if (project.current?.id !== p.id) throw new Error('口播已保存到原项目；项目已切换，已停止提交视频请求')
 
-  if (shot.imageAssetId !== referenceId) {
-    project.updateShot(shot.id, { imageAssetId: referenceId })
-    await project.save()
-  }
   onProgress?.('已锁定项目人物图（唯一参考），正在生成同人物口播…')
-  const result = await generateVideo(
+  const result = await generateTrackedVideo(trace,
     {
       imageBlob: referenceBlob,
+      referenceBindings: videoReferenceBindings([referenceId], [speechAsset.id]),
       prompt: DIGITAL_HUMAN_VISUAL_LOCK,
       aesthetic: DIGITAL_HUMAN_AESTHETIC,
       audioDescription: DIGITAL_HUMAN_AUDIO_DESCRIPTION,
@@ -956,12 +1007,11 @@ async function regenerateDigitalHumanShot(
       audioSync: true,
       promptAsIs: true,
       mode: 'I2VA',
-      videoProfileId: canvasVideoProfileForShot(shot),
+      videoProfileId: canvasVideoProfileForShot(shot, p),
       signal,
       resumeTaskId: shot.videoTaskId,
       onTaskSubmitted: async (taskId) => {
-        project.updateShot(shot.id, { videoTaskId: taskId })
-        await project.save()
+        await project.mutateResourceProject(p.id, latest => { const item = latest.shots.find(s => s.id === shot.id); if (item) item.videoTaskId = taskId })
       }
     },
     onProgress
@@ -976,17 +1026,12 @@ async function regenerateDigitalHumanShot(
     projectId: p.id,
     shotId: shot.id
   })
-  project.assignShotVideo(shot.id, asset.id)
-  project.updateShot(shot.id, { videoTaskId: undefined })
-  const generatedIds = [...(flow.generatedVideoAssetIds || [])]
-  generatedIds[shot.index] = asset.id
-  p.speechWorkflow = {
-    ...flow,
-    generatedVideoAssetIds: generatedIds,
-    progress: `第 ${shot.index + 1} 段已用原人物参考图重新生成。`,
-    updatedAt: Date.now()
-  }
-  await project.save()
+  await trace.result(asset)
+  await publishGeneratedResource(asset.projectId!, { type: 'shotVideo', id: shot.id }, { output: asset.id })
+  await project.mutateResourceProject(p.id, latest => {
+    const item = latest.shots.find(s => s.id === shot.id)
+    if (item) item.videoTaskId = undefined
+  })
   return asset
 }
 
@@ -1009,18 +1054,18 @@ async function tryLoadRefImageBlob(id: ID): Promise<Blob | undefined> {
   }
 }
 
-function canvasVideoNodeForShot(shot: Shot) {
-  return useProjectStore().current?.canvas?.nodes.find(
+function canvasVideoNodeForShot(shot: Shot, source = useProjectStore().current) {
+  return source?.canvas?.nodes.find(
     (n) => n.type === 'shotVideo' && n.data.shotId === shot.id
   )
 }
 
-function canvasVideoProfileForShot(shot: Shot) {
-  return canvasVideoNodeForShot(shot)?.data.videoProfileId || shot.videoProfileId
+function canvasVideoProfileForShot(shot: Shot, source = useProjectStore().current) {
+  return canvasVideoNodeForShot(shot, source)?.data.videoProfileId || shot.videoProfileId
 }
 
-function canvasVideoModelForShot(shot: Shot): VideoGenModel {
-  const nodeModel = canvasVideoNodeForShot(shot)?.data.videoModel
+function canvasVideoModelForShot(shot: Shot, source = useProjectStore().current): VideoGenModel {
+  const nodeModel = canvasVideoNodeForShot(shot, source)?.data.videoModel
   if (nodeModel) return normalizeVideoGenModel(nodeModel)
   // 节点没单独选过时，跟「创作偏好」里选的默认视频模型走
   const preferred = useSettingsStore().config.defaultVideoModel
@@ -1028,9 +1073,9 @@ function canvasVideoModelForShot(shot: Shot): VideoGenModel {
   return normalizeVideoGenModel(undefined)
 }
 
-function canvasVideoResolutionForShot(shot: Shot, videoModel: VideoGenModel): VideoResolution {
-  const node = canvasVideoNodeForShot(shot)
-  const workflow = autodlWorkflowForProfile(getVideoConfig(node?.data.videoProfileId || shot.videoProfileId))
+function canvasVideoResolutionForShot(shot: Shot, videoModel: VideoGenModel, source = useProjectStore().current): VideoResolution {
+  const node = canvasVideoNodeForShot(shot, source)
+  const workflow = videoModel === 'wan-prime' ? undefined : autodlWorkflowForProfile(getVideoConfig(node?.data.videoProfileId || shot.videoProfileId))
   if (workflow) return autodlVideoResolution(node?.data.videoResolution, workflow)
   if (videoModel === 'h3' && isNativeH3VideoProfile(getVideoConfig(node?.data.videoProfileId || shot.videoProfileId))) {
     return normalizeNativeH3Resolution(node?.data.videoResolution)
@@ -1056,6 +1101,13 @@ function storyboardVideoModel(): VideoGenModel {
   if (/wan/.test(marker)) return 'wan-prime'
   if (/h3.*v5/.test(marker) && !/15s/.test(marker)) return 'h3-v5'
   return 'h3'
+}
+
+function storyboardVideoDurations() {
+  const node=useProjectStore().current?.canvas?.nodes.find(node=>node.type==='shotVideo')
+  const model=storyboardVideoModel()
+  const caps=videoNodeCapabilities({...node?.data,videoModel:model},getVideoConfig(node?.data.videoProfileId))
+  return {minShotDuration:Math.max(5,caps.min),maxShotDuration:caps.max,allowedShotDurations:caps.durations}
 }
 
 function shotUsesFl2va(shot: Shot, videoModel: VideoGenModel): boolean {
@@ -1084,13 +1136,13 @@ async function chainLastFrameToNextShot(
   const ordered = [...p.shots].sort((a, b) => a.index - b.index)
   const next = ordered.find((s) => s.index === shot.index + 1)
   if (!next) return
-  // 用户自己挑过的首帧不动；上一次自动固化的末帧已经过期（本镜重跑过），要换掉
+  // 用户自己挑过的首帧保留；重新抽取只新增候选，不替换已有采用版本
   const existing = next.firstFrameAssetId
   if (existing) {
     const meta = assets.getMeta(existing)
     const autoChained = Boolean(meta && /^shot\d+_lastframe_/.test(meta.filename || ''))
     if (!autoChained) return
-    await assets.remove(existing).catch(() => undefined)
+    // Keep the previous automatic frame while it may be used by a retained result.
   }
   const blob = await assets.getBlob(videoAssetId)
   if (!blob) return
@@ -1102,9 +1154,9 @@ async function chainLastFrameToNextShot(
       projectId: p.id,
       shotId: shot.id
     })
-    project.updateShot(next.id, { firstFrameAssetId: asset.id })
+    await publishGeneratedResource(p.id, { type: 'shotFrames', id: next.id }, { ...resourceOutputs(p, { type: 'shotFrames', id: next.id }), first: asset.id }, !next.lastFrameAssetId)
     await project.save()
-    onProgress?.(`第 ${next.index + 1} 镜首帧已用第 ${shot.index + 1} 镜末帧`)
+    onProgress?.(`第 ${next.index + 1} 镜首帧候选已保存，采用后生效；自动链仍按已采用视频衔接。`)
   } catch (e: any) {
     // 抽帧失败不影响本镜结果，下一镜仍会实时从上一镜视频里截
     onProgress?.(`末帧固化失败，下一镜出片时会实时截取：${e?.message || e}`)
@@ -1121,26 +1173,6 @@ function sortNodeIdsByShotIndex(p: Project, ids: string[]): string[] {
     return idx ?? Number.MAX_SAFE_INTEGER
   }
   return [...ids].sort((a, b) => rank(a) - rank(b))
-}
-
-/** 这张图还被别处用着吗？决定「重截尾帧」时旧图能不能顺手清掉。 */
-function assetStillInUse(p: Project, assetId: ID): boolean {
-  for (const n of p.canvas?.nodes ?? []) {
-    if (n.data.outputAssetId === assetId || (n.data.outputAssetIds ?? []).includes(assetId)) return true
-    if ((n.data.referenceAssetIds ?? []).includes(assetId)) return true
-    if (n.data.firstFrameAssetId === assetId || n.data.lastFrameAssetId === assetId) return true
-  }
-  for (const s of p.shots ?? []) {
-    if (
-      s.imageAssetId === assetId ||
-      s.boardAssetId === assetId ||
-      s.firstFrameAssetId === assetId ||
-      s.lastFrameAssetId === assetId
-    ) {
-      return true
-    }
-  }
-  return false
 }
 
 /**
@@ -1184,12 +1216,11 @@ export async function grabVideoLastFrameNode(
   const existing = p.canvas.nodes.find((n) => n.id === frameNodeId)
   if (existing) {
     const old = existing.data.outputAssetId
-    existing.data = { ...existing.data, label, outputAssetId: asset.id }
+    await publishGeneratedResource(p.id, { type: 'imageGen', id: existing.id }, { output: asset.id })
+    existing.data = { ...existing.data, label }
     existing.status = 'success'
     existing.error = undefined
-    if (old && old !== asset.id && !assetStillInUse(p, old)) {
-      await assets.remove(old).catch(() => undefined)
-    }
+
   } else {
     // 落在自由创作区最右侧，纵向跟这个视频对齐——一眼看出是哪一镜截出来的，
     // 又不会压到右边的口播/合成分组上。
@@ -1249,16 +1280,57 @@ export function rebindShotScenes() {
   }
 }
 
-export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateShotVideoUnversioned(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+  const source = { ...refreshShot(shot.id) }
+  return withPromptGeneration(`shotVideo:${source.id}`, source.compiledVideoPrompt ?? '', signal,
+    trace => generateTrackedShotVideo(source, trace, onProgress, signal))
+}
+
+async function generateTrackedVideo(
+  trace: PromptGenerationTrace,
+  input: VideoGenInput,
+  progress?: (msg: string) => void,
+  referenceOverride?: GenerationRecord['promptReferences']
+) {
+  const result = await generateVideo({
+    ...input,
+    onTaskSubmitted: async taskId => {
+      await trace.submitted(taskId)
+      await input.onTaskSubmitted?.(taskId)
+    }
+  }, progress)
+  const references = referenceOverride ?? input.referenceBindings?.map(({ id, kind, number }, index) => ({ assetId: id, kind, number: number ?? index + 1 }))
+  return { ...result, generation: trace.tag(result.generation, references) }
+}
+
+async function generateTrackedShotVideo(
+  shot: Shot,
+  trace: PromptGenerationTrace,
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal
+) {
   ensureNotCancelled(signal)
-  shot = refreshShot(shot.id)
+  const draft = shot.compiledVideoPrompt
   const project = useProjectStore()
   const assets = useAssetsStore()
-  if (!project.current) throw new Error('没有打开的项目')
-  const syncProfile = getVideoConfig(canvasVideoNodeForShot(shot)?.data.videoProfileId || shot.videoProfileId)
-  const audioSyncWorkflow = autodlWorkflowForProfile(syncProfile)?.mode === 'audio-sync'
-  const speechPolicy = shotSpeechPolicy(shot, project.current, audioSyncWorkflow)
-  const speechIssue = speechPolicyIssue(speechPolicy, isNativeH3VideoProfile(syncProfile) && canvasVideoNodeForShot(shot)?.data.videoAudioEnabled === false)
+  const liveOwner = project.current
+  if (!liveOwner) throw new Error('没有打开的项目')
+  let owner = resourceInputProject(liveOwner, { type: 'shotVideo', id: shot.id })
+  shot = owner.shots.find(s => s.id === shot.id) || shot
+  const videoNode = () => owner.canvas?.nodes.find(n => n.type === 'shotVideo' && n.data.shotId === shot.id)
+  const ensureOwner = () => {
+    if (project.current?.id !== liveOwner.id) throw new Error('已切换项目，停止回填分镜生成结果')
+  }
+  const setTask = (taskId?: string) => project.mutateResourceProject(owner.id, p => {
+    const item = p.shots.find(s => s.id === shot.id)
+    if (item) item.videoTaskId = taskId
+  })
+  const syncProfile = getVideoConfig(videoNode()?.data.videoProfileId || shot.videoProfileId)
+  const videoModel = canvasVideoModelForShot(shot, owner)
+  const workflow = videoModel === 'wan-prime' ? undefined : autodlWorkflowForProfile(syncProfile)
+  const audioSyncWorkflow = workflow?.mode === 'audio-sync'
+  const speechPolicy = shotSpeechPolicy(shot, owner, audioSyncWorkflow)
+  const speechIssue = speechPolicyIssue(speechPolicy, isNativeH3VideoProfile(syncProfile) && videoNode()?.data.videoAudioEnabled === false)
   if (speechIssue) throw new Error(speechIssue)
   const requestSpeech = speechPolicy ? { shotAudioMode: speechPolicy.mode,
     voiceover: speechPolicy.speech || '', voiceMode: speechPolicy.mode === 'h3-dialogue' ? 'dialogue' as const : speechPolicy.mode === 'h3-voiceover' ? 'voiceover' as const : 'none' as const,
@@ -1266,76 +1338,77 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
   if (!audioSyncWorkflow && !(shot.compiledVideoPrompt || '').trim()) {
     throw new Error('图生视频提示词为空。请自己填写，或主动点击“优化提示词 / 按分镜重铺”；系统不会自动回填。')
   }
-  const aspectRatio = shotNodeAspect(project.current, shot.id, 'shotVideo')
+  const aspectRatio = shotNodeAspect(owner, shot.id, 'shotVideo')
   const videoSize = aspectToSize(aspectRatio)
   if (
-    project.current.pipelineMode === 'smart-speech' &&
-    project.current.speechWorkflow?.mode === 'digital-human'
+    owner.pipelineMode === 'smart-speech' &&
+    owner.speechWorkflow?.mode === 'digital-human'
   ) {
-    if (referenceAudioIds(canvasVideoNodeForShot(shot)?.data).length) throw new Error('数字人口播模式使用已生成的口播音频；请移除参考声音，或改用普通H3参考图模式。')
-    return regenerateDigitalHumanShot(shot, onProgress, signal)
+    if (referenceAudioIds(videoNode()?.data).length) throw new Error('数字人口播模式使用已生成的口播音频；请移除参考声音，或改用普通H3参考图模式。')
+    return regenerateDigitalHumanShot(shot, trace, onProgress, signal, owner)
   }
-  const boundProfile = canvasVideoNodeForShot(shot)?.data.videoProfileId || shot.videoProfileId
+  const boundProfile = videoNode()?.data.videoProfileId || shot.videoProfileId
   if (boundProfile) shot = { ...shot, videoProfileId: boundProfile }
-  const audioInput = autodlWorkflowForProfile(syncProfile)?.mode === 'fl2va' ? {} : await videoReferenceAudioInput(canvasVideoNodeForShot(shot))
-  const videoModel = canvasVideoModelForShot(shot)
-  const cloudConfig = getVideoConfig(canvasVideoProfileForShot(shot))
+  const audioInput = workflow?.mode === 'fl2va' ? {} : await videoReferenceAudioInput(videoNode())
+  const cloudConfig = getVideoConfig(canvasVideoProfileForShot(shot, owner))
   if (audioSyncWorkflow) {
-    const node = canvasVideoNodeForShot(shot)
+    const node = videoNode()
     if (referenceAudioIds(node?.data).length !== 1 || !audioInput.referenceAudioBlob) throw new Error('数字人口播需要且仅支持一段驱动音频')
     const frameId = node?.data.firstFrameAssetId || shot.firstFrameAssetId || shot.imageAssetId
     const imageBlob = frameId ? await tryLoadRefImageBlob(frameId) : undefined
     if (!imageBlob) throw new Error('数字人口播需要一张可读取的人物图片')
-    const result = await generateVideo({
+    const result = await generateTrackedVideo(trace, {
       audioSync: true, audioBlob: audioInput.referenceAudioBlob, referenceAudio: audioInput.referenceAudio, referenceAudios: audioInput.referenceAudios,
-      imageBlob, prompt: '数字人口播（上传音频驱动）', promptAsIs: true, videoGenerationMode: 'audio-sync',
+      imageBlob, referenceBindings: videoReferenceBindings(frameId ? [frameId] : [], referenceAudioIds(node?.data)),
+      prompt: '数字人口播（上传音频驱动）', promptAsIs: true, videoGenerationMode: 'audio-sync',
       duration: shot.duration, width: videoSize.width, height: videoSize.height, aspectRatio,
-      videoModel, videoProfileId: canvasVideoProfileForShot(shot), videoResolution: canvasVideoResolutionForShot(shot, videoModel),
+      videoModel, videoProfileId: canvasVideoProfileForShot(shot, owner), videoResolution: canvasVideoResolutionForShot(shot, videoModel, owner),
       ...requestSpeech, signal, resumeTaskId: shot.videoTaskId,
-      onTaskSubmitted: async taskId => { project.updateShot(shot.id, { videoTaskId: taskId }); await project.save() }
+      onTaskSubmitted: taskId => setTask(taskId)
     }, onProgress)
     const quality = await reviewVideoQuality(result.blob, result.prompt, signal)
     if (!quality.passed) throw new Error(`视频文件无效：${quality.issues.join('；')}`)
-    const asset = await assets.add(result.blob, 'video', 'ai-generated', { generation: result.generation, filename: `video_${shot.index + 1}_${Date.now().toString(36)}`, prompt: result.prompt, projectId: project.current.id, shotId: shot.id })
-    project.assignShotVideo(shot.id, asset.id); project.updateShot(shot.id, { videoTaskId: undefined, duration: result.duration }); await project.save()
+    const asset = await assets.add(result.blob, 'video', 'ai-generated', { generation: result.generation, filename: `video_${shot.index + 1}_${Date.now().toString(36)}`, prompt: result.prompt, projectId: owner.id, shotId: shot.id })
+    await trace.result(asset)
+    await publishGeneratedResource(asset.projectId!, { type: 'shotVideo', id: shot.id }, { output: asset.id }); await setTask()
     return asset
   }
   if (videoModel !== 'wan-prime' && videoModel !== 'h3-v5' && isDashScopeEndpoint(cloudConfig) && !cloudConfig.adapter?.type) {
-    if (shot.h3GenMode === 'fl2va' || project.current.settings.h3ShotChainMode === 'fl2va') throw new Error('百炼单张首帧接入请关闭 H3 首尾帧链模式')
+    if (shot.h3GenMode === 'fl2va' || owner.settings.h3ShotChainMode === 'fl2va') throw new Error('百炼单张首帧接入请关闭 H3 首尾帧链模式')
     const frameId = shot.firstFrameAssetId || shot.imageAssetId
     const imageBlob = frameId ? await tryLoadRefImageBlob(frameId) : undefined
     if (cloudConfig.workflowId.includes('i2v') && !imageBlob) throw new Error('请先生成或选用本镜单幅配图作为万相首帧')
-    const result = await generateVideo({
+    const result = await generateTrackedVideo(trace, {
       ...audioInput,
-      referenceBindings: videoReferenceBindings(frameId ? [frameId] : [], referenceAudioIds(canvasVideoNodeForShot(shot)?.data), canvasVideoNodeForShot(shot)?.data.videoReferenceOrder),
-      imageBlob: imageBlob || undefined, prompt: shot.compiledVideoPrompt!, promptAsIs: true,
+      referenceBindings: videoReferenceBindings(frameId ? [frameId] : [], referenceAudioIds(videoNode()?.data), videoNode()?.data.videoReferenceOrder),
+      imageBlob: imageBlob || undefined, prompt: draft ?? '', promptAsIs: true,
       duration: shot.duration, width: videoSize.width, height: videoSize.height,
-      aspectRatio, videoAspectAuto: canvasVideoNodeForShot(shot)?.data.videoAspectAuto,
-      videoModel, videoProfileId: canvasVideoProfileForShot(shot), videoResolution: canvasVideoResolutionForShot(shot, videoModel), ...requestSpeech, signal, resumeTaskId: shot.videoTaskId,
-      onTaskSubmitted: async (taskId) => { project.updateShot(shot.id, { videoTaskId: taskId }); await project.save() }
+      aspectRatio, videoAspectAuto: videoNode()?.data.videoAspectAuto,
+      videoModel, videoProfileId: canvasVideoProfileForShot(shot, owner), videoResolution: canvasVideoResolutionForShot(shot, videoModel, owner), ...requestSpeech, signal, resumeTaskId: shot.videoTaskId,
+      onTaskSubmitted: taskId => setTask(taskId)
     }, onProgress)
     const quality = await reviewVideoQuality(result.blob, result.prompt, signal)
     if (!quality.passed) throw new Error(`视频文件无效：${quality.issues.join('；')}`)
     const asset = await assets.add(result.blob, 'video', 'ai-generated', {
       generation: result.generation,
       filename: `video_${shot.index + 1}_${Date.now().toString(36)}`, prompt: result.prompt,
-      projectId: project.current.id, shotId: shot.id
+      projectId: owner.id, shotId: shot.id
     })
-    project.assignShotVideo(shot.id, asset.id)
-    project.updateShot(shot.id, { videoTaskId: undefined })
-    await project.save()
+    await trace.result(asset)
+    await publishGeneratedResource(asset.projectId!, { type: 'shotVideo', id: shot.id }, { output: asset.id })
+    await setTask()
     return asset
   }
   const chainFl2va =
     (!autodlWorkflowForProfile(cloudConfig) || autodlWorkflowForProfile(cloudConfig)?.mode === 'fl2va') &&
     videoModel !== 'wan-prime' &&
-    (project.current.settings.h3ShotChainMode || 'auto') === 'fl2va'
+    (owner.settings.h3ShotChainMode || 'auto') === 'fl2va'
   const perShotFl2va = shotUsesFl2va(shot, videoModel)
   // 链模式凑不齐首尾帧时降级出片，但首帧（上一镜末帧）仍然要带进常规流程，
   // 否则「首尾帧链」一降级就断成互不相干的镜头。
   let chainFirstBlob: Blob | undefined
   if (perShotFl2va || chainFl2va) {
-    const ordered = [...project.current.shots].sort((a, b) => a.index - b.index)
+    const ordered = [...owner.shots].sort((a, b) => a.index - b.index)
     // 按真实位置找前后镜与首尾，别拿 index 硬算：删过镜头后 index 可能不连续。
     const pos = ordered.findIndex((item) => item.id === shot.id)
     const prevShot = pos > 0 ? ordered[pos - 1] : undefined
@@ -1344,8 +1417,10 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
     // 首帧优先级：手动选的首帧 > 上一镜视频末帧（链模式，保证镜头连续） > 本镜配图
     // 读图一律用软读取：图丢了只当没有这张图，不能让「资源缺失」变成整条链路的阻断。
     let firstBlob: Blob | undefined
+    let firstSource: { assetId: string; kind: 'image' | 'video' } | undefined
     if (shot.firstFrameAssetId) {
       firstBlob = await tryLoadRefImageBlob(shot.firstFrameAssetId)
+      if (firstBlob) firstSource = { assetId: shot.firstFrameAssetId, kind: 'image' }
     }
     if (!firstBlob && chainFl2va && !isFirstShot) {
       const prevVideoId = prevShot?.videoAssetId
@@ -1353,12 +1428,14 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
       if (prevVideoBlob) {
         onProgress?.('截取上一镜视频末帧作为本镜首帧…')
         firstBlob = await extractVideoLastFrame(prevVideoBlob).catch(() => undefined)
+        if (firstBlob && prevVideoId) firstSource = { assetId: prevVideoId, kind: 'video' }
       } else {
         onProgress?.('上一镜还没有视频，先落回本镜配图作为首帧。')
       }
     }
     if (!firstBlob && shot.imageAssetId) {
       firstBlob = await tryLoadRefImageBlob(shot.imageAssetId)
+      if (firstBlob) firstSource = { assetId: shot.imageAssetId, kind: 'image' }
     }
     if (!firstBlob) {
       // 手动模式是用户在这一镜上明说的意图，缺首帧必须拦住并说清怎么解决。
@@ -1377,13 +1454,18 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
     }
     // 尾帧优先级：手动选的尾帧 > 下一镜配图（链模式，给下一镜留衔接落点）
     let lastBlob: Blob | undefined
+    let lastSourceId: string | undefined
     if (shot.lastFrameAssetId) {
       lastBlob = await tryLoadRefImageBlob(shot.lastFrameAssetId)
+      if (lastBlob) lastSourceId = shot.lastFrameAssetId
     }
     if (!lastBlob && chainFl2va) {
       // 下一镜的配图、或下一镜已经被链固化过的首帧，都能当作本镜尾帧的落点
       const tailId = nextShot?.imageAssetId || nextShot?.firstFrameAssetId
-      if (tailId) lastBlob = await tryLoadRefImageBlob(tailId)
+      if (tailId) {
+        lastBlob = await tryLoadRefImageBlob(tailId)
+        if (lastBlob) lastSourceId = tailId
+      }
     }
     if (!lastBlob) {
       if (perShotFl2va) {
@@ -1396,17 +1478,17 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
     if (firstBlob && lastBlob) {
       onProgress?.('读取首帧和尾帧…')
       const promptStyle = getVideoPromptStyle()
-      const cast = subjectsForShot(shot, project.current)
-      const scene = sceneForShot(shot, project.current)
+      const cast = subjectsForShot(shot, owner)
+      const scene = sceneForShot(shot, owner)
       const place = resolveShotPlace(shot, scene)
       const spoken = spokenTextOnly(shot.voiceover || '')
       const visibleSpeaker = (shot.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()
       const onScreenNames = cast.map((subject) => subject.name)
       const voiceMode = spoken ? resolveH3VoiceMode(shot, onScreenNames) : 'none'
-      shot = refreshShot(shot.id)
-      const officialPrompt = videoSendPrompt(shot, project.current)
+      shot = owner.shots.find(s => s.id === shot.id) || shot
+      const officialPrompt = draft ?? ''
       onProgress?.('使用节点上的完整提示词出视频（首尾帧）…')
-      const result = await generateVideo(
+      const result = await generateTrackedVideo(trace,
         {
           ...audioInput,
           referenceBindings: videoReferenceBindings([shot.firstFrameAssetId || shot.imageAssetId!, shot.lastFrameAssetId!].filter(Boolean), []),
@@ -1414,12 +1496,12 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
           lastFrameBlob: lastBlob,
           prompt: officialPrompt,
           promptAsIs: true,
-          aesthetic: project.current.script?.h3Aesthetic || project.current.script?.aesthetic,
+          aesthetic: owner.script?.h3Aesthetic || owner.script?.aesthetic,
           audioDescription: shot.audioDescription,
           voiceover: spoken,
           voiceMode,
           speakerHint: shot.speakerHint,
-          speakerVoice: resolveShotSpeakerVoice(shot, project.current),
+          speakerVoice: resolveShotSpeakerVoice(shot, owner),
           speakerName: visibleSpeaker,
           onScreenNames,
           sceneName: place.name,
@@ -1432,19 +1514,20 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
           cameraMovement: shot.cameraMovement,
           promptStyle,
           videoModel: 'h3',
-          videoProfileId: canvasVideoProfileForShot(shot),
-          videoResolution: canvasVideoResolutionForShot(shot, videoModel),
-          videoAudioEnabled: canvasVideoNodeForShot(shot)?.data.videoAudioEnabled,
+          videoProfileId: canvasVideoProfileForShot(shot, owner),
+          videoResolution: canvasVideoResolutionForShot(shot, videoModel, owner),
+          videoAudioEnabled: videoNode()?.data.videoAudioEnabled,
           h3GenMode: 'fl2va',
           mode: 'I2VA',
           ...requestSpeech, signal,
           resumeTaskId: shot.videoTaskId,
-          onTaskSubmitted: async (taskId) => {
-            project.updateShot(shot.id, { videoTaskId: taskId })
-            await project.save()
-          }
+          onTaskSubmitted: taskId => setTask(taskId)
         },
-        onProgress
+        onProgress,
+        [
+          ...(firstSource ? [{ ...firstSource, number: 1 }] : []),
+          ...(lastSourceId ? [{ assetId: lastSourceId, kind: 'image' as const, number: 2 }] : [])
+        ]
       )
       onProgress?.('校验视频文件...')
       const quality = await reviewVideoQuality(result.blob, result.prompt, signal)
@@ -1453,29 +1536,37 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
         generation: result.generation,
         filename: `video_${shot.index + 1}_${Date.now().toString(36)}`,
         prompt: result.prompt,
-        projectId: project.current.id,
+        projectId: owner.id,
         shotId: shot.id
       })
-      project.assignShotVideo(shot.id, asset.id)
-      project.updateShot(shot.id, { videoTaskId: undefined })
-      await project.save()
-      if (chainFl2va) await chainLastFrameToNextShot(shot, asset.id, onProgress)
+      await trace.result(asset)
+      await publishGeneratedResource(asset.projectId!, { type: 'shotVideo', id: shot.id }, { output: asset.id })
+      await setTask()
+      if (chainFl2va && project.current?.id === owner.id && project.current.shots.find(s => s.id === shot.id)?.videoAssetId === asset.id) await chainLastFrameToNextShot(shot, asset.id, onProgress)
       return asset
     }
     // 链模式这里没走成首尾帧：把已经拿到的首帧留给常规流程，别让衔接断掉
     if (chainFl2va && firstBlob) chainFirstBlob = firstBlob
   }
-  shot = await ensureShotVideoRefs(shot, onProgress, signal)
+  await ensureShotVideoRefs(shot, onProgress, signal)
+  ensureOwner()
+  const supplemented = resourceInputProject(liveOwner, { type: 'shotVideo', id: shot.id })
+  for (const target of allResourceTargets(owner)) {
+    const before = resourceOutputs(owner, target), after = resourceOutputs(supplemented, target)
+    if (!Object.keys(before).length && Object.keys(after).length) writeResourceOutputs(owner, target, after)
+  }
+  shot = owner.shots.find(s => s.id === shot.id) || shot
+  captureResourceRunInput(owner, { type: 'shotVideo', id: shot.id })
 
-  const stillMode = stillModeForShot(shot, project.current)
-  const allEntries = collectShotVideoEntries(shot, project.current)
-  let packed = packVideoRefEntries(allEntries, 9, canvasVideoNodeForShot(shot)?.data.videoReferenceOrder)
+  const stillMode = stillModeForShot(shot, owner)
+  const allEntries = collectShotVideoEntries(shot, owner)
+  let packed = packVideoRefEntries(allEntries, 9, videoNode()?.data.videoReferenceOrder)
   if (chainFirstBlob) {
     // 把上一镜末帧固化成一张参考图并排在最前，常规出片也从它起手
     try {
       const chained = await assets.add(chainFirstBlob, 'image', 'ai-generated', {
         filename: `shot${shot.index + 1}_chainstart_${Date.now().toString(36)}`,
-        projectId: project.current.id,
+        projectId: owner.id,
         shotId: shot.id
       })
       packed = [
@@ -1509,8 +1600,8 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
   if (stillMode === 'keyframe' && !packed.some((entry) => entry.kind === 'keyframe')) {
     throw new Error('没有本镜四宫格关键帧，无法出视频。当前模型需要分镜关键帧。')
   }
-  if ((project.current.scenes ?? []).length && !packed.some((entry) => entry.kind === 'scene')) {
-    const scene = sceneAssetForShot(shot, project.current)
+  if ((owner.scenes ?? []).length && !packed.some((entry) => entry.kind === 'scene')) {
+    const scene = sceneAssetForShot(shot, owner)
     throw new Error(
       scene
         ? `没有场景「${scene.name}」的场景图，无法出视频。请先生成该场景图。`
@@ -1540,8 +1631,8 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
   }
 
   const promptStyle = getVideoPromptStyle()
-  const cast = subjectsForShot(shot, project.current)
-  const scene = sceneForShot(shot, project.current)
+  const cast = subjectsForShot(shot, owner)
+  const scene = sceneForShot(shot, owner)
   const place = resolveShotPlace(shot, scene)
   const spoken = spokenTextOnly(shot.voiceover || '')
   const visibleSpeaker = (shot.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()
@@ -1549,13 +1640,8 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
   const voiceMode = spoken ? resolveH3VoiceMode(shot, onScreenNames) : 'none'
   const imageSlots = buildH3ImageSlots(packed)
   const imageAssignments = imageSlots.map((slot) => slot.job)
-  const hasIdentityRefs = packed.some(
-    (entry) => entry.kind === 'character' || entry.kind === 'scene' || entry.kind === 'board'
-  )
-  const hasKeyframeFrame = packed.some((entry) => entry.kind === 'keyframe')
-  const h3Mode = hasKeyframeFrame || hasIdentityRefs || packed.length > 1 ? 'R2VA' : 'I2VA'
-  shot = refreshShot(shot.id)
-  const officialPrompt = videoSendPrompt(shot, project.current)
+  shot = owner.shots.find(s => s.id === shot.id) || shot
+  const officialPrompt = draft ?? ''
   onProgress?.('使用节点上的完整提示词出视频…')
   const slotNames = packed.map((entry, index) =>
     entry.kind === 'character'
@@ -1569,20 +1655,20 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
             : `图${index + 1}故事看板`
   )
   onProgress?.(`生成视频（${slotNames.join('、')}）…`)
-  const result = await generateVideo(
+  const result = await generateTrackedVideo(trace,
     {
       ...audioInput,
-      referenceBindings: videoReferenceBindings(packed.map(item => item.id), referenceAudioIds(canvasVideoNodeForShot(shot)?.data), canvasVideoNodeForShot(shot)?.data.videoReferenceOrder),
+      referenceBindings: videoReferenceBindings(packed.map(item => item.id), referenceAudioIds(videoNode()?.data), videoNode()?.data.videoReferenceOrder),
       imageBlob: blobs[0],
       referenceImages: blobs.slice(1),
       prompt: officialPrompt,
       promptAsIs: true,
-      aesthetic: project.current.script?.h3Aesthetic || project.current.script?.aesthetic,
+      aesthetic: owner.script?.h3Aesthetic || owner.script?.aesthetic,
       audioDescription: shot.audioDescription,
       voiceover: spoken,
       voiceMode,
       speakerHint: shot.speakerHint,
-      speakerVoice: resolveShotSpeakerVoice(shot, project.current),
+      speakerVoice: resolveShotSpeakerVoice(shot, owner),
       speakerName: visibleSpeaker,
       onScreenNames,
       sceneName: place.name,
@@ -1597,17 +1683,14 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
       cameraMovement: shot.cameraMovement,
       promptStyle,
       videoModel,
-      videoProfileId: canvasVideoProfileForShot(shot),
-      videoResolution: canvasVideoResolutionForShot(shot, videoModel),
-      videoAudioEnabled: canvasVideoNodeForShot(shot)?.data.videoAudioEnabled,
+      videoProfileId: canvasVideoProfileForShot(shot, owner),
+      videoResolution: canvasVideoResolutionForShot(shot, videoModel, owner),
+      videoAudioEnabled: videoNode()?.data.videoAudioEnabled,
       h3GenMode: 'reference',
-      mode: h3Mode,
+      mode: 'R2VA',
       ...requestSpeech, signal,
       resumeTaskId: shot.videoTaskId,
-      onTaskSubmitted: async (taskId) => {
-        project.updateShot(shot.id, { videoTaskId: taskId })
-        await project.save()
-      }
+      onTaskSubmitted: taskId => setTask(taskId)
     },
     onProgress
   )
@@ -1618,12 +1701,12 @@ export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) =
     generation: result.generation,
     filename: `video_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt: result.prompt,
-    projectId: project.current.id,
+    projectId: owner.id,
     shotId: shot.id
   })
-  project.assignShotVideo(shot.id, asset.id)
-  project.updateShot(shot.id, { videoTaskId: undefined })
-  await project.save()
+  await trace.result(asset)
+  await publishGeneratedResource(asset.projectId!, { type: 'shotVideo', id: shot.id }, { output: asset.id })
+  await setTask()
   return asset
 }
 
@@ -1651,48 +1734,35 @@ export async function rewriteShotPerformance(shot: Shot, signal?: AbortSignal): 
 }
 
 /** 把节点上现有的提示词编成 H3 官方格式。以框里的原文为准，不拿空口播栏覆盖台词。 */
-export async function optimizeShotVideoPrompt(shot: Shot, signal?: AbortSignal): Promise<string> {
+export function optimizeShotVideoPrompt(shot: Shot, signal?: AbortSignal, skills?: readonly Skill[]): Promise<string> {
+  const nodeId = `shotVideo:${shot.id}`
+  const selected = skills ?? selectedPromptSkills(nodeId)
+  return optimizeCoachedCanvasPrompt(nodeId, selected, signal)
+}
+
+async function compileShotVideoPrompt(shot: Shot, signal?: AbortSignal, skillPrompt?: string): Promise<string> {
   const project = useProjectStore()
   if (!project.current) throw new Error('没有打开的项目')
   shot = refreshShot(shot.id)
   const p = project.current
   const aspectRatio = shotNodeAspect(p, shot.id, 'shotVideo')
   const videoSize = aspectToSize(aspectRatio)
-  const packed = packVideoRefEntries(collectShotVideoEntries(shot, p), 9, canvasVideoNodeForShot(shot)?.data.videoReferenceOrder)
-  const imageSlots = buildH3ImageSlots(packed)
+  const input = shotH3PromptInput(shot, p, shot.compiledVideoPrompt?.trim() || shot.videoPrompt || shot.visualPrompt || shot.title)
+  if (!input) throw new Error('当前分镜没有使用 H3 视频接入')
   const cast = subjectsForShot(shot, p)
   const scene = sceneForShot(shot, p)
   const place = resolveShotPlace(shot, scene)
-  const onScreenNames = cast.map((item) => item.name)
-  const nodeText = compileVideoReferenceTokens((shot.compiledVideoPrompt || '').trim(), videoReferenceBindings(packed.map(item => item.id), referenceAudioIds(canvasVideoNodeForShot(shot)?.data), canvasVideoNodeForShot(shot)?.data.videoReferenceOrder), true)
-  const usableNodeText = nodeText && !compiledH3PromptNeedsRebuild(nodeText) ? nodeText : ''
-  const performance = (shot.videoPrompt || '').trim()
-  const brief = shotDirectorBrief(shot, p)
-  const source = [
-    performance ? `【本镜场记，剧情与动作以此为准，不是台词】\n${performance}` : '',
-    brief ? `【分镜字段与可见画面，补足具体道具、空间和动作】\n${brief}` : '',
-    usableNodeText ? `【用户保留的已有成片稿，只吸收其中独有的有效细节】\n${usableNodeText}` : '',
-    shot.voiceover?.trim() ? `【口播栏，只有这里和引号里的原词才是台词】\n${shot.voiceover.trim()}` : ''
-  ]
-    .filter(Boolean)
-    .join('\n\n')
+  const onScreenNames = cast.map(item => item.name)
   const policy = shotSpeechPolicy(shot, p)
   const issue = speechPolicyIssue(policy)
   if (issue) throw new Error(issue)
   const voiceMode = policy?.mode === 'h3-dialogue' ? 'dialogue' : policy?.mode === 'h3-voiceover' ? 'voiceover' : 'none'
   const trustedVoiceover = voiceMode === 'none' ? '' : policy?.speech || ''
   const visibleSpeaker = (shot.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()
-  const castNotes = cast
-    .map((item, i) => {
-      const look = [item.role, item.description].filter(Boolean).join('。')
-      return `S${i + 1} ${item.name}${look ? `：${look}` : ''}`
-    })
-    .join('\n')
-  const compiled = ensurePictureIdentity(
-    await compileH3OfficialPrompt({
-    prompt: [source, castNotes ? `人物（必须写清图1图2图3分别是谁；正文用这些人名。场记不是台词，只有引号/对白栏里的原词才进 <d>）：\n${castNotes}` : '']
-      .filter(Boolean)
-      .join('\n\n'),
+  const compiled = await compileH3OfficialPrompt({
+    ...input, skillPrompt,
+    productionNotes: [shotDirectorBrief(shot, p), shot.videoPrompt,
+      ...cast.map(item => [item.name, item.role, item.description].filter(Boolean).join(' · '))].filter(Boolean).join('\n'),
     aesthetic: p.script?.h3Aesthetic || p.script?.aesthetic,
     audioDescription: shot.audioDescription,
     voiceover: trustedVoiceover,
@@ -1707,9 +1777,6 @@ export async function optimizeShotVideoPrompt(shot: Shot, signal?: AbortSignal):
     sceneLighting: place.lighting,
     sceneAnchor: scene?.mainAnchor,
     shotTitle: shot.title,
-    imageAssignments: imageSlots.map((slot) => slot.job),
-    imageSlots,
-    duration: shot.duration,
     width: videoSize.width,
     height: videoSize.height,
     aspectRatio,
@@ -1720,14 +1787,8 @@ export async function optimizeShotVideoPrompt(shot: Shot, signal?: AbortSignal):
     continuity: shot.continuity,
     purpose: shot.purpose,
     promptStyle: getVideoPromptStyle(),
-    mode: 'R2VA',
-    forceIntegrated: true,
     signal
-  }),
-    { prompt: '', imageSlots, duration: shot.duration }
-  )
-  project.setShotVideoPrompt(shot.id, compiled)
-  await project.save()
+  })
   return compiled
 }
 
@@ -1754,7 +1815,7 @@ function speakerSubject(shot: Shot, p: Project): Subject | undefined {
   })
 }
 
-export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateShotAudioUnversioned(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   const assets = useAssetsStore()
@@ -1762,8 +1823,10 @@ export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) =
   if (!needsExternalTts(shot, project.current)) throw new Error('该分镜未选择后期 TTS，不需要生成独立配音')
   const text = spokenTextOnly(shot.voiceover || '')
   if (!text) throw new Error('该分镜没有口播文案')
-  const p = project.current
+  const p = resourceInputProject(project.current, { type: 'audio', id: shot.id })
+  shot = p.shots.find(s => s.id === shot.id) || shot
   const speaker = speakerSubject(shot, p)
+  const audioFacts: GenerationRecord = { version: 1, kind: 'audio', createdAt: Date.now(), model: getTtsConfig().model, prompt: text, voice: p.settings.ttsVoice }
   let blob: Blob
   if (speaker?.voiceRefAssetId || speaker?.clonedVoiceId) {
     // 角色卡带了参考音频：走声音复刻（百炼 Qwen3-TTS-VC），首次自动复刻并回填音色 ID
@@ -1780,9 +1843,10 @@ export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) =
       )
       voiceId = cloned.voiceId
       voiceModel = cloned.model
-      project.updateSubject(speaker.id, { clonedVoiceId: voiceId, clonedVoiceModel: voiceModel })
-      await project.save()
+      await project.mutateResourceProject(p.id, latest => { const item = latest.subjects?.find(s => s.id === speaker.id); if (item) { item.clonedVoiceId = voiceId; item.clonedVoiceModel = voiceModel } })
     }
+    audioFacts.model = voiceModel; audioFacts.voice = voiceId
+    if (speaker.voiceRefAssetId) audioFacts.promptReferences = [{ assetId: speaker.voiceRefAssetId, kind: 'audio', number: 1 }]
     onProgress?.(`用「${speaker.name}」的音色合成口播...`)
     blob = await synthesizeClonedSpeech(text, voiceId, voiceModel, signal)
   } else {
@@ -1793,6 +1857,7 @@ export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) =
     ]
       .filter(Boolean)
       .join('；')
+    audioFacts.voiceInstruction = instruction
     const result = await generateSpeech({
       text,
       voice: p.settings.ttsVoice,
@@ -1805,13 +1870,62 @@ export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) =
   const quality = await reviewSpeechQuality(blob, text, shot.duration)
   if (!quality.passed) throw new Error(`配音文件或时长校验未通过：${quality.issues.join('；')}。${quality.retryHint || ''}`)
   const asset = await assets.add(blob, 'audio', 'ai-generated', {
+    generation: audioFacts,
     filename: `voice_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt: text,
     projectId: p.id,
     shotId: shot.id
   })
-  project.assignShotAudio(shot.id, asset.id)
+  await publishGeneratedResource(asset.projectId!, { type: 'audio', id: shot.id }, { output: asset.id })
   await project.save()
+  return asset
+}
+
+async function generateFreeformAudioUnversioned(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+  ensureNotCancelled(signal)
+  const project = useProjectStore()
+  const assets = useAssetsStore()
+  const current = project.current && resourceInputProject(project.current, { type: 'audioGen', id: nodeId })
+  const node = current?.canvas?.nodes.find(item => item.id === nodeId)
+  if (!current || node?.type !== 'audioGen') throw new Error('找不到音频节点')
+  const text = spokenTextOnly(node.data.prompt || '')
+  if (!text) throw new Error('先写下可朗读的文案')
+  const model = node.data.ttsModel || useSettingsStore().config.tts.model
+  const audioFacts: GenerationRecord = { version: 1, kind: 'audio', createdAt: Date.now(), model, prompt: text, voice: current.settings.ttsVoice }
+  let blob: Blob
+  if (modelAcceptsReferenceAudio(model)) {
+    let voiceId = node.data.clonedVoiceId
+    let voiceModel = node.data.clonedVoiceModel || VOICE_CLONE_MODEL
+    if (!voiceId) {
+      const sample = node.data.referenceAudioAssetId ? await assets.getBlob(node.data.referenceAudioAssetId) : undefined
+      if (!sample) throw new Error('请先上传参考音频')
+      onProgress?.('复刻参考音色…')
+      const cloned = await cloneVoiceFromSample(sample, node.id.slice(-10), signal)
+      voiceId = cloned.voiceId
+      voiceModel = cloned.model
+      ensureNotCancelled(signal)
+      await project.mutateResourceProject(current.id, latest => {
+        const item = latest.canvas?.nodes.find(n => n.id === nodeId)
+        if (item) Object.assign(item.data, { clonedVoiceId: voiceId, clonedVoiceModel: voiceModel })
+      })
+    }
+    audioFacts.model = voiceModel; audioFacts.voice = voiceId
+    if (node.data.referenceAudioAssetId) audioFacts.promptReferences = [{ assetId: node.data.referenceAudioAssetId, kind: 'audio', number: 1 }]
+    onProgress?.('按参考音色合成…')
+    blob = await synthesizeClonedSpeech(text, voiceId, voiceModel, signal)
+  } else {
+    onProgress?.('合成音频…')
+    blob = (await generateSpeech({ text, model, voice: current.settings.ttsVoice, signal })).blob
+  }
+  ensureNotCancelled(signal)
+  if (!blob.size || !blob.type.startsWith('audio/')) throw new Error('配音服务返回的音频无效')
+  const asset = await assets.add(blob, 'audio', 'ai-generated', {
+    generation: audioFacts,
+    filename: `audio_${Date.now().toString(36)}`,
+    prompt: text,
+    projectId: current.id
+  })
+  await publishGeneratedResource(current.id, { type: 'audioGen', id: nodeId }, { output: asset.id })
   return asset
 }
 
@@ -1840,11 +1954,43 @@ export async function archivePlayToScriptLibrary(
   }
 }
 
+function ensurePlayNode() {
+  const project = useProjectStore()
+  if (project.current && !project.current.canvas?.nodes.some(n => n.id === 'script')) {
+    project.addCanvasNode({ id: 'script', type: 'script', position: { x: 24, y: 24 }, data: { label: project.current.script?.topic || '剧本', kind: 'scriptDoc' }, status: 'success' })
+  }
+}
+
+/** Persist a finished draft verbatim. The caller must supply the user's confirmed text. */
+export async function runSavePlay(text: string, onProgress?: (message: string) => void, signal?: AbortSignal) {
+  ensureNotCancelled(signal)
+  const project = useProjectStore(), current = project.current
+  const content = text.trim()
+  if (!current) throw Error('请先创建项目')
+  if (content.length < 80 || !/(?:^#{1,4}\s+.*(?:场景|场次|第.+场)|^\d+-\d+\s|^(?:内景|外景|内[／/]外景))/m.test(content)) {
+    throw Error('请提供已完成的分场剧本正文；创作要求或梗概请使用 generate_play')
+  }
+  const topic = playTitleOf({ content }) || current.script?.topic || current.name
+  project.setScript({
+    id: current.script?.id || `s_${Date.now().toString(36)}`, keywords: [], style: 'cinematic',
+    aspectRatio: current.settings.aspectRatio, shotDuration: current.settings.defaultShotDuration || 5, createdAt: Date.now(),
+    ...current.script, topic, content, playReady: true
+  })
+  project.applyPlayTitle(topic)
+  ensurePlayNode()
+  project.setCanvas(rebuildCanvasGraph(current))
+  if (current.pipelineMode !== 'img2video') project.setPlayApproved(false)
+  ensureNotCancelled(signal)
+  await project.save()
+  await archivePlayToScriptLibrary(current, { mode: 'write', onLog: onProgress })
+  onProgress?.('已保存完整剧本原文，无需重新生成')
+}
+
 export async function runGeneratePlay(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
   model?: string,
-  opts?: { mode?: 'write' | 'continue'; hint?: string; brief?: string }
+  opts?: { mode?: 'write' | 'continue'; hint?: string; brief?: string; skillPrompt?: string }
 ) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
@@ -1911,6 +2057,7 @@ export async function runGeneratePlay(
       model: resolveLlmModel(model),
       playMode: continueMode ? 'continue' : 'write',
       continueHint: opts?.hint,
+      skillPrompt: opts?.skillPrompt,
       workflowMode: project.current.script.workflowMode
     },
     onProgress,
@@ -1941,6 +2088,7 @@ export async function runGeneratePlay(
       content: run.result.playMarkdown
     })
   )
+  ensurePlayNode()
   if (!continueMode) {
     project.setCanvas(rebuildCanvasGraph(project.current, false))
   }
@@ -2016,6 +2164,7 @@ function mergeSubjectAssets(next: Subject[], prev: Subject[]): Subject[] {
         ? fresh.voicePrompt
         : old.voicePrompt || fresh.voicePrompt,
     id: old.id,
+    sheetPrompt: old.sheetPrompt?.trim() ? old.sheetPrompt : fresh.sheetPrompt,
     designSheetAssetId: old.designSheetAssetId,
     designSheetHistoryIds: old.designSheetHistoryIds,
     propSheetAssetId: old.propSheetAssetId,
@@ -2029,6 +2178,8 @@ function mergeSceneAssets(next: Scene[], prev: Scene[]): Scene[] {
   return mergeByName(next, prev, 'scn', (fresh, old) => ({
     ...fresh,
     id: old.id,
+    platePrompt: old.platePrompt?.trim() ? old.platePrompt : fresh.platePrompt,
+    propSheetPrompt: old.propSheetPrompt?.trim() ? old.propSheetPrompt : fresh.propSheetPrompt,
     plateAssetId: old.plateAssetId,
     plateHistoryIds: old.plateHistoryIds,
     propSheetAssetId: old.propSheetAssetId,
@@ -2039,34 +2190,16 @@ function mergeSceneAssets(next: Scene[], prev: Scene[]): Scene[] {
 }
 
 function mergeShotAssets(next: Shot[], prev: Shot[]): Shot[] {
-  return next.map((shot, i) => {
-    const old = prev[i]
-    if (!old) return shot
-    return {
-      ...shot,
-      id: old.id,
-      boardAssetId: old.boardAssetId,
-      boardHistoryIds: old.boardHistoryIds,
-      imageAssetId: old.imageAssetId,
-      videoAssetId: old.videoAssetId,
-      audioAssetId: old.audioAssetId,
-      imageHistoryIds: old.imageHistoryIds,
-      videoHistoryIds: old.videoHistoryIds,
-      audioHistoryIds: old.audioHistoryIds,
-      referenceAssetIds: old.referenceAssetIds,
-      captionOverride: old.captionOverride,
-      notes: old.notes,
-      status: old.videoAssetId ? 'video-generated' : old.imageAssetId ? 'image-generated' : shot.status
-    }
-  })
+  return mergePlannedShotAssets(next, prev)
 }
 
-/** 第二步：从完整剧本提炼人物 / 场景 / 分镜。可指定只重提其中一组，已生成的图和视频按名字/镜号保留。 */
+/** 第二步：从完整剧本提炼人物 / 场景 / 分镜。可指定只重提其中一组，角色/场景按名字保留，分镜按原文身份与内容匹配素材。 */
 export async function runExtractStoryboard(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
   model?: string,
-  stage?: ExtractStage
+  stage?: ExtractStage,
+  skillPrompt?: string
 ) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
@@ -2099,29 +2232,52 @@ export async function runExtractStoryboard(
   }
   const look = lookFromScript(project.current.script)
   const keepApproved = Boolean(stage && isPlayApproved(project.current))
-  // 断点续跑：同一份剧本重跑拆分镜时，复用上次已完成的小组结果，不重复消费 token。
-  const playKey = scriptPlayKey(project.current.script.content || '')
-  const savedBatches = project.current.script.shotBatches
-  const resumeBatches: Array<Record<string, unknown>[] | undefined> | undefined =
-    savedBatches?.playKey === playKey
-      ? Array.from({ length: 64 }, (_, i) => {
-          const rows = savedBatches.batches[String(i)]
-          return Array.isArray(rows)
-            ? (rows.filter((row) => row && typeof row === 'object') as unknown as Record<string, unknown>[])
-            : undefined
-        })
-      : undefined
-  const resumeCount = resumeBatches
-    ? Object.values(resumeBatches).filter((rows) => Array.isArray(rows) && rows.length).length
-    : 0
+  if (extractStartAt === 'shots') {
+    // Initialize the same visible drafts that mounted asset nodes would create.
+    for (const subject of project.current.subjects || []) {
+      const patch = fillEmptyGeneratePrompt('subject',project.current,subject)
+      if (patch) project.updateSubject(subject.id,patch)
+    }
+    for (const prop of project.current.props || []) {
+      const patch = fillEmptyGeneratePrompt('prop',project.current,prop)
+      if (patch) project.updateProp(prop.id,patch)
+    }
+    for (const scene of project.current.scenes || []) {
+      for (const kind of ['scene','sceneProps'] as const) {
+        const latest = project.current.scenes?.find(s=>s.id===scene.id) || scene
+        const patch = fillEmptyGeneratePrompt(kind,project.current,latest)
+        if (patch) project.updateScene(scene.id,patch)
+      }
+    }
+  }
+  const extractionProject = project.current
+  const initialShotPool = new Map(project.current.shots.map(shot => [shot.id, shot]))
+  const extractionState = () => JSON.stringify({
+    id: project.current?.id, content:project.current?.script?.content, topic:project.current?.script?.topic,
+    style:project.current?.script?.style, keywords:project.current?.script?.keywords,
+    target:project.current?.script?.targetDurationSec, duration:project.current?.script?.shotDuration,
+    aspect:project.current?.settings.aspectRatio, subjects:project.current?.subjects,
+    scenes:project.current?.scenes, props:project.current?.props, direction:project.current?.script?.assetArtDirection,
+    videoDurations:storyboardVideoDurations()
+  })
+  const baseExtractionState = extractionState()
+  let expectedShotState = JSON.stringify(project.current.shots)
+  const assertExtractionCurrent = () => {
+    ensureNotCancelled(signal)
+    if(extractStartAt === 'shots' && (project.current !== extractionProject || extractionState() !== baseExtractionState || JSON.stringify(project.current?.shots) !== expectedShotState)) {
+      throw Error('提炼分镜期间剧本、资产、时长或已有分镜已变化；已保留当前修改，请重新提炼')
+    }
+  }
+  const resumeCount = project.current.script.shotPlanCheckpoint && !project.current.script.shotPlanCheckpoint.reviewed
+    ? Object.keys(project.current.script.shotPlanCheckpoint.details).length : 0
   onProgress?.(
     extractStartAt === 'subjects'
       ? `${stage ? '重新提取人物' : '先拆人物'}；已有场景和分镜会保留…`
       : extractStartAt === 'scenes'
         ? `${stage ? '重新提取场景描点' : '人物已保存；继续拆场景'}；已有人物和分镜会保留…`
         : resumeCount
-          ? `${stage ? '重新提取分镜' : '继续拆分镜'}；发现 ${resumeCount} 个已完成的工作包，将直接续用…`
-          : `${stage ? '重新提取分镜' : '人物和场景已保存；继续拆分镜'}；已生成的看板/配图/视频按镜号保留…`
+          ? `${stage ? '重新提取分镜' : '继续拆分镜'}；发现 ${resumeCount} 个已完成镜头，将核对计划后续用…`
+          : `${stage ? '重新提取分镜' : '人物和场景已保存；继续拆分镜'}；将按原文身份和内容匹配已有素材…`
   )
   let finalStagePersisted = false
   const persistStage = async (
@@ -2129,14 +2285,30 @@ export async function runExtractStoryboard(
     partial: import('@/services/ai/storyboard').StoryboardResult,
     meta?: { partial?: boolean; completed?: number; total?: number }
   ) => {
+    assertExtractionCurrent()
     if (!project.current) return
     if (done === 'subjects') {
+      if (partial.assetArtDirection && project.current.script) project.setScript({...project.current.script,assetArtDirection:partial.assetArtDirection})
       project.setSubjects(mergeSubjectAssets(partial.subjects ?? [], project.current.subjects ?? []))
+      if (partial.props?.length) {
+        const known = new Map((project.current.props ?? []).map(item => [item.name.trim(), item]))
+        for (const prop of partial.props) {
+          const existing = known.get(prop.name)
+          known.set(prop.name, existing
+            ? { ...existing, description:prop.description, visualDesign:prop.visualDesign, mentions: prop.mentions }
+            : { ...prop, id: `prop_${crypto.randomUUID()}` })
+        }
+        project.setProps([...known.values()])
+      }
     } else if (done === 'scenes') {
       project.setScenes(mergeSceneAssets(partial.scenes ?? [], project.current.scenes ?? []))
       if (project.current.script) {
         const script = { ...project.current.script }
-        applyAestheticToScript(script, partial)
+        if (!script.assetArtDirection && partial.assetArtDirection) script.assetArtDirection = partial.assetArtDirection
+        // Scene refinement must not replace the film direction already established by roles or the user.
+        for (const key of ['aesthetic','h3Aesthetic','styleBrief','colorPalette','lightingNote'] as const) {
+          if (!script[key] && partial[key]) script[key] = partial[key]
+        }
         project.setScript(script)
       }
     } else {
@@ -2150,8 +2322,20 @@ export async function runExtractStoryboard(
       if (voiceBound) {
         onProgress?.(`✓ 已把 ${voiceBound} 个镜头的说话音色绑到人物卡`)
       }
-      project.setShots(mergeShotAssets(stageShots, project.current.shots))
-      rebindShotScenes()
+      for (const shot of project.current.shots) initialShotPool.set(shot.id,shot)
+      const mergedShots = mergeShotAssets(stageShots, [...initialShotPool.values()])
+      for (const shot of mergedShots) initialShotPool.set(shot.id,shot)
+      project.setShots(mergedShots)
+      if (!stageShots.every(shot=>shot.sourceKey)) rebindShotScenes()
+      for (const shot of project.current.shots) {
+        for (const kind of ['shotBoard','shotImage'] as const) {
+          const latest = project.current.shots.find(s=>s.id===shot.id) || shot
+          const patch = fillEmptyGeneratePrompt(kind,project.current,latest)
+          if (patch) project.updateShot(shot.id,patch)
+        }
+      }
+      for (const shot of project.current.shots) initialShotPool.set(shot.id,shot)
+      expectedShotState = JSON.stringify(project.current.shots)
     }
     project.setCanvas(rebuildCanvasGraph(project.current, true))
     const landed =
@@ -2166,12 +2350,12 @@ export async function runExtractStoryboard(
     await project.save()
   }
   const run = await generateStoryboard(
-    {
+    extractionInput(signal, {
       topic: project.current.script.topic,
       content: project.current.script.content,
       style: look.style,
       shotDuration: project.current.script.shotDuration,
-      maxShotDuration: videoMaxSeconds(storyboardVideoModel()),
+      ...storyboardVideoDurations(),
       aspectRatio: project.current.settings.aspectRatio,
       productImages,
       keywords: project.current.script.keywords,
@@ -2180,24 +2364,21 @@ export async function runExtractStoryboard(
       model: resolveLlmModel(model),
       extractStartAt,
       extractStopAfter: extractStartAt,
-      existingSubjects,
-      existingScenes,
+      existingSubjects: JSON.parse(JSON.stringify(project.current.subjects || [])),
+      existingAssetArtDirection: project.current.script.assetArtDirection,
+      existingProps: JSON.parse(JSON.stringify(project.current.props || [])),
+      existingScenes: JSON.parse(JSON.stringify(project.current.scenes || [])),
       workflowMode: project.current.script.workflowMode,
-      resumeBatchShots: resumeBatches,
-      onBatchDone: (index, rows) => {
-        if (!project.current?.script) return
-        const script = { ...project.current.script }
-        script.shotBatches = {
-          playKey,
-          batches: {
-            ...(script.shotBatches?.playKey === playKey ? script.shotBatches.batches : {}),
-            [index]: rows
-          }
-        }
-        project.setScript(script)
+      skillPrompt,
+      resumeShotPlan: project.current.script.shotPlanCheckpoint,
+      onShotPlanCheckpoint: async checkpoint => {
+        assertExtractionCurrent()
+        if (!project.current?.script) throw Error('当前项目已关闭')
+        project.setScript({...project.current.script,shotPlanCheckpoint:checkpoint})
+        await project.save()
       },
       onExtractStage: persistStage
-    },
+    }),
     onProgress,
     signal
   )
@@ -2216,11 +2397,11 @@ export async function runExtractStoryboard(
       // 全部小组都已落库，断点标记完成使命，清掉避免旧标记污染下次改稿。
       shotBatches: undefined,
       ...(look.matched ? { style: look.matched } : {}),
-      ...(run.result.aesthetic ? { aesthetic: run.result.aesthetic } : {}),
-      ...(run.result.h3Aesthetic ? { h3Aesthetic: run.result.h3Aesthetic } : {}),
-      ...(run.result.styleBrief ? { styleBrief: run.result.styleBrief } : {}),
-      ...(run.result.colorPalette ? { colorPalette: run.result.colorPalette } : {}),
-      ...(run.result.lightingNote ? { lightingNote: run.result.lightingNote } : {})
+      ...(run.result.aesthetic && (extractStartAt !== 'scenes' || !project.current.script.aesthetic) ? { aesthetic: run.result.aesthetic } : {}),
+      ...(run.result.h3Aesthetic && (extractStartAt !== 'scenes' || !project.current.script.h3Aesthetic) ? { h3Aesthetic: run.result.h3Aesthetic } : {}),
+      ...(run.result.styleBrief && (extractStartAt !== 'scenes' || !project.current.script.styleBrief) ? { styleBrief: run.result.styleBrief } : {}),
+      ...(run.result.colorPalette && (extractStartAt !== 'scenes' || !project.current.script.colorPalette) ? { colorPalette: run.result.colorPalette } : {}),
+      ...(run.result.lightingNote && (extractStartAt !== 'scenes' || !project.current.script.lightingNote) ? { lightingNote: run.result.lightingNote } : {})
     })
   }
   if (!finalStagePersisted || extractStartAt !== 'shots') {
@@ -2233,6 +2414,7 @@ export async function runExtractStoryboard(
 
 const GROUP_GEN_TYPES = new Set([
   'subject',
+  'prop',
   'scene',
   'shotBoard',
   'shotImage',
@@ -2259,6 +2441,7 @@ export async function runGenerateGroup(
 ) {
   if (
     groupId !== 'group-subjects' &&
+    groupId !== 'group-props' &&
     groupId !== 'group-scenes' &&
     groupId !== 'group-shots' &&
     groupId !== 'group-frames' &&
@@ -2342,7 +2525,7 @@ export async function runExtractGroup(
           ? 'shots'
           : undefined
   if (!stage) throw new Error('这个分组不能重新提取')
-  return withNodeJob(groupId, async () => {
+  return withRecoverableExtraction(groupId, {stage,model,group:true}, async signal => {
     ensureNotCancelled(signal)
     const project = useProjectStore()
     const source = onProgress ? 'agent' : 'canvas'
@@ -2358,7 +2541,7 @@ export async function runExtractGroup(
       activity.fail(e)
       throw e
     }
-  })
+  }, signal)
 }
 
 /** 剧本节点动作：默认只写剧本，提炼必须显式传入 extract */
@@ -2370,7 +2553,8 @@ export async function runScriptNode(
   continueHint?: string,
   extractStage?: ExtractStage
 ) {
-  return withNodeJob('script', async () => {
+  const runJob = kind === 'extract' ? <T>(fn:(signal:AbortSignal)=>Promise<T>) => withRecoverableExtraction('script',{stage:extractStage,model},fn,signal) : <T>(fn:(signal:AbortSignal)=>Promise<T>) => withNodeJob('script',fn,signal)
+  return runJob(async signal => {
     ensureNotCancelled(signal)
     const project = useProjectStore()
     const source = onProgress ? 'agent' : 'canvas'
@@ -2399,6 +2583,18 @@ export async function runScriptNode(
       throw e
     }
   })
+}
+
+/** Reattach unfinished extraction work after a page refresh, without replaying paid media calls. */
+export async function recoverExtractionTasks() {
+  const projectId = useProjectStore().current?.id
+  if (!projectId) return
+  await Promise.all(savedExtractions(projectId).map(async run => {
+    try {
+      if (run.group) await runExtractGroup(run.nodeId, undefined, undefined, run.model)
+      else await runScriptNode('extract', undefined, undefined, run.model, undefined, run.stage)
+    } catch { /* The node retains the explicit interruption/failure reason. */ }
+  }))
 }
 
 /** @deprecated 兼容旧名：始终只走第一步写剧本，避免一步拆出全部节点 */
@@ -2546,24 +2742,37 @@ async function videoReferenceAudioInput(node?: CanvasNode) {
   return { referenceAudioBlobs: blobs, referenceAudios: metadata, referenceAudioBlob: blobs[0], referenceAudio: metadata[0] }
 }
 
-export async function generateFreeformImage(
+async function generateFreeformImageUnversioned(
   nodeId: string,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
 ) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
-  const assets = useAssetsStore()
-  const p = project.current
+  const p = project.current && resourceInputProject(project.current, { type: 'imageGen', id: nodeId })
   if (!p) throw new Error('没有打开的项目')
   const node = p.canvas?.nodes.find((n) => n.id === nodeId)
   if (!node) throw new Error('找不到节点')
+  const snapshot = { ...node, data: { ...node.data } }
+  return withPromptGeneration(nodeId, snapshot.data.prompt ?? '', signal,
+    trace => generateTrackedFreeformImage(p, snapshot, trace, onProgress, signal))
+}
+
+async function generateTrackedFreeformImage(
+  p: Project, node: CanvasNode, trace: PromptGenerationTrace,
+  onProgress?: (msg: string) => void, signal?: AbortSignal
+) {
+  const project = useProjectStore()
+  const assets = useAssetsStore()
+  const nodeId = node.id
   const prompt = node.data.prompt ?? ''
+  const refs = resolvedCanvasReferenceAssetIds(p, node)
+  const references: GenerationRecord['promptReferences'] = refs.map((assetId, index) => ({ assetId, kind: 'image', number: index + 1 }))
   if (!prompt.trim()) throw new Error('请先写提示词')
   onProgress?.('准备参考图...')
   const library = useLibraryStore()
   const blobs: Blob[] = []
-  for (const [index, id] of resolvedCanvasReferenceAssetIds(p, node).entries()) {
+  for (const [index, id] of refs.entries()) {
     const b = (await assets.getBlob(id)) || (await library.getBlob(id))
     if (!b) throw new Error(`参考图 @${index + 1} 无法读取，请重新上传或选择这张图片；后续参考图不会自动前移。`)
     blobs.push(b)
@@ -2580,7 +2789,7 @@ export async function generateFreeformImage(
   for (let index = 0; index < count; index++) {
     ensureNotCancelled(signal)
     if (project.current?.id !== p.id) throw new Error('已切换项目，停止后续图片生成。')
-    if (!p.canvas?.nodes.some(n => n.id === nodeId)) throw new Error('图片节点已删除，停止后续生成。')
+    if (!project.current?.canvas?.nodes.some(n => n.id === nodeId)) throw new Error('图片节点已删除，停止后续生成。')
     onProgress?.(count > 1 ? `正在生成第${index + 1}/${count}张…` : '正在出图...')
     const result = await generateImage({
       prompt, style: look.style, ...settings,
@@ -2589,24 +2798,56 @@ export async function generateFreeformImage(
       referenceImages: blobs.length ? blobs : undefined, n: 1, signal
     })
     const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-      generation: result.generation, filename: `${label}${count > 1 ? `-${index + 1}` : ''}.png`, prompt, projectId: p.id
+      generation: trace.tag(result.generation, references), filename: `${label}${count > 1 ? `-${index + 1}` : ''}.png`, prompt, projectId: p.id
     })
     outputs.push(asset.id)
-    // Save every completed result before continuing; partial batches survive later failures.
-    const source = p.canvas?.nodes.find(n => n.id === nodeId)
-    const patch = { outputAssetId: outputs[0], outputAssetIds: [...outputs] }
-    if (project.current?.id === p.id) { project.patchCanvasNode(nodeId, patch); await project.save() }
-    else if (source) { source.data = { ...source.data, ...patch }; p.updatedAt = Date.now() }
-    if (project.current?.id !== p.id) { const { saveProject } = await import('@/services/storage/idb'); await saveProject(p) }
-    await saveGeneratedImageToSharedLibrary(result.blob, '其他', asset.filename, prompt, onProgress)
+    await publishGeneratedResource(p.id, { type: 'imageGen', id: nodeId }, { output: asset.id })
+    if (project.current?.id === p.id) project.patchCanvasNode(nodeId, { outputAssetIds: [...outputs] })
+    await trace.result(asset)
     lastAsset = asset
   }
   return lastAsset!
 
 }
 
+/** Scene optimization shares history/stale-edit guards but uses environment-specific art direction. */
+export function optimizeScenePlatePrompt(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
+  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
+    const p = useProjectStore().current
+    const node = p?.canvas?.nodes.find(item => item.id === nodeId)
+    const scene = node?.type === 'scene' ? p?.scenes?.find(item => item.id === node.data.sceneId) : undefined
+    if (!p || !node || !scene) throw Error('请选择场景节点')
+    const context = {model:imageSettingsForNode(node).model || '当前图片模型',aspectRatio:'16:9',
+      references:(scene.referenceAssetIds || []).slice(0,10).map((id,index)=>({number:index+1,label:`场景参考 ${id}`}))}
+    return optimizeSceneImagePrompt(draft || sceneSendPrompt(scene,p),
+      {scene,script:p.script?.content || '',style:assetStyleBrief(p.script),direction:p.script?.assetArtDirection,context},signal,skillPrompt,hint)
+  })
+}
+
+/** Explicit asset design optimization; history guards preserve edits made while the model runs. */
+export function optimizeAssetSheetPrompt(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
+  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
+    const p = useProjectStore().current
+    const node = p?.canvas?.nodes.find(item => item.id === nodeId)
+    const asset = node?.type === 'subject' ? p?.subjects?.find(item => item.id === node.data.subjectId)
+      : node?.type === 'prop' ? p?.props?.find(item => item.id === node.data.propId) : undefined
+    if (!p || !node || !asset) throw Error('请选择角色或道具节点')
+    const referenceIds = resolvedCanvasReferenceAssetIds(p,node)
+    const slots = canvasReferenceSlotEntries(p,node)
+    const context = {model:imageSettingsForNode(node).model || '当前图片模型',aspectRatio:'16:9',
+      references:referenceIds.map((_id,index)=>({number:index+1,label:slots[index]?.name || `参考图${index+1}`}))}
+    return optimizeAssetImagePrompt(draft || (node.type === 'subject' ? subjectSendPrompt(asset as Subject,p) : propSendPrompt(asset as StoryProp,p)),
+      {assetType:node.type as 'subject'|'prop',asset,script:p.script?.content || '',style:assetStyleBrief(p.script),direction:p.script?.assetArtDirection,context},signal,skillPrompt,hint)
+  })
+}
+
 /** Optimize a still-image prompt without changing references, settings or submitting generation. */
-export async function optimizeFreeformImagePrompt(nodeId: string, signal?: AbortSignal) {
+export function optimizeFreeformImagePrompt(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[], hint?: string) {
+  return withPromptOptimization(nodeId, skills ?? selectedPromptSkills(nodeId), signal,
+    (_draft, skillPrompt) => compileFreeformImagePrompt(nodeId, signal, skillPrompt, hint))
+}
+
+async function compileFreeformImagePrompt(nodeId: string, signal?: AbortSignal, skillPrompt?: string, hint?: string) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   const p = project.current
@@ -2625,27 +2866,36 @@ export async function optimizeFreeformImagePrompt(nodeId: string, signal?: Abort
   }
   const stateFor = (target: CanvasNode) => JSON.stringify([target.data, resolvedCanvasReferenceAssetIds(p, target), contextFor(target)])
   const before = stateFor(node)
-  const result = await optimizeImagePrompt(prompt, contextFor(node), signal)
+  const result = await optimizeImagePrompt(prompt, contextFor(node), signal, skillPrompt, hint)
   ensureNotCancelled(signal)
   const latest = project.current?.canvas?.nodes.find(item => item.id === nodeId)
   if (project.current?.id !== p.id || !latest || stateFor(latest) !== before) throw new Error('节点内容、模型、画幅或参考图已变化，请重新优化；未覆盖当前提示词。')
-  project.setCanvasNodePrompt(nodeId, result)
-  await project.save()
   return result
 }
 
-export async function generateFreeformVideo(
+async function generateFreeformVideoUnversioned(
   nodeId: string,
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
 ) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
-  const assets = useAssetsStore()
-  const p = project.current
+  const p = project.current && resourceInputProject(project.current, { type: 'videoGen', id: nodeId })
   if (!p) throw new Error('没有打开的项目')
   const node = p.canvas?.nodes.find((n) => n.id === nodeId)
   if (!node) throw new Error('找不到节点')
+  const snapshot = { ...node, data: { ...node.data } }
+  return withPromptGeneration(nodeId, snapshot.data.prompt ?? '', signal,
+    trace => generateTrackedFreeformVideo(p, snapshot, trace, onProgress, signal))
+}
+
+async function generateTrackedFreeformVideo(
+  p: Project, node: CanvasNode, trace: PromptGenerationTrace,
+  onProgress?: (msg: string) => void, signal?: AbortSignal
+) {
+  const project = useProjectStore()
+  const assets = useAssetsStore()
+  const nodeId = node.id
   const prompt = node.data.prompt ?? ''
   // Snapshot mode, parameters and selected references for the entire batch.
   const data = { ...node.data }
@@ -2676,7 +2926,6 @@ export async function generateFreeformVideo(
     if (!blob) throw new Error(`参考图 @${index + 1} 无法读取，请重新上传或选择这张图片；后续参考图不会自动前移。`)
     blobs.push(blob)
   }
-  if (p.folderPath) setActiveProjectDir(p.folderPath)
   const duration = videoNodeDuration(data.duration, caps)
   const aspectRatio = canvasNodeAspect(node, p.settings.aspectRatio)
   const videoSize = aspectToSize(aspectRatio)
@@ -2686,19 +2935,18 @@ export async function generateFreeformVideo(
   const outputs: string[] = []
   let lastAsset: Awaited<ReturnType<typeof assets.add>> | undefined
   async function persist(patch: Partial<CanvasNode['data']>) {
-    const source = p!.canvas?.nodes.find(n => n.id === nodeId)
-    if (project.current?.id === p!.id) { project.patchCanvasNode(nodeId, patch); await project.save() }
-    else if (source) {
-      source.data = { ...source.data, ...patch }; p!.updatedAt = Date.now()
-      const { saveProject } = await import('@/services/storage/idb'); await saveProject(p!)
-    }
+    await project.mutateResourceProject(p.id, latest => {
+      const source = latest.canvas?.nodes.find(n => n.id === nodeId)
+      if (source) source.data = { ...source.data, ...patch }
+    })
   }
+
   for (let index = 0; index < count; index++) {
     ensureNotCancelled(signal)
     if (project.current?.id !== p.id) throw new Error('已切换项目，停止后续视频生成。')
-    if (!p.canvas?.nodes.some(n => n.id === nodeId)) throw new Error('视频节点已删除，停止后续生成。')
+    if (!project.current?.canvas?.nodes.some(n => n.id === nodeId)) throw new Error('视频节点已删除，停止后续生成。')
     onProgress?.(count > 1 ? `正在生成第${index + 1}/${count}条视频…` : '正在出视频…')
-    const result = await generateVideo({
+    const result = await generateTrackedVideo(trace, {
       ...audioInput,
       referenceBindings: bindings,
       prompt: submittedPrompt, promptAsIs: true,
@@ -2720,14 +2968,51 @@ export async function generateFreeformVideo(
       generation: result.generation, filename: `${data.label || '视频'}${count > 1 ? `-${index + 1}` : ''}.mp4`, prompt: result.prompt, projectId: p.id
     })
     outputs.push(asset.id)
-    await persist({ outputAssetId: outputs[0], outputAssetIds: [...outputs], videoTaskId: undefined, ...(caps.audioSync ? { duration: result.duration } : {}) })
+    await publishGeneratedResource(p.id, { type: 'videoGen', id: nodeId }, { output: asset.id })
+    await persist({ outputAssetIds: [...outputs], videoTaskId: undefined })
+    await trace.result(asset)
     onProgress?.(`已保存${outputs.length}/${count}条视频`)
     lastAsset = asset
   }
   return lastAsset!
 }
 
-export async function optimizeFreeformVideoPrompt(nodeId: string, signal?: AbortSignal): Promise<string> {
+export function optimizeFreeformVideoPrompt(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[]): Promise<string> {
+  const selected = skills ?? selectedPromptSkills(nodeId)
+  return optimizeCoachedCanvasPrompt(nodeId, selected, signal)
+}
+
+export function optimizeCoachedCanvasPrompt(nodeId: string, skills: readonly Skill[], signal?: AbortSignal, hint?: string, onProgress?: (msg: string) => void) {
+  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
+    const project = useProjectStore().current
+    const node = project?.canvas?.nodes.find(item => item.id === nodeId)
+    const shotId = node?.data.shotId || (nodeId.startsWith('shotVideo:') ? nodeId.slice('shotVideo:'.length) : undefined)
+    const shot = project?.shots.find(item => item.id === shotId)
+    const image = node?.type === 'imageGen'
+    const videoModel = shot ? canvasVideoModelForShot(shot) : node?.data.videoModel
+    const profileId = (shot ? canvasVideoProfileForShot(shot) : node?.data.videoProfileId) ||
+      (videoModel === 'h3-v5' ? autodlVideoProfileId(VIDEO_H3_V5_10S_WORKFLOW_ID) : undefined)
+    const profile = image ? undefined : getVideoConfig(profileId)
+    const mode = node?.type === 'videoGen' ? videoNodeMode(node.data, videoNodeCapabilities(node.data, profile))
+      : autodlWorkflowForProfile(profile)?.mode || shot?.h3GenMode
+    if (!image && videoModel !== 'wan-prime' && isH3WritingProfile(profile) && mode !== 'audio-sync') {
+      const guidance = [skillPrompt, hint].filter(Boolean).join('\n')
+      return shot ? compileShotVideoPrompt(shot, signal, guidance) : compileFreeformVideoPrompt(nodeId, signal, guidance)
+    }
+    const nodeLabel = [node?.data.label || shot?.title || nodeId, profile?.workflowId, mode].filter(Boolean).join(' · ')
+    const result = await optimizeNodePrompt({
+      kind: image ? 'image' : 'video',
+      nodeLabel,
+      currentPrompt: draft, userHint: hint,
+      skillPrompt, script: project?.script?.content || '',
+      duration: node?.data.duration ?? shot?.duration, signal
+    }, onProgress)
+    if (skills.length && draft.trim()) validatePromptTranslation(draft, result.prompt, '优化')
+    return result.prompt
+  })
+}
+
+async function compileFreeformVideoPrompt(nodeId: string, signal?: AbortSignal, skillPrompt?: string): Promise<string> {
   ensureNotCancelled(signal)
   const project = useProjectStore()
   const p = project.current
@@ -2748,16 +3033,13 @@ export async function optimizeFreeformVideoPrompt(nodeId: string, signal?: Abort
   const videoSize = aspectToSize(aspectRatio)
   const imageSlots = buildH3ImageSlots(active.images.map((_, i) => ({ kind: 'extra' as const, name: `reference ${i + 1}` })))
   const duration = videoNodeDuration(node.data.duration, caps)
-  const cueLines = extractSpokenFromNotes(
-    source.replace(/<d>\s*\[[^\]]*\]\s*[\s\S]*?<\/d>/gi, '')
-  ).filter((line, i, all) => line && all.indexOf(line) === i)
+  const cueLines = extractSpokenFromNotes(source)
   const hasSpeech = cueLines.length > 0
-  const compiled = ensurePictureIdentity(
-    await compileH3OfficialPrompt({
-    prompt: `【节点当前提示词。场记、时长、画风、图1图2身份都是画面，不是台词。只有引号或「台词/对白」里的原词才进 <d>。只使用本次提供的素材编号，不要虚构额外图片或声音。】\n${source}`,
+  const compiled = await compileH3OfficialPrompt({
+    prompt: source,
     aesthetic: p.script?.h3Aesthetic || p.script?.aesthetic,
     voiceover: cueLines.join('\n'),
-    voiceMode: hasSpeech ? 'dialogue' : 'none',
+    voiceMode: hasSpeech ? (/says in an off-screen voiceover/i.test(source) ? 'voiceover' : 'dialogue') : 'none',
     imageAssignments: imageSlots.map((slot) => slot.job),
     imageSlots,
     duration: duration,
@@ -2766,17 +3048,13 @@ export async function optimizeFreeformVideoPrompt(nodeId: string, signal?: Abort
     aspectRatio,
     cameraMovement: 'static',
     promptStyle: getVideoPromptStyle(),
-    mode: frameMode ? 'I2VA' : mode === 'text' ? 'T2VA' : 'R2VA',
-    forceIntegrated: true,
+    mode: mode === 'first-last' ? 'FL2VA' : mode === 'image' ? 'I2VA' : mode === 'text' ? 'T2VA' : 'R2VA',
+    audioReferenceCount:active.audios.length, skillPrompt,
     signal
-  }),
-    { prompt: '', imageSlots, duration: duration }
-  )
+  })
   ensureNotCancelled(signal)
   const latest = project.current?.canvas?.nodes.find(n => n.id === nodeId)
   if (project.current?.id !== p.id || !latest || JSON.stringify(latest.data) !== sourceState) throw new Error('节点内容、参数或素材已变化，请重新优化。')
-  project.setCanvasNodePrompt(nodeId, compiled)
-  await project.save()
   return compiled
 }
 
@@ -2804,6 +3082,8 @@ export async function runCanvasNode(
       node.type !== 'final' &&
       node.type !== 'imageGen' &&
       node.type !== 'videoGen' &&
+      node.type !== 'audioGen' &&
+      node.type !== 'prop' &&
       node.type !== 'subject' &&
       node.type !== 'scene' &&
       node.type !== 'sceneProps' &&
@@ -2822,6 +3102,10 @@ export async function runCanvasNode(
         const sub = (p.subjects ?? []).find((s) => s.id === node.data.subjectId)
         if (!sub) throw new Error('找不到主体')
         await generateSubjectSheet(sub, report, signal)
+      } else if (node.type === 'subjectProps' && node.data.subjectId) {
+        const sub = p.subjects?.find(s => s.id === node.data.subjectId)
+        if (!sub) throw new Error('找不到角色')
+        await generateSubjectPropSheet(sub, report, signal)
       } else if (node.type === 'sceneProps' && node.data.sceneId) {
         const scn = (p.scenes ?? []).find((s) => s.id === node.data.sceneId)
         if (!scn) throw new Error('找不到场景')
@@ -2830,6 +3114,10 @@ export async function runCanvasNode(
         const shot = p.shots.find((s) => s.id === node.data.shotId)
         if (!shot) throw new Error('找不到分镜')
         await generateShotBoard(shot, report, signal)
+      } else if (node.type === 'prop') {
+        const prop = p.props?.find(item => item.id === node.data.propId)
+        if (!prop) throw new Error('找不到道具')
+        await generatePropSheet(prop, report, signal)
       } else if (node.type === 'scene' && node.data.sceneId) {
         const scn = (p.scenes ?? []).find((s) => s.id === node.data.sceneId)
         if (!scn) throw new Error('找不到场景')
@@ -2856,6 +3144,8 @@ export async function runCanvasNode(
         await generateFreeformImage(node.id, report, signal)
       } else if (node.type === 'videoGen') {
         await generateFreeformVideo(node.id, report, signal)
+      } else if (node.type === 'audioGen') {
+        await generateFreeformAudio(node.id, report, signal)
       } else {
         throw new Error(`未知节点类型：${node.type}`)
       }
@@ -2978,4 +3268,77 @@ export async function generateMissingAudio(onProgress?: (msg: string) => void, s
   if (!p) return
   const ids = p.shots.filter((s) => needsExternalTts(s, p) && !s.audioAssetId).map((s) => `audio:${s.id}`)
   await mapPool(ids, 3, (id) => runCanvasNode(id, (_nid, msg) => onProgress?.(msg), signal))
+}
+
+export async function generateSubjectSheet(sub: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'subject', id: sub.id }, signal, () => generateSubjectSheetUnversioned(sub, onProgress, signal))
+}
+
+export async function generatePropSheet(prop: StoryProp, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'prop', id: prop.id }, signal, () => generatePropSheetUnversioned(prop, onProgress, signal))
+}
+
+export async function generateScenePropSheet(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'sceneProps', id: scn.id }, signal, () => generateScenePropSheetUnversioned(scn, onProgress, signal))
+}
+
+export async function generateScenePlate(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'scene', id: scn.id }, signal, () => generateScenePlateUnversioned(scn, onProgress, signal))
+}
+
+export async function generateShotBoard(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'shotBoard', id: shot.id }, signal, () => generateShotBoardUnversioned(shot, onProgress, signal))
+}
+
+export async function generateShotImage(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'shotImage', id: shot.id }, signal, () => generateShotImageUnversioned(shot, onProgress, signal))
+}
+
+export async function generateShotFramePair(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<{ first: Asset; last: Asset }> {
+  return withResourceRun({ type: 'shotFrames', id: shot.id }, signal, () => generateShotFramePairUnversioned(shot, onProgress, signal))
+}
+
+export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'shotVideo', id: shot.id }, signal, () => generateShotVideoUnversioned(shot, onProgress, signal))
+}
+
+export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'audio', id: shot.id }, signal, () => generateShotAudioUnversioned(shot, onProgress, signal))
+}
+
+export async function generateFreeformAudio(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'audioGen', id: nodeId }, signal, () => generateFreeformAudioUnversioned(nodeId, onProgress, signal))
+}
+
+export async function generateFreeformImage(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'imageGen', id: nodeId }, signal, () => generateFreeformImageUnversioned(nodeId, onProgress, signal))
+}
+
+export async function generateFreeformVideo(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'videoGen', id: nodeId }, signal, () => generateFreeformVideoUnversioned(nodeId, onProgress, signal))
+}
+
+export async function regenerateShotFrame(shot: Shot, which: 'start' | 'end', onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+  return withResourceRun({ type: 'shotFrames', id: shot.id }, signal, () => regenerateShotFrameUnversioned(shot, which, onProgress, signal))
+}
+
+export async function generateSubjectPropSheet(subject: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+  return withResourceRun({ type: 'subjectProps', id: subject.id }, signal, async () => {
+    const live = useProjectStore().current
+    if (!live) throw new Error('没有打开的项目')
+    const p = resourceInputProject(live, { type: 'subjectProps', id: subject.id })
+    const sub = p.subjects?.find(s => s.id === subject.id)
+    if (!sub) throw new Error('找不到角色')
+    const node = p.canvas?.nodes.find(n => n.type === 'subjectProps' && n.data.subjectId === sub.id)
+    const prompt = node?.data.prompt?.trim() || defaultSubjectPropPrompt(sub, p)
+    const parameters = imageSettingsForNode(node)
+    const ids = [...(sub.designSheetAssetId ? [sub.designSheetAssetId] : []), ...(sub.propReferenceAssetIds || [])].slice(0, 10)
+    const refs = await extraRefBlobs(ids, `角色「${sub.name}」随身物品参考，材质与造型保持一致`)
+    const result = await generateImage({ prompt, style: lookFromScript(p.script).style, ...parameters, ...imageGenSize('sheet'), aspectRatio: '16:9', referenceImages: refs.blobs, referenceLabels: refs.labels, signal }, onProgress)
+    const quality = await reviewImageQuality(result.blob, prompt, signal)
+    if (!quality.passed) throw new Error(`随身物品图无效：${quality.issues.join('；')}`)
+    const asset = await useAssetsStore().add(result.blob, 'image', 'ai-generated', { projectId: p.id, filename: `subject_props_${sub.name}_${Date.now().toString(36)}.png`, prompt, generation: result.generation && { ...result.generation, promptReferences: ids.map((assetId, index) => ({ assetId, kind: 'image', number: index + 1 })) } })
+    await publishGeneratedResource(p.id, { type: 'subjectProps', id: sub.id }, { output: asset.id })
+    return asset
+  })
 }

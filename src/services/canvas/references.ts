@@ -1,15 +1,17 @@
+import { nodeResourceTarget, pinnedResourceOutput, resourceKey, resourcePinKey } from './resourceVersions'
 import type { CanvasNode, ID, Project } from '@/types'
 import { normalizeVideoGenModel, videoMaxRefImages } from '@/types'
 
 /** 返回节点当前产物；绑定节点而不是绑定旧 asset，所以上游重绘后会自动跟随。 */
 export function canvasNodeOutputAssetId(project: Project, node?: CanvasNode): ID | undefined {
   if (!node) return undefined
-  if (node.type === 'imageGen' || node.type === 'videoGen') return node.data.outputAssetId
+  if (node.type === 'imageGen' || node.type === 'videoGen' || node.type === 'audioGen') return node.data.outputAssetId
   if (node.type === 'final' || node.type === 'export') return project.finalVideoAssetId
   if (node.type === 'subject' || node.type === 'subjectProps') {
     const subject = (project.subjects ?? []).find((item) => item.id === node.data.subjectId)
     return node.type === 'subject' ? subject?.designSheetAssetId : subject?.propSheetAssetId
   }
+  if (node.type === 'prop') return project.props?.find(item => item.id === node.data.propId)?.designSheetAssetId
   if (node.type === 'scene') {
     return (project.scenes ?? []).find((item) => item.id === node.data.sceneId)?.plateAssetId
   }
@@ -27,10 +29,38 @@ export function canvasNodeOutputAssetId(project: Project, node?: CanvasNode): ID
   return undefined
 }
 
+/** 新建下游节点时带过去的文字：剧本正文、节点提示词，或角色 / 场景 / 分镜描述。 */
+export function carryTextFromNode(project: Project, node: CanvasNode): string {
+  const clip = (value: string) => value.trim().slice(0, 8000)
+  if (node.type === 'script') {
+    return clip(project.script?.content || project.script?.topic || '')
+  }
+  if (node.type === 'imageGen' || node.type === 'videoGen' || node.type === 'audioGen') {
+    return clip(node.data.prompt || '')
+  }
+  if (node.type === 'subject' || node.type === 'subjectProps') {
+    const subject = (project.subjects ?? []).find((item) => item.id === node.data.subjectId)
+    return clip([subject?.name, subject?.description].filter(Boolean).join('\n'))
+  }
+  if (node.type === 'prop') {
+    const prop = (project.props ?? []).find((item) => item.id === node.data.propId)
+    return clip([prop?.name, prop?.description].filter(Boolean).join('\n'))
+  }
+  if (node.type === 'scene' || node.type === 'sceneProps') {
+    const scene = (project.scenes ?? []).find((item) => item.id === node.data.sceneId)
+    return clip([scene?.name, scene?.description].filter(Boolean).join('\n'))
+  }
+  if (node.type === 'shotBoard' || node.type === 'shotImage' || node.type === 'shotFrames') {
+    const shot = project.shots.find((item) => item.id === node.data.shotId)
+    return clip(shot?.visualPrompt || shot?.title || '')
+  }
+  return ''
+}
+
 export function canvasNodeProducesImage(node?: CanvasNode): boolean {
   return Boolean(
     node &&
-      ['imageGen', 'subject', 'subjectProps', 'scene', 'sceneProps', 'shotBoard', 'shotImage', 'shotFrames'].includes(
+      ['imageGen', 'subject', 'prop', 'subjectProps', 'scene', 'sceneProps', 'shotBoard', 'shotImage', 'shotFrames'].includes(
         node.type
       )
   )
@@ -40,7 +70,10 @@ export function canvasNodeProducesImage(node?: CanvasNode): boolean {
 function canvasReferenceImages(project: Project, node: CanvasNode): Array<{ key: string; id: ID }> {
   const entries: Array<{ key: string; id: ID }> = []
   for (const sourceId of node.data.referenceSourceNodeIds ?? []) {
-    const id = canvasNodeOutputAssetId(project, project.canvas?.nodes.find(item => item.id === sourceId))
+    const source = project.canvas?.nodes.find(item => item.id === sourceId)
+    const owner = source && nodeResourceTarget(project, source)
+    const consumer = nodeResourceTarget(project, node)
+    const id = owner ? pinnedResourceOutput(project, consumer, owner, source?.type === 'shotFrames' ? 'first' : 'output') : undefined
     if (id) entries.push({ key: `node:${sourceId}`, id })
   }
   for (const id of node.data.referenceAssetIds ?? []) entries.push({ key: `asset:${id}`, id })
@@ -68,7 +101,8 @@ export function removeCanvasNodeReference(project: Project, nodeId: ID, assetId:
   if (!canvas || !node) return false
   const dropSources = (node.data.referenceSourceNodeIds ?? []).filter((sourceId) => {
     const source = canvas.nodes.find((item) => item.id === sourceId)
-    return canvasNodeOutputAssetId(project, source) === assetId
+    const owner = source && nodeResourceTarget(project, source)
+    return owner && pinnedResourceOutput(project, nodeResourceTarget(project, node), owner, source?.type === 'shotFrames' ? 'first' : 'output') === assetId
   })
   const nextSources = (node.data.referenceSourceNodeIds ?? []).filter((id) => !dropSources.includes(id))
   const nextManual = (node.data.referenceAssetIds ?? []).filter((id) => id !== assetId)
@@ -78,6 +112,9 @@ export function removeCanvasNodeReference(project: Project, nodeId: ID, assetId:
     referenceAssetIds: nextManual
   }
   if (dropSources.length) {
+    const consumer = nodeResourceTarget(project, node)
+    const pins = consumer && project.resourcePins?.[resourceKey(consumer)]
+    for (const id of dropSources) { const source = canvas.nodes.find(n => n.id === id); const owner = source && nodeResourceTarget(project, source); if (pins && owner) delete pins[resourcePinKey(resourceKey(owner), source?.type === 'shotFrames' ? 'first' : 'output')] }
     const drop = new Set(dropSources)
     canvas.edges = canvas.edges.filter((edge) => !(edge.target === nodeId && drop.has(edge.source)))
   }
@@ -109,7 +146,7 @@ export function canvasReferenceSlotEntries(
       nodes.find((item) => canvasNodeOutputAssetId(project, item) === id) ||
       (node?.data.referenceSourceNodeIds ?? [])
         .map((sid) => nodes.find((item) => item.id === sid))
-        .find((item) => item && canvasNodeOutputAssetId(project, item) === id)
+        .find((item) => { const owner = item && nodeResourceTarget(project, item); return owner && pinnedResourceOutput(project, node && nodeResourceTarget(project, node), owner, item?.type === 'shotFrames' ? 'first' : 'output') === id })
     if (source?.type === 'subject' || source?.type === 'subjectProps') {
       const sub = (project.subjects ?? []).find((item) => item.id === source.data.subjectId)
       return {

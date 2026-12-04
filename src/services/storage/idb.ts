@@ -1,5 +1,5 @@
 /**
- * IndexedDB 存储 —— 项目和素材都放这里
+ * 旧版 IndexedDB 存储 —— 新 Web 仅在迁移时读取，正常读写见 web.ts
  *
  * 四个 store：
  * - projects : 项目元数据（不含大文件）

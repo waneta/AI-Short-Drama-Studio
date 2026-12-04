@@ -4,13 +4,13 @@
  * 桌面端：用户所选保存目录/_scripts/
  *   index.json        剧本元数据清单
  *   <id>.md           每份剧本一份 Markdown
- * 浏览器：IndexedDB store `scripts`（每条约 100KB 以内，正文直接入库）
+ * Web：本机工作区 _shared/scripts/，元数据与正文分开存储
  */
 
 import { toRaw } from 'vue'
 import type { ScriptDoc } from '@/types'
 import { desktop, isDesktop } from '@/services/desktop'
-import * as idb from './idb'
+import * as webStore from './web'
 
 const SCRIPTS_FOLDER = '_scripts'
 const INDEX_FILE = 'index.json'
@@ -33,7 +33,7 @@ async function ensureDir(dir: string) {
 }
 
 export async function listScriptDocs(): Promise<ScriptDoc[]> {
-  if (!isDesktop()) return idb.listScripts()
+  if (!isDesktop()) return webStore.listScripts()
   const dir = await scriptsDir()
   const p = await indexPath(dir)
   if (!(await desktop().exists(p))) return []
@@ -48,7 +48,7 @@ export async function listScriptDocs(): Promise<ScriptDoc[]> {
 
 /** 写元数据清单（桌面端） */
 export async function saveScriptMeta(doc: ScriptDoc): Promise<void> {
-  if (!isDesktop()) return
+  if (!isDesktop()) {await webStore.putScriptRecord(doc,await webStore.getScriptText(doc.id));return}
   const dir = await scriptsDir()
   await ensureDir(dir)
   const list = await listScriptDocs()
@@ -64,7 +64,7 @@ export async function saveScriptMarkdown(
   markdown: string
 ): Promise<string | undefined> {
   if (!isDesktop()) {
-    await idb.putScriptText(id, markdown)
+    await webStore.putScriptText(id, markdown)
     return undefined
   }
   const dir = await scriptsDir()
@@ -78,8 +78,7 @@ export async function saveScriptMarkdown(
 /** 一次性保存元数据 + 正文，返回实际落库的剧本 */
 export async function saveScript(doc: ScriptDoc, markdown: string): Promise<ScriptDoc> {
   if (!isDesktop()) {
-    await idb.putScriptRecord(doc, markdown)
-    return { ...doc }
+    return webStore.putScriptRecord(doc, markdown)
   }
   const rel = await saveScriptMarkdown(doc.id, markdown)
   const stored: ScriptDoc = { ...doc, fileRelPath: rel }
@@ -88,7 +87,7 @@ export async function saveScript(doc: ScriptDoc, markdown: string): Promise<Scri
 }
 
 export async function loadScriptMarkdown(id: string): Promise<string> {
-  if (!isDesktop()) return idb.getScriptText(id)
+  if (!isDesktop()) return webStore.getScriptText(id)
   const dir = await scriptsDir()
   const abs = await desktop().join(dir, `${id}.md`)
   if (!(await desktop().exists(abs))) return ''
@@ -97,7 +96,7 @@ export async function loadScriptMarkdown(id: string): Promise<string> {
 
 export async function deleteScriptDoc(id: string): Promise<void> {
   if (!isDesktop()) {
-    await idb.delScript(id)
+    await webStore.delScript(id)
     return
   }
   const dir = await scriptsDir()

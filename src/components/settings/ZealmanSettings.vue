@@ -64,42 +64,42 @@ function apply() {
 </script>
 
 <template>
-  <div class="zealman-settings">
-    <section class="panel">
-      <div class="heading">
-        <div><h2>Zealman 镜像接口</h2><p>只需填写镜像服务的 Base URL。无需 API Key，也无需手工填写工作流参数。</p></div>
-        <span class="badge">内置工作流</span>
+  <div class="zealman-settings service-settings">
+    <section class="connection-panel" aria-label="Zealman 连接配置">
+      <header class="connection-heading">
+        <h2>连接配置</h2>
+        <span class="connection-status" role="status">{{ settings.config.zealmanBaseUrl ? '地址已保存' : '待配置' }}</span>
+      </header>
+      <div class="connection-field">
+        <label for="zealman-base-url">接口地址<small>Base URL</small><span class="editing-indicator" aria-hidden="true">正在编辑</span></label>
+        <div class="url-row">
+          <input id="zealman-base-url" v-model="baseUrl" inputmode="url" autocomplete="off" spellcheck="false" aria-describedby="zealman-url-hint" placeholder="https://example.seetacloud.com:8443" @keyup.enter="apply" />
+          <button type="button" class="apply-button" @click="apply">应用配置</button>
+        </div>
+        <p id="zealman-url-hint" class="field-hint">无需 API Key，应用后自动添加内置图片和视频工作流。</p>
       </div>
-      <label for="zealman-base-url">Base URL</label>
-      <div class="url-row">
-        <input id="zealman-base-url" v-model="baseUrl" placeholder="https://example.seetacloud.com:8443" @keyup.enter="apply" />
-        <button type="button" @click="apply">应用配置</button>
-      </div>
-      <p class="hint">程序会调用 /api/workflow/generate 和 /api/workflow/result，并在任务完成后立即保存视频。</p>
+      <details class="inline-help">
+        <summary>接入说明</summary>
+        <p>填写镜像服务提供的 Base URL。系统通过 /api/workflow/generate 提交任务，通过 /api/workflow/result 查询结果，完成后保存生成的图片或视频。</p>
+      </details>
     </section>
-    <section class="panel">
-      <h2>内置 Zealman 生图</h2>
+
+    <details class="service-disclosure workflow-library">
+      <summary><span class="disclosure-title">内置工作流 <small>{{ ZEALMAN_IMAGE_WORKFLOWS.length + ZEALMAN_WORKFLOWS.length }} 项</small></span><span class="disclosure-note">图片与视频</span><span class="disclosure-cue" aria-hidden="true"></span></summary>
       <div class="workflow-list">
-        <article v-for="workflow in ZEALMAN_IMAGE_WORKFLOWS" :key="workflow.id">
-          <strong>{{ workflow.name }}</strong>
-          <span>文生图</span>
-          <small>默认 {{ workflow.defaultWidth }}×{{ workflow.defaultHeight }} · 提交后轮询 /api/workflow/result 取图</small>
-        </article>
+        <h3 class="list-section-title">图片</h3>
+        <details v-for="workflow in ZEALMAN_IMAGE_WORKFLOWS" :key="workflow.id" class="workflow-entry">
+          <summary><span class="workflow-title">{{ workflow.name }}</span><span class="workflow-mode">文生图</span></summary>
+          <div class="workflow-description"><p>默认尺寸 {{ workflow.defaultWidth }}×{{ workflow.defaultHeight }}</p></div>
+        </details>
+        <h3 class="list-section-title">视频</h3>
+        <details v-for="workflow in ZEALMAN_WORKFLOWS" :key="workflow.id" class="workflow-entry">
+          <summary><span class="workflow-title">{{ workflow.name }}</span><span class="workflow-mode">{{ workflow.mode === 'fl2va' ? '首尾帧' : '多图参考' }}</span></summary>
+          <div class="workflow-description"><p>最长 {{ workflow.maxDuration }} 秒 · 最多 {{ workflow.maxImages }} 张输入图</p></div>
+        </details>
       </div>
-    </section>
-    <section class="panel">
-      <h2>内置 Zealman 工作流</h2>
-      <div class="workflow-list">
-        <article v-for="workflow in ZEALMAN_WORKFLOWS" :key="workflow.id">
-          <strong>{{ workflow.name }}</strong>
-          <span>{{ workflow.mode === 'fl2va' ? '首尾帧图生视频' : '多图参考生视频' }}</span>
-          <small>最长 {{ workflow.maxDuration }} 秒 · 最多 {{ workflow.maxImages }} 张输入图</small>
-        </article>
-      </div>
-    </section>
+    </details>
   </div>
 </template>
 
-<style scoped>
-.zealman-settings{display:grid;gap:16px;max-width:820px}.panel{padding:20px;border:1px solid var(--color-border);border-radius:12px;background:var(--color-bg-1)}.heading{display:flex;justify-content:space-between;gap:20px;align-items:flex-start}h2{margin:0 0 7px;font-size:16px}p{margin:0;color:var(--color-text-3);font-size:12px;line-height:1.6}.badge{padding:5px 9px;border-radius:999px;background:rgba(76,130,255,.14);color:#7fa7ff;font-size:11px;white-space:nowrap}label{display:block;margin:18px 0 7px;color:var(--color-text-2);font-size:12px}.url-row{display:flex;gap:8px}input{flex:1;min-width:0;height:38px;padding:0 12px;border:1px solid var(--color-border);border-radius:8px;background:var(--color-bg-2);color:var(--color-text-1);outline:none}input:focus{border-color:#6792ff}button{height:38px;padding:0 16px;border:0;border-radius:8px;background:#5686f5;color:#fff;cursor:pointer}.hint{margin-top:9px}.workflow-list{display:grid;gap:8px;margin-top:12px}article{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 16px;padding:13px 14px;border:1px solid var(--color-border);border-radius:9px;background:var(--color-bg-2)}article strong{overflow-wrap:anywhere;font-size:12px}article span{color:#83a8ff;font-size:11px}article small{grid-column:1/-1;color:var(--color-text-4)}
-</style>
+<style scoped src="./ServiceConnection.css"></style>

@@ -219,8 +219,8 @@ export const useAssetsStore = defineStore('assets', () => {
     })
   }
 
-  async function remove(id: ID) {
-    await deleteAsset(id)
+  async function remove(id: ID, projectId?: string) {
+    await deleteAsset(id, projectId)
     if (urlCache.has(id) && urlCache.get(id)!.startsWith('blob:')) {
       URL.revokeObjectURL(urlCache.get(id)!)
     }

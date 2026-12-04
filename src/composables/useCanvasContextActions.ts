@@ -30,7 +30,7 @@ export function useCanvasContextActions(options: { nodeId: () => string | undefi
   const items = computed<CanvasContextItem[]>(() => {
     const n = node.value, asset = media.value, isGroup = group.value, video = n?.type === 'videoGen' || n?.type === 'shotVideo'
     const members = project.current?.canvas ? selectionMembers(project.current.canvas, selected.value) : []
-    const copyable = Boolean(members.length) && members.every(m => customGroup(m) || ['imageGen', 'videoGen'].includes(m.type))
+    const copyable = Boolean(members.length) && members.every(m => customGroup(m) || ['imageGen', 'videoGen', 'audioGen'].includes(m.type))
     const running = members.some(m => isNodeRunning(m.id))
     const entries: CanvasContextItem[] = []
     if (!isGroup) entries.push({ id: 'compliance', label: 'Seedance 合规校验', disabled: true, title: '当前未接入 Seedance 专属合规校验服务' })

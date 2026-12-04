@@ -4,6 +4,7 @@ import { videoNodeCapabilities, videoNodeMode, videoNodeDuration } from '@/servi
 import { autodlWorkflowForProfile, autodlVideoResolution } from '@/services/ai/autodl'
 import { VIDEO_DEFAULT_WORKFLOW_ID, VIDEO_H3_V5_10S_WORKFLOW_ID } from '@/services/ai/env'
 import { autodlVideoProfileId } from '@/services/ai/runtime'
+import type { CanvasNode, Project } from '@/types'
 import { useProjectStore } from '@/stores/project'
 import { useSettingsStore } from '@/stores/settings'
 import {
@@ -24,9 +25,16 @@ import { isNativeH3VideoProfile, normalizeNativeH3Resolution } from '@/services/
 /** 节点切视频模型时同时写入参考图策略，必要时重铺「分镜关键帧」分组。 */
 export function applyShotVideoModel(nodeId: string, model: VideoGenModel, profileId?: string) {
   const project = useProjectStore()
+  const current = project.current
+  const node = current?.canvas?.nodes.find(n => n.id === nodeId)
+  if (!current?.canvas || !node) return
+  const rebuild = configureVideoNode(current, node, model, profileId)
+  project.setCanvas(rebuild ? rebuildCanvasGraph(current, true) : current.canvas)
+}
+
+// Both the picker and the assistant apply the same reference, duration and shot rules.
+export function configureVideoNode(project: Project, node: CanvasNode, model: VideoGenModel, profileId?: string) {
   const settings = useSettingsStore()
-  const node = project.current?.canvas?.nodes.find((n) => n.id === nodeId)
-  if (!node) return
   // 「H3 v5」这组选项写明走 AutoDL 令牌。没点具体接入时不能回落到当前 Zealman。
   const selectedProfileId = profileId
     || (model === 'h3' || model === 'h3-v5' ? autodlVideoProfileId(model === 'h3-v5' ? VIDEO_H3_V5_10S_WORKFLOW_ID : VIDEO_DEFAULT_WORKFLOW_ID) : undefined)
@@ -44,7 +52,7 @@ export function applyShotVideoModel(nodeId: string, model: VideoGenModel, profil
     : node.data.h3GenMode
   const min = videoMinSeconds(model)
   const max = videoMaxSeconds(model)
-  project.patchCanvasNode(nodeId, {
+  Object.assign(node.data, {
     videoModel: model,
     videoProfileId: selectedProfileId,
     videoStillMode: nextStill,
@@ -62,14 +70,14 @@ export function applyShotVideoModel(nodeId: string, model: VideoGenModel, profil
     const caps = videoNodeCapabilities(node.data, selectedProfile || settings.config.video)
     const previous = videoNodeMode(node.data, caps)
     const mode = caps.modes.includes(previous) ? previous : caps.modes[0]
-    let refs = project.current ? resolvedCanvasReferenceAssetIds(project.current, node) : []
+    let refs = resolvedCanvasReferenceAssetIds(project, node)
     if ((mode === 'reference' || mode === 'omni') && previousFirst && ['image', 'first-last', 'audio-sync'].includes(previousMode || '')) {
-      project.patchCanvasNode(nodeId, { referenceAssetIds: [...new Set([previousFirst, ...(node.data.referenceAssetIds || [])])], videoTaskId: undefined })
+      Object.assign(node.data, { referenceAssetIds: [...new Set([previousFirst, ...(node.data.referenceAssetIds || [])])], videoTaskId: undefined })
       refs = [...new Set([previousFirst, ...refs])]
-      if (project.current) project.patchCanvasNode(nodeId, { referenceImageOrder: canvasReferenceImageOrder(project.current, node, refs) })
+      Object.assign(node.data, { referenceImageOrder: canvasReferenceImageOrder(project, node, refs) })
     }
-    const ratio = node.data.aspectRatio || project.current?.settings.aspectRatio || '16:9'
-    project.patchCanvasNode(nodeId, {
+    const ratio = node.data.aspectRatio || project.settings.aspectRatio || '16:9'
+    Object.assign(node.data, {
       ...((mode === 'image' || mode === 'first-last' || mode === 'audio-sync') ? { firstFrameAssetId: node.data.firstFrameAssetId || refs[0] } : {}),
       ...(mode === 'first-last' ? { lastFrameAssetId: node.data.lastFrameAssetId || refs[1] } : {}),
       videoGenerationMode: mode, h3GenMode: mode === 'first-last' ? 'fl2va' : 'reference',
@@ -79,12 +87,12 @@ export function applyShotVideoModel(nodeId: string, model: VideoGenModel, profil
   }
   const shotId = node.data.shotId
   if (node.type === 'shotVideo' && shotId) {
-    const shot = project.current?.shots.find((s) => s.id === shotId)
+    const shot = project.shots.find((s) => s.id === shotId)
     if (shot) {
       const wfCaps = videoNodeCapabilities(node.data, selectedProfile || settings.config.video)
-      if (autodlWorkflow) project.patchCanvasNode(nodeId, { h3GenMode: autodlWorkflow.mode === 'fl2va' ? 'fl2va' : 'reference', videoGenerationMode: wfCaps.modes[0], firstFrameAssetId: node.data.firstFrameAssetId || shot.firstFrameAssetId || shot.imageAssetId, aspectRatio: wfCaps.ratios.includes(node.data.aspectRatio || project.current?.settings.aspectRatio || '16:9') ? node.data.aspectRatio || project.current?.settings.aspectRatio || '16:9' : wfCaps.ratios[0] })
-      project.updateShot(shot.id, {
-        duration: autodlWorkflow ? videoNodeDuration(shot.duration, wfCaps) : Math.min(max, Math.max(min, Math.round(shot.duration || min))),
+      if (autodlWorkflow) Object.assign(node.data, { h3GenMode: autodlWorkflow.mode === 'fl2va' ? 'fl2va' : 'reference', videoGenerationMode: wfCaps.modes[0], firstFrameAssetId: node.data.firstFrameAssetId || shot.firstFrameAssetId || shot.imageAssetId, aspectRatio: wfCaps.ratios.includes(node.data.aspectRatio || project.settings.aspectRatio || '16:9') ? node.data.aspectRatio || project.settings.aspectRatio || '16:9' : wfCaps.ratios[0] })
+      Object.assign(shot, {
+        duration: videoNodeDuration(shot.duration || min, wfCaps),
         videoProfileId: selectedProfileId,
         videoTaskId: undefined,
         h3GenMode: autodlWorkflow ? autodlWorkflow.mode === 'fl2va' ? 'fl2va' : 'reference' : nextH3Mode,
@@ -92,13 +100,7 @@ export function applyShotVideoModel(nodeId: string, model: VideoGenModel, profil
       })
     }
   }
-  if (
-    node.type === 'shotVideo' &&
-    videoStillNeedsCanvas(prevStill) !== videoStillNeedsCanvas(nextStill) &&
-    project.current
-  ) {
-    project.setCanvas(rebuildCanvasGraph(project.current, true))
-  }
+  return node.type === 'shotVideo' && videoStillNeedsCanvas(prevStill) !== videoStillNeedsCanvas(nextStill)
 }
 
 /** 节点明确选择某条接入线路；不能只改全局当前项，否则 UI 与实际提交线路会分叉。 */

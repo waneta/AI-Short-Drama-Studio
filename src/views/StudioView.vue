@@ -7,15 +7,20 @@ import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import { useProjectStore, useAssetsStore, useToastStore } from '@/stores'
 import { rebuildCanvasGraph, NODE_W, nextFreeformPosition, rescueStrandedFreeformNodes } from '@/services/canvas/layout'
-import { setCanvasReveal, setCanvasInspect, setCanvasSelect } from '@/services/canvas/canvasBridge'
+import { connectCanvasPorts } from '@/services/canvas/canvasOperations'
+import { confirmDeletion } from '@/services/confirmation'
+import { isNodeRunning } from '@/services/canvas/jobs'
+import { setCanvasControls, setCanvasReveal, setCanvasInspect, setCanvasSelect } from '@/services/canvas/canvasBridge'
 import { rebindShotScenes, optimizeShotVideoPrompt, optimizeFreeformVideoPrompt } from '@/services/canvas/runner'
 import {
-  appendCanvasReferenceSource,
-  canvasNodeProducesImage
+  canvasNodeProducesImage,
+  carryTextFromNode
 } from '@/services/canvas/references'
 import { isDesktop, desktop } from '@/services/desktop'
 import PipelineNode from '@/components/canvas/PipelineNode.vue'
 import AudioNode from '@/components/canvas/AudioNode.vue'
+import AudioGenNode from '@/components/canvas/AudioGenNode.vue'
+import { canvasNodeLabels } from '@/services/canvas/nodeLabels'
 import ScriptDocNode from '@/components/canvas/ScriptDocNode.vue'
 import { useCanvasContextActions } from '@/composables/useCanvasContextActions'
 import CanvasNodeContextMenu from '@/components/canvas/CanvasNodeContextMenu.vue'
@@ -29,9 +34,12 @@ import FreeformGenNode from '@/components/canvas/FreeformGenNode.vue'
 import AgentChat from '@/components/canvas/AgentChat.vue'
 import AgentOrb from '@/components/canvas/AgentOrb.vue'
 import StudioSidebar from '@/components/canvas/StudioSidebar.vue'
+import StudioWorkspaceHeader from '@/components/canvas/StudioWorkspaceHeader.vue'
 import CanvasGuide from '@/components/canvas/CanvasGuide.vue'
 import NodeInspector from '@/components/canvas/NodeInspector.vue'
 import CanvasToolbarIcon from '@/components/canvas/CanvasToolbarIcon.vue'
+import CanvasActivityRail from '@/components/canvas/CanvasActivityRail.vue'
+import CanvasViewportToolbar from '@/components/canvas/CanvasViewportToolbar.vue'
 import { normalizeVideoGenModel, type CanvasNode, type Shot } from '@/types'
 
 const project = useProjectStore()
@@ -45,11 +53,16 @@ const agentDocked = ref(false)
 const studioRoot = ref<HTMLElement>()
 const agentFloatHost = ref<HTMLElement>()
 const agentDockHost = ref<HTMLElement>()
-const sidebarOpen = ref(window.innerWidth > 760)
+const sidebarOpen = ref(false)
+const sidebarTab = ref<'nodes' | 'assets'>('nodes')
+const RAIL_WIDTH = 64
 const viewportWidth = ref(window.innerWidth)
 const flowWrap = ref<HTMLElement | null>(null)
 const agentToggle = ref<HTMLButtonElement | null>(null)
-const sidebarWidth = computed(() => !sidebarOpen.value ? 0 : viewportWidth.value <= 760 ? Math.min(300, viewportWidth.value - 56) : viewportWidth.value <= 1000 ? 260 : 300)
+const sidebarPanelWidth = computed(() =>
+  viewportWidth.value <= 760 ? Math.min(300, viewportWidth.value - 56) : viewportWidth.value <= 1000 ? 260 : 300
+)
+const sidebarWidth = computed(() => sidebarOpen.value ? sidebarPanelWidth.value : 0)
 const GUIDE_KEY = 'aicut:guide:canvas'
 const guideOpen = ref(localStorage.getItem(GUIDE_KEY) !== 'done')
 function dismissGuide() {
@@ -84,7 +97,7 @@ function maxAgentWidth() {
   // Measure the whole studio when docked: the canvas has already given up this width.
   const canvasWidth = flowWrap.value?.clientWidth ?? studioWidth
   const available = agentDocked.value
-    ? viewportWidth.value <= 760 ? studioWidth : studioWidth - sidebarWidth.value - 320
+    ? viewportWidth.value <= 760 ? studioWidth : studioWidth - RAIL_WIDTH - sidebarWidth.value - 320
     : canvasWidth - (canvasWidth > 900 ? 320 : 24)
   return Math.max(0, Math.min(AGENT_MAX_WIDTH, available))
 }
@@ -153,7 +166,7 @@ function clampAgentToViewport() {
   if (agentOpen.value) {
     if (window.innerWidth <= 760) sidebarOpen.value = false
     if (window.innerWidth <= 1000 || agentDocked.value) rightOpen.value = false
-    if (agentDocked.value && window.innerWidth - sidebarWidth.value < AGENT_MIN_WIDTH + 320) sidebarOpen.value = false
+    if (agentDocked.value && window.innerWidth - RAIL_WIDTH - sidebarWidth.value < AGENT_MIN_WIDTH + 320) sidebarOpen.value = false
   }
   const next = clampAgentWidth(agentWidth.value)
   if (next !== agentWidth.value) agentWidth.value = next
@@ -178,8 +191,9 @@ function toggleAgentDock() {
   void nextTick(clampAgentToViewport)
 }
 
-function toggleSidebar() {
-  sidebarOpen.value = !sidebarOpen.value
+function toggleSidebar(tab: 'nodes' | 'assets') {
+  sidebarOpen.value = !sidebarOpen.value || sidebarTab.value !== tab
+  sidebarTab.value = tab
   if (sidebarOpen.value && window.innerWidth <= 760) {
     stopAgentResize()
     agentOpen.value = false
@@ -212,8 +226,8 @@ function rememberCanvasPointer(event: PointerEvent) {
   canvasPointer = { x: event.clientX, y: event.clientY }
 }
 
-function showAddMenu(point: { x: number; y: number }, flow = screenToFlowCoordinate(point)) {
-  ctxMenu.value = { ...point, flow }
+function showAddMenu(point: { x: number; y: number }, flow = screenToFlowCoordinate(point), nodeId?: string) {
+  ctxMenu.value = { ...point, flow, nodeId }
   const menu = ctxMenu.value
   void nextTick(() => {
     if (ctxMenu.value !== menu || !blankContextMenu.value) return
@@ -233,6 +247,13 @@ function openAddMenuAtPointer() {
   }
 }
 
+function openRailAddMenu(event: MouseEvent) {
+  const button = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const canvas = flowWrap.value?.getBoundingClientRect()
+  if (!canvas) return
+  showAddMenu({ x: button.right + 14, y: button.top }, screenToFlowCoordinate({ x: canvas.left + canvas.width / 2, y: canvas.top + canvas.height / 2 }))
+}
+
 function openAddMenu() {
   const rect = flowWrap.value?.getBoundingClientRect()
   if (!rect) return
@@ -245,13 +266,16 @@ function openAddMenu() {
 const nodeTypes = {
   script: ScriptDocNode,
   subject: PipelineNode,
+  prop: PipelineNode,
   subjectProps: PipelineNode,
   scene: PipelineNode,
   sceneProps: PipelineNode,
   shotBoard: PipelineNode,
   shotImage: PipelineNode,
+  shotFrames: PipelineNode,
   shotVideo: PipelineNode,
   audio: AudioNode,
+  audioGen: AudioGenNode,
   export: PipelineNode,
   final: PipelineNode,
   groupFrame: GroupFrame,
@@ -261,7 +285,7 @@ const nodeTypes = {
 
 const edgeTypes = { connection: FlowConnectionEdge }
 
-const { connectionClickStartHandle, startConnection, updateConnection, endConnection, vueFlowRef, onConnect, onNodeDragStart, onNodeDrag, onNodeDragStop, fitView, screenToFlowCoordinate, findNode, addSelectedNodes, removeSelectedNodes, getSelectedNodes, getSelectedEdges, getViewport, setViewport, viewport, zoomIn, zoomOut } = useVueFlow()
+const { connectionClickStartHandle, startConnection, updateConnection, endConnection, vueFlowRef, onConnect, onNodeDragStart, onNodeDrag, onNodeDragStop, fitView, screenToFlowCoordinate, findNode, addSelectedNodes, removeSelectedNodes, getSelectedNodes, getSelectedEdges, getViewport, setViewport, viewport, zoomIn, zoomOut, zoomTo } = useVueFlow()
 const canvasViewport = useCanvasViewport({ viewport, getViewport })
 // Vue Flow measures the drag threshold in canvas coordinates. Keep a 6px
 // screen-space dead zone so selecting a node does not turn hand jitter into a drag.
@@ -334,6 +358,13 @@ const ctxMenu = ref<{
 } | null>(null)
 
 provide('canvasContextMenuOpen', computed(() => Boolean(ctxMenu.value)))
+provide('openScriptLinks', (id: string, event: MouseEvent) => {
+  if (project.current?.canvas?.nodes.find(node => node.id === id)?.type !== 'script') return
+  const button = event.currentTarget as HTMLElement
+  const rect = button.getBoundingClientRect()
+  const point = { x: rect.right + 6, y: rect.top }
+  showAddMenu(point, screenToFlowCoordinate(point), id)
+})
 
 const flowNodes = computed<Node[]>(() => {
   const graph = project.current?.canvas
@@ -377,7 +408,7 @@ const flowNodes = computed<Node[]>(() => {
       position: n.position,
       data: { ...n.data, nodeType: n.type },
       draggable: true,
-      zIndex: n.type === 'imageGen' || n.type === 'videoGen' ? 12 : 1
+      zIndex: ['imageGen', 'videoGen', 'audioGen'].includes(n.type) ? 12 : 1
     }
     if (n.parentGroupId) {
       mapped.parentNode = n.parentGroupId
@@ -413,7 +444,7 @@ const studioSidebar = ref<InstanceType<typeof StudioSidebar>>()
 const editing = useCanvasEditing({
   select: ids => { selectedId.value = ids.length === 1 ? ids[0] : null },
   add: openAddMenuAtPointer,
-  search: async () => { sidebarOpen.value = true; await nextTick(); await studioSidebar.value?.focusNodeSearch() },
+  search: async () => { sidebarTab.value = 'nodes'; sidebarOpen.value = true; await nextTick(); await studioSidebar.value?.focusNodeSearch() },
   connect: connectNodes,
   deleteEntity: deleteCtxNode
 })
@@ -430,6 +461,7 @@ onMounted(async () => {
   loadAgentWidth()
   const hasPipeline =
     (project.current.subjects?.length || 0) > 0 ||
+    (project.current.props?.length || 0) > 0 ||
     (project.current.scenes?.length || 0) > 0 ||
     project.current.shots.length > 0 ||
     Boolean(project.current.canvas?.nodes.some((n) => n.type === 'groupFrame'))
@@ -442,6 +474,17 @@ onMounted(async () => {
   pullStrandedFreeformIntoView()
   await assets.refresh()
   document.querySelectorAll('body > input[type="file"]').forEach((el) => el.remove())
+  setCanvasControls({
+    select: editing.choose,
+    fit: async ids => { await nextTick(); await fitView({ nodes: ids.length ? ids : undefined, padding: 0.28, duration: 0 }) },
+    commit: (graph, shots, entities) => {
+      editing.history.begin()
+      if (entities) { project.setSubjects(entities.subjects || []); project.setProps(entities.props || []); project.setScenes(entities.scenes || []) }
+      if (shots) project.setShots(shots)
+      project.setCanvas(graph)
+      editing.history.end()
+    }
+  })
   setCanvasReveal((nodeId, options) => {
     setTimeout(() => {
       if (nodeId && options?.preserveZoom) {
@@ -468,6 +511,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onConnectionKey)
   cancelClickConnection()
   window.removeEventListener('resize', clampAgentToViewport)
+  setCanvasControls()
   setCanvasReveal(null)
   setCanvasInspect(null)
   setCanvasSelect(null)
@@ -478,28 +522,13 @@ function connectNodes(c: Connection) {
   if (!project.current?.canvas) return
   const source = project.current.canvas.nodes.find((node) => node.id === c.source)
   const target = project.current.canvas.nodes.find((node) => node.id === c.target)
-  if (
-    source &&
-    target &&
-    canvasNodeProducesImage(source) &&
-    (target.type === 'imageGen' || target.type === 'videoGen') &&
-    !appendCanvasReferenceSource(project.current, target.id, source.id)
-  ) {
-    toast.warn('参考图数量已达到当前模型上限')
-    return
+  if (!source || !target) return
+  try {
+    connectCanvasPorts(project.current, source, target, c.sourceHandle || 'out', c.targetHandle || 'in')
+    project.setCanvas({ ...project.current.canvas })
+  } catch (error) {
+    toast.warn(error instanceof Error ? error.message : '连线失败')
   }
-  const id = `e-${c.source}-${c.target}-${c.targetHandle || 'in'}`
-  const edges = [
-    ...project.current.canvas.edges.filter((e) => e.id !== id),
-    {
-      id,
-      source: c.source,
-      target: c.target,
-      sourceHandle: c.sourceHandle || undefined,
-      targetHandle: c.targetHandle || undefined
-    }
-  ]
-  project.setCanvas({ ...project.current.canvas, edges })
 }
 
 onConnect(connectNodes)
@@ -657,12 +686,21 @@ function deleteCtxNode(id: string | null | undefined, confirmed = false) {
     closeCtxMenu()
     return
   }
-  if (!confirmed && !confirm('删除这个节点？')) {
+  if (isNodeRunning(id)) { toast.warn('请等待节点生成完成后再删除'); closeCtxMenu(); return }
+  if (!confirmed) {
+    const current = project.current
     closeCtxMenu()
+    void confirmDeletion('删除这个节点及对应数据？').then(accepted => {
+      if (accepted && project.current === current) deleteCtxNode(id, true)
+    })
     return
   }
   const p = project.current
-  if (n.type === 'subject' || n.type === 'subjectProps') {
+  if (n.type === 'prop') {
+    project.setProps((p.props ?? []).filter(item => item.id !== n.data.propId))
+    project.removeCanvasNode(id)
+    project.setCanvas(rebuildCanvasGraph(p, true))
+  } else if (n.type === 'subject' || n.type === 'subjectProps') {
     const sid = n.data.subjectId
     if (sid) {
       project.setSubjects((p.subjects ?? []).filter((s) => s.id !== sid))
@@ -749,15 +787,15 @@ function pullStrandedFreeformIntoView() {
   project.setCanvas({ ...canvas, nodes: rescued })
 }
 
-function addFreeform(type: 'imageGen' | 'videoGen') {
+function addFreeform(type: 'imageGen' | 'videoGen' | 'audioGen') {
   if (!project.current) return
   pullStrandedFreeformIntoView()
   const all = project.current.canvas?.nodes ?? []
   const count = all.filter((n) => n.type === type).length + 1
   const id = `${type}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
-  const sourceId = ctxMenu.value?.onNode ? ctxMenu.value.nodeId : undefined
+  const sourceId = ctxMenu.value?.nodeId
   const source = sourceId ? all.find((node) => node.id === sourceId) : undefined
-  const inheritsSource = canvasNodeProducesImage(source)
+  const inheritsSource = type !== 'audioGen' && canvasNodeProducesImage(source)
   const pos = nextFreeformPosition(all, {
     source,
     click: ctxMenu.value?.flow
@@ -767,8 +805,8 @@ function addFreeform(type: 'imageGen' | 'videoGen') {
     type,
     position: { x: pos.x, y: pos.y },
     data: {
-      label: type === 'imageGen' ? `图片 ${count}` : `视频 ${count}`,
-      prompt: '',
+      label: `${canvasNodeLabels[type]} ${count}`,
+      prompt: source?.type === 'script' ? carryTextFromNode(project.current, source) : '',
       referenceAssetIds: [],
       referenceSourceNodeIds: inheritsSource && sourceId ? [sourceId] : [],
       duration: 8,
@@ -777,7 +815,7 @@ function addFreeform(type: 'imageGen' | 'videoGen') {
     },
     status: 'idle'
   })
-  if (inheritsSource && sourceId && project.current.canvas) {
+  if ((inheritsSource || source?.type === 'script') && sourceId && project.current.canvas) {
     const edge = {
       id: `e-${sourceId}-${id}-in`,
       source: sourceId,
@@ -792,7 +830,7 @@ function addFreeform(type: 'imageGen' | 'videoGen') {
   }
   selectedId.value = id
   closeCtxMenu()
-  toast.success(type === 'videoGen' ? '已添加视频节点' : '已添加图片节点')
+  toast.success(`已添加${canvasNodeLabels[type]}节点`)
   nextTick(() => {
     fitView({ nodes: [id], padding: 0.35, duration: 280 })
   })
@@ -824,7 +862,7 @@ function addScriptNode() {
   closeCtxMenu()
 }
 
-function addPipelineEntity(kind: 'subject' | 'scene' | 'shot') {
+function addPipelineEntity(kind: 'subject' | 'prop' | 'scene' | 'shot') {
   if (!project.current) return
   const flow = ctxMenu.value?.flow ?? { x: 120, y: 120 }
   const before = new Set((project.current.canvas?.nodes ?? []).map((n) => n.id))
@@ -838,6 +876,11 @@ function addPipelineEntity(kind: 'subject' | 'scene' | 'shot') {
       { id, name: `角色 ${n}`, kind: 'person', description: '' }
     ])
     selectId = `subject:${id}`
+  } else if (kind === 'prop') {
+    const props = project.current.props ?? []
+    const id = `prop_${crypto.randomUUID()}`
+    project.setProps([...props, { id, name: `道具 ${props.length + 1}`, description: '' }])
+    selectId = `prop:${id}`
   } else if (kind === 'scene') {
     const n = (project.current.scenes ?? []).length + 1
     const id = `scn_${stamp}`
@@ -865,7 +908,7 @@ function addPipelineEntity(kind: 'subject' | 'scene' | 'shot') {
     selectId = `shotImage:${id}`
   }
   project.setCanvas(rebuildCanvasGraph(project.current, true))
-  const groupId = kind === 'subject' ? 'group-subjects' : kind === 'scene' ? 'group-scenes' : 'group-shots'
+  const groupId = kind === 'subject' ? 'group-subjects' : kind === 'prop' ? 'group-props' : kind === 'scene' ? 'group-scenes' : 'group-shots'
   if (project.current.canvas && !before.has(groupId)) {
     project.setCanvas({
       ...project.current.canvas,
@@ -889,42 +932,76 @@ function goClassic() {
 </script>
 
 <template>
-  <div ref="studioRoot" class="studio" :class="{ 'agent-is-docked': agentOpen && agentDocked }" :style="{ '--agent-dock-width': `${agentWidth}px`, '--studio-sidebar-width': `${viewportWidth > 760 ? sidebarWidth : 0}px`, '--agent-floating-width': `${agentWidth}px` }" @pointerdown="closeWorkspaceMenu">
+  <div
+    ref="studioRoot"
+    class="studio"
+    :class="{ 'agent-is-docked': agentOpen && agentDocked }"
+    :style="{
+      '--agent-dock-width': `${agentWidth}px`,
+      '--studio-panel-width': `${sidebarPanelWidth}px`,
+      '--studio-sidebar-width': `${viewportWidth > 760 ? sidebarWidth : 0}px`,
+      '--agent-floating-width': `${agentWidth}px`
+    }"
+    @pointerdown="closeWorkspaceMenu"
+  >
+    <StudioWorkspaceHeader
+      class="studio-workspace-header"
+      :class="{ 'panel-open': sidebarOpen }"
+      @home="router.push('/')"
+    >
+      <button class="icon-btn" type="button" title="设置" aria-label="设置" @click="openSettings"><CanvasToolbarIcon name="settings" /></button>
+      <details ref="workspaceMenu" class="workspace-menu" @keydown.esc.stop.prevent="workspaceMenu && (workspaceMenu.open = false)">
+        <summary class="icon-btn" title="更多工作区操作" aria-label="更多工作区操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
+        <div class="workspace-menu-panel" @click="workspaceMenu && (workspaceMenu.open = false)">
+          <p class="workspace-menu-title" :title="project.current?.name">{{ project.current?.name || '当前项目' }}</p>
+          <button type="button" @click="router.push('/scripts')"><CanvasToolbarIcon name="script" :size="16" />剧本库</button>
+          <button type="button" @click="router.push({ name: 'generation-stats', query: { project: project.current?.id, returnTo: 'studio' } })"><CanvasToolbarIcon name="steps" :size="16" />生成统计</button>
+          <button type="button" @click="goClassic"><CanvasToolbarIcon name="steps" :size="16" />经典步骤</button>
+          <button type="button" :disabled="optimizingAllVideos" @click="optimizeAllVideoPrompts"><CanvasToolbarIcon name="sparkles" :size="16" />{{ optimizingAllVideos ? `优化中 ${optimizeAllProgress}` : '一键优化全部视频提示词' }}</button>
+          <button type="button" @click="relayout"><CanvasToolbarIcon name="layout" :size="16" />重整布局</button>
+          <button v-if="isDesktop()" type="button" @click="openFolder"><CanvasToolbarIcon name="folder" :size="16" />打开文件夹</button>
+          <button type="button" @click="guideOpen = true"><span class="guide-mark">?</span>新手引导</button>
+          <button type="button" @click="router.push('/')"><CanvasToolbarIcon name="back" :size="16" />返回项目</button>
+          <p v-if="project.current?.folderPath" class="workspace-path" :title="project.current.folderPath">{{ project.current.folderPath }}</p>
+        </div>
+      </details>
+    </StudioWorkspaceHeader>
+    <CanvasActivityRail
+      :active-panel="sidebarOpen ? sidebarTab : null"
+      :shortcuts-open="editing.shortcutsOpen.value"
+      :adding="!!ctxMenu && !ctxMenu.onNode"
+      @panel="toggleSidebar"
+      @scripts="router.push('/scripts')"
+      @add="openRailAddMenu"
+      @shortcuts="editing.shortcutsOpen.value = !editing.shortcutsOpen.value"
+      @help="guideOpen = true"
+    >
+      <template #functions>
+        <button type="button" @click="openSettings"><CanvasToolbarIcon name="settings" :size="17" />项目设置</button>
+        <button type="button" @click="router.push({ name: 'generation-stats', query: { project: project.current?.id, returnTo: 'studio' } })"><CanvasToolbarIcon name="steps" :size="17" />生成统计</button>
+        <button type="button" @click="goClassic"><CanvasToolbarIcon name="script" :size="17" />经典步骤</button>
+        <button type="button" @click="toggleAgent"><CanvasToolbarIcon name="assistant" :size="17" />{{ agentOpen ? '收起 AI 助手' : '打开 AI 助手' }}</button>
+        <button type="button" @click="relayout"><CanvasToolbarIcon name="layout" :size="17" />重整布局</button>
+        <button v-if="isDesktop()" type="button" @click="openFolder"><CanvasToolbarIcon name="folder" :size="17" />打开文件夹</button>
+      </template>
+    </CanvasActivityRail>
     <StudioSidebar
       ref="studioSidebar"
+      v-model:active-tab="sidebarTab"
       v-show="sidebarOpen"
       :key="project.current?.id"
       :selected-id="selectedId"
       @select="focusSidebarNode"
       @add="openAddMenu"
-      @home="router.push('/')"
     />
     <CanvasGuide
       v-if="guideOpen"
-      :sidebar-width="sidebarWidth"
+      :sidebar-width="RAIL_WIDTH + (viewportWidth > 760 ? sidebarWidth : 0)"
       :right-width="(agentOpen && agentDocked ? agentWidth : 0) + (rightOpen ? 300 : 0)"
       @done="dismissGuide"
     />
     <div class="body">
       <div ref="flowWrap" class="flow-wrap" :class="{ 'agent-floating-open': agentOpen && !agentDocked, 'hand-tool': editing.pan.value, 'group-background-hover': editing.groupBackgroundHover.value, 'group-background-dragging': editing.groupBackgroundDragging.value }" @pointerdown.capture="rememberCanvasPointer($event); editing.startGroupBackgroundDrag($event)" @pointermove.capture="rememberCanvasPointer($event); editing.moveGroupBackgroundDrag($event)" @pointerup.capture="editing.endGroupBackgroundDrag" @pointercancel.capture="editing.endGroupBackgroundDrag" @pointerleave="canvasPointer = null; editing.groupBackgroundHover.value = false" @mousemove="moveClickConnection" @click.capture="onCanvasClickCapture">
-        <header class="bar" aria-label="工作区操作">
-          <button class="icon-btn" type="button" title="设置" aria-label="设置" @click="openSettings"><CanvasToolbarIcon name="settings" /></button>
-          <details ref="workspaceMenu" class="workspace-menu" @keydown.esc.stop.prevent="workspaceMenu && (workspaceMenu.open = false)">
-            <summary class="icon-btn" title="更多工作区操作" aria-label="更多工作区操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
-            <div class="workspace-menu-panel" @click="workspaceMenu && (workspaceMenu.open = false)">
-              <p class="workspace-menu-title" :title="project.current?.name">{{ project.current?.name || '当前项目' }}</p>
-              <button type="button" @click="router.push('/scripts')"><CanvasToolbarIcon name="script" :size="16" />剧本库</button>
-              <button type="button" @click="router.push({ name: 'generation-stats', query: { project: project.current?.id, returnTo: 'studio' } })"><CanvasToolbarIcon name="steps" :size="16" />生成统计</button>
-              <button type="button" @click="goClassic"><CanvasToolbarIcon name="steps" :size="16" />经典步骤</button>
-              <button type="button" :disabled="optimizingAllVideos" @click="optimizeAllVideoPrompts"><CanvasToolbarIcon name="sparkles" :size="16" />{{ optimizingAllVideos ? `优化中 ${optimizeAllProgress}` : '一键优化全部视频提示词' }}</button>
-              <button type="button" @click="relayout"><CanvasToolbarIcon name="layout" :size="16" />重整布局</button>
-              <button v-if="isDesktop()" type="button" @click="openFolder"><CanvasToolbarIcon name="folder" :size="16" />打开文件夹</button>
-              <button type="button" @click="guideOpen = true"><span class="guide-mark">?</span>新手引导</button>
-              <button type="button" @click="router.push('/')"><CanvasToolbarIcon name="back" :size="16" />返回项目</button>
-              <p v-if="project.current?.folderPath" class="workspace-path" :title="project.current.folderPath">{{ project.current.folderPath }}</p>
-            </div>
-          </details>
-        </header>
         <VueFlow
           :nodes="flowNodes"
           :edges="flowEdges"
@@ -969,34 +1046,26 @@ function goClassic() {
         </div>
         <CanvasShortcutPanel v-if="editing.shortcutsOpen.value" @close="editing.shortcutsOpen.value = false" @command="editing.execute" />
         <div v-if="!project.current?.canvas?.nodes.length" class="empty-hint">
-          点击右下角 AI 助手开始创作，或点击 ＋ / 在画布空白处右键添加节点
+          点击右下角 AI 助手开始创作，或点击左侧「添加节点」 / 在画布空白处右键添加节点
         </div>
-        <div class="canvas-bottom-tools" role="toolbar" aria-label="画布工具">
-          <div class="canvas-tool-strip">
-          <button class="icon-btn sidebar-toggle" type="button" :aria-pressed="sidebarOpen" :aria-expanded="sidebarOpen" aria-controls="studio-project-sidebar" :title="sidebarOpen ? '收起节点和资源面板' : '打开节点和资源面板'" aria-label="节点和资源面板" @click="toggleSidebar"><CanvasToolbarIcon name="panel" /></button>
-          <span class="tool-divider" />
-          <button class="icon-btn add-tool" type="button" title="添加节点" aria-label="添加节点" @click="openAddMenu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18" /></svg></button>
-          <span class="tool-divider" />
-          <button class="icon-btn tool-select" type="button" :aria-pressed="editing.tool.value === 'select'" title="选择 / 框选 V" aria-label="选择工具" @click="editing.execute('select')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m5 3 14 9-7 1-3 7Z"/></svg></button>
-          <button class="icon-btn tool-hand" type="button" :aria-pressed="editing.tool.value === 'hand'" title="抓手 H / 按住Space" aria-label="抓手工具" @click="editing.execute('hand')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v7c0 5-3 7-7 7-3 0-5-2-7-5l-2-3a1.5 1.5 0 0 1 2-2l2 2Z"/></svg></button>
-          <button class="icon-btn" type="button" title="适应全部节点" aria-label="适应全部节点" @click="fitView({ padding: 0.2, duration: 300 })"><CanvasToolbarIcon name="expand" /></button>
-          <button class="icon-btn shortcut-toggle" type="button" :aria-expanded="editing.shortcutsOpen.value" title="画布快捷键" aria-label="画布快捷键" @click="editing.shortcutsOpen.value = !editing.shortcutsOpen.value"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h1m4 0h1m4 0h1M6 12h1m4 0h1m4 0h1M7 16h10"/></svg></button>
-          <button class="icon-btn" type="button" title="画布使用帮助" aria-label="画布使用帮助" @click="guideOpen = true"><span class="guide-mark">?</span></button>
-          </div>
-        </div>
-        <div class="canvas-zoom" role="toolbar" aria-label="画布缩放">
-          <button class="icon-btn" type="button" aria-label="缩小画布" title="缩小画布" :disabled="zoomPercent <= 20" @click="zoomOut({ duration: 150 })">−</button>
-          <button class="zoom-value" type="button" aria-label="重置画布为100%" title="重置为100%" @click="setViewport({ ...getViewport(), zoom: 1 }, { duration: 200 })">{{ zoomPercent }}%</button>
-          <button class="icon-btn" type="button" aria-label="放大画布" title="放大画布" :disabled="zoomPercent >= 200" @click="zoomIn({ duration: 150 })">＋</button>
-        </div>
+        <CanvasViewportToolbar
+          :tool="editing.tool.value"
+          :zoom="zoomPercent"
+          @tool="editing.execute"
+          @fit="fitView({ padding: 0.2, duration: 300 })"
+          @arrange="relayout"
+          @zoom="zoomTo($event / 100, { duration: 150 })"
+          @zoom-in="zoomIn({ duration: 150 })"
+          @zoom-out="zoomOut({ duration: 150 })"
+        />
         <button v-show="!agentOpen" ref="agentToggle" class="agent-toggle" :class="{ on: agentOpen, busy: agentBusy }" type="button" :aria-expanded="agentOpen" aria-controls="studio-agent-dialog" :aria-label="agentOpen ? '收起 AI 助手' : '打开 AI 助手'" @click="toggleAgent">
-          <AgentOrb :size="28" variant="launcher" :active="agentOpen" :busy="agentBusy" :paused="agentOpen" /><span class="agent-tooltip">剧流 AI 导演</span><i v-if="agentBusy" class="activity-dot" />
+          <AgentOrb :size="28" variant="launcher" :active="agentOpen" :busy="agentBusy" :paused="agentOpen" /><span class="agent-tooltip">Mesa AI 导演</span><i v-if="agentBusy" class="activity-dot" />
         </button>
         <div ref="agentFloatHost" class="agent-float-host" />
       </div>
       <CanvasContextDialog v-if="contextActions.subjectDraft.value || contextActions.verification.value" :draft="contextActions.subjectDraft.value" :verification="contextActions.verification.value" :busy="contextActions.busy.value" @close="contextActions.subjectDraft.value = undefined; contextActions.verification.value = undefined" @submit="contextActions.saveSubject" />
       <Teleport to="body">
-        <CanvasNodeContextMenu v-if="ctxMenu?.onNode && contextActions.node.value" :key="ctxMenu.nodeId" :x="ctxMenu.x" :y="ctxMenu.y" :label="contextActions.group.value ? '组合' : contextActions.node.value.type === 'videoGen' ? '视频节点' : '图片节点'" :rating="contextActions.rating.value" :show-rating="contextActions.group.value || ['imageGen','videoGen'].includes(contextActions.node.value.type)" :busy="contextActions.busy.value" :items="contextActions.items.value" @close="closeCtxMenu" @action="contextActions.action" @rate="contextActions.rate" />
+        <CanvasNodeContextMenu v-if="ctxMenu?.onNode && contextActions.node.value" :key="ctxMenu.nodeId" :x="ctxMenu.x" :y="ctxMenu.y" :label="contextActions.group.value ? '组合' : `${canvasNodeLabels[contextActions.node.value.type]}节点`" :rating="contextActions.rating.value" :show-rating="contextActions.group.value || ['imageGen','videoGen'].includes(contextActions.node.value.type)" :busy="contextActions.busy.value" :items="contextActions.items.value" @close="closeCtxMenu" @action="contextActions.action" @rate="contextActions.rate" />
         <div
           v-if="ctxMenu && !ctxMenu.onNode"
           class="ctx-mask"
@@ -1025,6 +1094,11 @@ function goClassic() {
             </svg>
             {{ ctxMenu.nodeId ? '追加视频节点' : '添加视频节点' }}
           </button>
+          <button type="button" @mousedown.prevent.stop="addFreeform('audioGen')">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4h3l4 4V6l-4 4H4Zm10-1c2 1 2 5 0 6m3-8c3 2 3 8 0 10" /></svg>
+            {{ ctxMenu.nodeId ? '追加音频节点' : '添加音频节点' }}
+          </button>
+          <template v-if="!ctxMenu.nodeId">
           <div class="ctx-sep" />
           <button type="button" @mousedown.prevent.stop="addScriptNode">
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1040,6 +1114,10 @@ function goClassic() {
               <path d="M6.5 18.5c.8-3.2 2.8-4.8 5.5-4.8s4.7 1.6 5.5 4.8" />
             </svg>
             {{ ctxMenu.nodeId ? '追加角色节点' : '添加角色节点' }}
+          </button>
+          <button type="button" @mousedown.prevent.stop="addPipelineEntity('prop')">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm-8 4.5 8 4.5 8-4.5M12 12v9" /></svg>
+            添加道具节点
           </button>
           <button type="button" @mousedown.prevent.stop="addPipelineEntity('scene')">
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1058,6 +1136,7 @@ function goClassic() {
           </button>
           <div class="ctx-sep" />
           <button type="button" @click="pasteAtContext">粘贴节点 <span style="margin-left:auto;color:var(--color-text-3);font-size:11px">Ctrl+V</span></button>
+          </template>
           <template v-if="ctxMenu.onNode && (canDuplicate(ctxMenu.nodeId) || canDeleteNode(ctxMenu.nodeId))">
             <div class="ctx-sep" />
             <button
@@ -1104,7 +1183,7 @@ function goClassic() {
           role="region"
           aria-label="AI 助手对话"
         >
-          <AgentChat :key="project.current?.id" :selected-node="selected" :active="agentOpen" :docked="agentDocked" @dock="toggleAgentDock" @close="closeAgent" @activity="agentBusy = $event" />
+          <AgentChat :key="project.current?.id" :selected-node="selected" :selected-node-ids="editing.selectedIds.value" :active="agentOpen" :docked="agentDocked" @dock="toggleAgentDock" @close="closeAgent" @activity="agentBusy = $event" />
           <div
             class="agent-resizer"
             role="separator"
@@ -1126,37 +1205,46 @@ function goClassic() {
 </template>
 
 <style scoped>
-.studio { height:100%; width:100%; display:grid; grid-template-columns:var(--studio-sidebar-width,300px) minmax(0,1fr) 0px; grid-template-rows:minmax(0,1fr); position:relative; background:var(--color-bg-0); min-width:0; min-height:0; overflow:hidden; }
-.studio.agent-is-docked { grid-template-columns:var(--studio-sidebar-width,300px) minmax(0,1fr) var(--agent-dock-width); }
-.studio > .studio-sidebar { grid-column:1; grid-row:1; }
-.studio > .body { grid-column:2; grid-row:1; min-width:0; }
-.agent-dock-host { grid-column:3; grid-row:1; position:relative; min-width:0; min-height:0; border-left:1px solid var(--color-border-strong); background:var(--color-bg-1); }
-.bar { position:absolute; top:12px; z-index:10; display:flex; align-items:center; gap:3px; padding:3px; border:1px solid var(--color-border); border-radius:10px; background:color-mix(in srgb,var(--color-bg-1) 94%,transparent); box-shadow:var(--shadow-sm); backdrop-filter:blur(14px); }
-.bar { right:12px; }
-.bar > .icon-btn,.workspace-menu > summary { width:28px; height:28px; }
-.workspace-menu { position:relative; }
+.studio { height:100%; width:100%; display:grid; grid-template-columns:64px var(--studio-sidebar-width,0px) minmax(0,1fr) 0px; grid-template-rows:minmax(0,1fr); position:relative; background:var(--color-bg-0); min-width:0; min-height:0; overflow:hidden; }
+.studio.agent-is-docked { grid-template-columns:64px var(--studio-sidebar-width,0px) minmax(0,1fr) var(--agent-dock-width); }
+.studio > .canvas-activity-rail { grid-column:1; grid-row:1; }
+.studio > .studio-sidebar { grid-column:2; grid-row:1; padding-top:46px; }
+.studio > .body { grid-column:3; grid-row:1; min-width:0; }
+.agent-dock-host { grid-column:4; grid-row:1; position:relative; min-width:0; min-height:0; border-left:1px solid var(--color-border-strong); background:var(--color-bg-1); }
+.studio-workspace-header {
+  position: absolute;
+  z-index: 35;
+  top: 6px;
+  left: 72px;
+  max-width: min(380px, calc(100% - 80px));
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-1);
+  box-shadow: var(--shadow-sm);
+}
+.studio-workspace-header.panel-open {
+  max-width: calc(var(--studio-panel-width) - 16px);
+  border-color: transparent;
+  box-shadow: none;
+}
+.studio-workspace-header > .icon-btn,
+.workspace-menu > summary {
+  width: 28px;
+  height: 28px;
+}
+.studio-workspace-header .icon-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
 .workspace-menu > summary { list-style:none; }
 .workspace-menu > summary::-webkit-details-marker { display:none; }
 .workspace-menu[open] > summary { background:var(--color-fill-hover); }
-.workspace-menu-panel { position:absolute; right:0; top:calc(100% + 9px); width:min(248px,calc(100vw - 36px)); box-sizing:border-box; padding:6px; border:1px solid var(--color-border-strong); border-radius:12px; background:var(--color-bg-1); box-shadow:var(--shadow-lg); max-height:calc(100dvh - 80px); overflow:auto; }
+.workspace-menu-panel { position:absolute; left:0; top:calc(100% + 6px); width:min(248px,calc(100vw - 16px)); box-sizing:border-box; padding:6px; border:1px solid var(--color-border-strong); border-radius:12px; background:var(--color-bg-1); box-shadow:var(--shadow-lg); max-height:calc(100dvh - 80px); overflow:auto; }
 .workspace-menu-panel > button { width:100%; display:flex; align-items:center; gap:10px; border:0; border-radius:7px; padding:9px; color:var(--color-text-2); background:transparent; font:inherit; font-size:12px; text-align:left; cursor:pointer; }
 .workspace-menu-panel > button:hover { background:var(--color-fill-hover); color:var(--color-text-1); }
 .workspace-menu-panel > button:disabled { opacity:.5; cursor:wait; }
 .workspace-menu-title,.workspace-path { padding:7px 9px; margin:0; color:var(--color-text-4); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .workspace-menu-title { border-bottom:1px solid var(--color-border); margin-bottom:4px; color:var(--color-text-2); }
-.icon-btn { width:28px; height:28px; }
-.bar .dim {
-  color: var(--color-text-4);
-  font-size: 11px;
-}
-.bar .path {
-  max-width: 160px;
-  min-width: 0;
-  flex-shrink: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .spacer {
   flex: 1;
 }
@@ -1311,12 +1399,6 @@ function goClassic() {
   font-weight: 700;
   line-height: 1;
 }
-.canvas-bottom-tools { position:absolute; bottom:max(12px,env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); display:flex; align-items:center; max-width:calc(100% - 24px); z-index:9; }
-.canvas-tool-strip { display:flex; align-items:center; gap:3px; padding:3px; border:1px solid var(--color-border-strong); border-radius:11px; background:color-mix(in srgb,var(--color-bg-1) 94%,transparent); box-shadow:0 4px 20px #0003,0 1px 2px #0002; backdrop-filter:blur(14px); }
-.canvas-tool-strip .icon-btn { width:28px; height:28px; border-radius:7px; }
-.tool-divider { width:1px; height:16px; background:var(--color-border); flex-shrink:0; margin-inline:1px; }
-.add-tool { background:var(--color-text-1); color:var(--color-bg-1); }
-.add-tool:hover { background:var(--color-text-2); color:var(--color-bg-1); }
 .agent-toggle { position:absolute; right:max(12px,env(safe-area-inset-right)); bottom:max(12px,env(safe-area-inset-bottom)); z-index:9; display:grid; place-items:center; flex-shrink:0; width:40px; height:40px; padding:0; border:1px solid #94d6dd36; border-radius:50%; background:linear-gradient(145deg,#253238,#151c23 70%); box-shadow:inset 0 1px 1px #dbffff12,0 4px 18px #0005; isolation:isolate; cursor:pointer; transition:box-shadow .25s,transform .25s,border-color .25s; }
 /* Soft glow breathes outside the button while a fine highlight travels around its rim. */
 .agent-toggle::before,.agent-toggle::after { content:''; position:absolute; border-radius:50%; pointer-events:none; }
@@ -1336,6 +1418,7 @@ function goClassic() {
 .agent-toggle:hover .agent-tooltip,.agent-toggle:focus-visible .agent-tooltip { opacity:1; visibility:visible; transform:translateY(0); }
 .activity-dot { position:absolute; right:0; top:1px; width:7px; height:7px; border:2px solid var(--color-bg-1); border-radius:50%; background:#55e6c1; }
 .agent-shell { position:absolute; right:max(12px,env(safe-area-inset-right)); bottom:max(12px,env(safe-area-inset-bottom)); box-sizing:border-box; height:min(520px,calc(100% - 72px)); max-width:calc(100% - 24px); min-width:0; min-height:0; z-index:8; border:1px solid var(--color-border-strong); border-radius:24px; background:var(--color-bg-1); box-shadow:0 12px 56px #0005,0 1px 4px #0003; }
+.agent-shell:not(.docked):has(.api-layout) { height:min(80dvh,calc(100% - 72px)); border-radius:15px; }
 .agent-shell.docked { position:relative; inset:auto; width:100% !important; max-width:none; height:100%; border:0; border-radius:0; box-shadow:none; }
 .agent-shell :deep(.agent) { width:100%; height:100%; border:none; border-radius:inherit; }
 .agent-resizer { position: absolute; top: 14px; left: -5px; bottom: 14px; width: 10px; z-index: 8; cursor: col-resize; touch-action: none; outline: none; }
@@ -1351,9 +1434,9 @@ function goClassic() {
   .dock { position: absolute; right: 0; top: 0; bottom: 80px; z-index: 10; border-bottom: 1px solid var(--color-border); border-radius: 0 0 0 12px; box-shadow: -8px 0 30px #0004; }
 }
 @media (max-width:760px) {
-  .studio.agent-is-docked { grid-template-columns:0px minmax(0,1fr) 0px; }
+  .studio.agent-is-docked { grid-template-columns:64px 0px minmax(0,1fr) 0px; }
   .agent-dock-host { grid-column:1 / -1; grid-row:1 / -1; position:absolute; inset:0 0 0 auto; width:min(100%,var(--agent-dock-width)); z-index:40; box-shadow:-8px 0 30px #0004; }
-  .studio > .studio-sidebar { grid-column:1 / -1; grid-row:1 / -1; position:absolute; inset:0 auto 60px 0; height:auto; z-index:30; }
+  .studio > .studio-sidebar { grid-column:1 / -1; grid-row:1 / -1; position:absolute; inset:0 auto 60px 64px; height:auto; width:min(300px,calc(100% - 76px)); z-index:30; }
 }
 .flow-wrap {
   flex: 1;
@@ -1364,25 +1447,9 @@ function goClassic() {
 .flow-wrap :deep(.vue-flow) {
   background: var(--color-canvas);
 }
-.canvas-zoom { position:absolute; left:12px; bottom:max(12px,env(safe-area-inset-bottom)); z-index:9; display:flex; align-items:center; gap:2px; padding:3px; border:1px solid var(--color-border); border-radius:10px; background:var(--color-bg-1); box-shadow:var(--shadow-sm); }
-.agent-floating-open .canvas-zoom { bottom:56px; }
-.canvas-zoom .icon-btn { width:26px; height:26px; font-size:17px; }
-.canvas-zoom .icon-btn:disabled { opacity:.3; cursor:default; }
-.zoom-value { min-width:48px; height:26px; padding:0 4px; border:0; border-radius:6px; background:transparent; color:var(--color-text-2); font:inherit; font-size:11px; cursor:pointer; }
-.zoom-value:hover { background:var(--color-fill-hover); }
-@container (min-width:901px) {
-  .agent-floating-open .canvas-bottom-tools { left:calc((100% - var(--agent-floating-width)) / 2); }
-}
 @container (max-width:900px) {
+  .agent-shell:not(.docked):has(.api-layout) { height:min(80dvh,calc(100% - 120px)); }
   .agent-shell:not(.docked) { bottom:60px; height:min(520px,calc(100% - 120px)); }
-  .canvas-tool-strip { gap:2px; }
-}
-@container (max-width:600px) {
-  .canvas-zoom { bottom:56px; }
-  .agent-floating-open .canvas-zoom { display:none; }
-  .canvas-bottom-tools { max-width:calc(100% - 72px); left:12px; right:60px; width:max-content; margin-inline:auto; transform:none; }
-  .canvas-tool-strip { gap:1px; padding:3px; }
-  .canvas-tool-strip .icon-btn { width:27px; height:28px; }
 }
 
 .flow-wrap :deep(.vue-flow__node) {
@@ -1399,6 +1466,7 @@ function goClassic() {
   height: auto;
 }
 .flow-wrap :deep(.vue-flow__node-subject),
+.flow-wrap :deep(.vue-flow__node-prop),
 .flow-wrap :deep(.vue-flow__node-subjectProps),
 .flow-wrap :deep(.vue-flow__node-scene),
 .flow-wrap :deep(.vue-flow__node-sceneProps),
@@ -1406,6 +1474,7 @@ function goClassic() {
 .flow-wrap :deep(.vue-flow__node-shotImage),
 .flow-wrap :deep(.vue-flow__node-shotVideo),
 .flow-wrap :deep(.vue-flow__node-audio),
+.flow-wrap :deep(.vue-flow__node-audioGen),
 .flow-wrap :deep(.vue-flow__node-export),
 .flow-wrap :deep(.vue-flow__node-final),
 .flow-wrap :deep(.vue-flow__node-imageGen),
@@ -1425,7 +1494,6 @@ function goClassic() {
 .selection-toolbar button:disabled { opacity:.4; cursor:default; }
 .selection-toolbar .selection-delete { color:var(--color-text-3); }
 .selection-count { color:var(--color-text-3); padding:0 8px; font-size:10px; border-right:1px solid var(--color-border); }
-.canvas-bottom-tools .icon-btn[aria-pressed=true] { background:var(--color-bg-3); color:var(--color-accent); }
 .flow-wrap :deep(.vue-flow__selection), .flow-wrap :deep(.vue-flow__nodesselection-rect) { background:color-mix(in srgb,var(--color-accent) 7%,transparent); border:1px dashed var(--color-accent); border-radius:6px; }
 .group-background-hover :deep(.vue-flow__pane) { cursor:grab; }
 .group-background-dragging, .group-background-dragging :deep(.vue-flow__pane) { cursor:grabbing; }

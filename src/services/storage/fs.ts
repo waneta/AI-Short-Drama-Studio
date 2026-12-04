@@ -37,6 +37,7 @@ let activeDir: string | null = null
 let assetCache: Asset[] = []
 
 export function setActiveProjectDir(dir: string | null) {
+  if (activeDir !== dir) assetCache = []
   activeDir = dir
 }
 
@@ -127,8 +128,8 @@ let saveAssetChain: Promise<void> = Promise.resolve()
 
 export async function saveAsset(asset: Asset, blob: Blob, thumbBlob?: Blob): Promise<void> {
   const run = async () => {
-    const dir = activeDir
-    if (!dir) throw new Error('没有打开的项目目录，无法存素材')
+    const dir = asset.projectId ? (await listProjects()).find(p => p.id === asset.projectId)?.folderPath : activeDir
+    if (!dir) throw new Error('素材所属项目已删除或没有保存目录，无法存素材')
     const ext = extOf(asset)
     const rel = `assets/${kindFolder(asset.kind)}/${asset.id}.${ext}`
     const abs = await desktop().join(dir, rel)
@@ -144,18 +145,31 @@ export async function saveAsset(asset: Asset, blob: Blob, thumbBlob?: Blob): Pro
     if (idx >= 0) list[idx] = stored
     else list.unshift(stored)
     await saveManifest(dir, list)
-    assetCache = list
+    if (dir === activeDir) assetCache = list
   }
   const next = saveAssetChain.then(run, run)
   saveAssetChain = next.catch(() => undefined)
   return next
 }
 
+async function assetLocation(id: string, projectId?: string): Promise<{ dir: string; meta: Asset } | undefined> {
+  const foreground = activeDir
+  if (foreground && !projectId) {
+    const list = assetCache.length ? assetCache : await loadManifest(foreground)
+    const meta = list.find(a => a.id === id)
+    if (meta) return { dir: foreground, meta }
+  }
+  for (const p of await listProjects()) {
+    if (!p.folderPath || (projectId && p.id !== projectId) || (!projectId && p.folderPath === foreground)) continue
+    const meta = (await loadManifest(p.folderPath)).find(a => a.id === id)
+    if (meta) return { dir: p.folderPath, meta }
+  }
+}
+
 export async function loadAssetBlob(id: string): Promise<Blob | undefined> {
-  const dir = activeDir
-  if (!dir) return undefined
-  const list = assetCache.length ? assetCache : await loadManifest(dir)
-  const meta = list.find((a) => a.id === id)
+  const location = await assetLocation(id)
+  if (!location) return undefined
+  const { dir, meta } = location
   if (!meta?.fileRelPath) return undefined
   const abs = await desktop().join(dir, meta.fileRelPath)
   if (!(await desktop().exists(abs))) return undefined
@@ -163,12 +177,11 @@ export async function loadAssetBlob(id: string): Promise<Blob | undefined> {
 }
 
 export async function loadAsset(id: string): Promise<Asset | undefined> {
-  const list = await listAssets()
-  return list.find((a) => a.id === id)
+  return (await assetLocation(id))?.meta
 }
 
 export async function loadThumbBlob(id: string): Promise<Blob | undefined> {
-  const dir = activeDir
+  const dir = (await assetLocation(id))?.dir
   if (!dir) return undefined
   const abs = await desktop().join(dir, 'thumbs', `${id}.jpg`)
   if (!(await desktop().exists(abs))) return undefined
@@ -176,32 +189,39 @@ export async function loadThumbBlob(id: string): Promise<Blob | undefined> {
 }
 
 export async function saveThumb(id: string, blob: Blob): Promise<void> {
-  const dir = activeDir
+  const dir = (await assetLocation(id))?.dir
   if (!dir) return
   const abs = await desktop().join(dir, 'thumbs', `${id}.jpg`)
   await desktop().writeBuffer(abs, await bufferFromBlob(blob))
 }
 
-export async function deleteAsset(id: string): Promise<void> {
-  const dir = activeDir
-  if (!dir) return
-  const list = await loadManifest(dir)
-  const meta = list.find((a) => a.id === id)
-  if (meta?.fileRelPath) {
-    const abs = await desktop().join(dir, meta.fileRelPath)
-    await desktop().remove(abs)
+export async function deleteAsset(id: string, projectId?: string): Promise<void> {
+  const run = async () => {
+    const location = await assetLocation(id, projectId)
+    if (!location) return
+    const { dir, meta } = location
+    const list = await loadManifest(dir)
+    if (meta.fileRelPath) {
+      const abs = await desktop().join(dir, meta.fileRelPath)
+      await desktop().remove(abs)
+    }
+    const thumb = await desktop().join(dir, 'thumbs', `${id}.jpg`)
+    await desktop().remove(thumb)
+    const next = list.filter((a) => a.id !== id)
+    await saveManifest(dir, next)
+    if (dir === activeDir) assetCache = next
   }
-  const thumb = await desktop().join(dir, 'thumbs', `${id}.jpg`)
-  await desktop().remove(thumb)
-  const next = list.filter((a) => a.id !== id)
-  await saveManifest(dir, next)
-  assetCache = next
+  const next = saveAssetChain.then(run, run)
+  saveAssetChain = next.catch(() => undefined)
+  return next
 }
 
 export async function listAssets(): Promise<Asset[]> {
-  if (!activeDir) return []
-  assetCache = await loadManifest(activeDir)
-  return [...assetCache].sort((a, b) => b.createdAt - a.createdAt)
+  const dir = activeDir
+  if (!dir) return []
+  const list = await loadManifest(dir)
+  if (dir === activeDir) assetCache = list
+  return [...list].sort((a, b) => b.createdAt - a.createdAt)
 }
 
 export async function estimateStorage(): Promise<{ usage: number; quota: number }> {
@@ -209,9 +229,9 @@ export async function estimateStorage(): Promise<{ usage: number; quota: number 
 }
 
 export async function assetAbsPath(id: string): Promise<string | undefined> {
-  const dir = activeDir
-  if (!dir) return undefined
-  return assetAbsPathInDir(dir, id)
+  const location = await assetLocation(id)
+  if (!location) return undefined
+  return assetAbsPathInDir(location.dir, id)
 }
 
 /** 不切换当前项目目录，按指定文件夹解析素材路径（首页封面用） */
@@ -235,3 +255,5 @@ export async function listAssetMetadataInDir(dir: string): Promise<Asset[]> {
   if (!Array.isArray(value)) throw new Error('素材清单格式无效')
   return value as Asset[]
 }
+
+export async function listAssetsInDir(dir: string): Promise<Asset[]> { return loadManifest(dir) }

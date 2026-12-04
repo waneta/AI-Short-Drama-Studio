@@ -3,7 +3,7 @@
  *
  * 约定：
  * - `# 标题` 是整份剧本的名字（最多一个）
- * - `## 标题` 是一集的开始；两集之间的内容属于上一集
+ * - `## 标题` 可标记一集；人物、道具、分场等剧本内部标题保留在正文
  * - 第一个 `##` 之前的内容算「前言」，保留但不属于任何一集
  */
 
@@ -23,9 +23,16 @@ export function countWords(text: string): number {
   return (text || '').replace(/\s/g, '').length
 }
 
+const numberedEpisode = /^(?:第\s*[0-9０-９一二三四五六七八九十百千两]+\s*[集章回幕话]|(?:episode|chapter|ep\.?)\s*\d+)/i
+const playSection = /^(?:(?:故事背景|故事引擎|故事梗概|人物(?:小传|设定)?|角色(?:小传|设定)?|道具(?:清单|设定)?|环境与场景|环境|场景|情绪线|时间线|画风|分场(?:剧本)?|完整剧本)(?:\s*[：:｜|]|$)|(?:场景|场次)\s*[0-9０-９一二三四五六七八九十百千两]+)/
+
 /** 正文 → 结构（标题 / 前言 / 每一集的标题与正文） */
 export function parseScriptDoc(md: string): ParsedScriptDoc {
   const lines = normalizeScriptText(md).split('\n')
+  const headings = lines.flatMap(line => /^##\s+(.+?)\s*$/.exec(line)?.[1] ?? [])
+  const hasNumberedEpisodes = headings.some(heading => numberedEpisode.test(heading))
+  const isSinglePlay = !hasNumberedEpisodes && headings.some(heading => /^(?:场景|场次)\s*[0-9０-９一二三四五六七八九十百千两]+/.test(heading))
+    && headings.some(heading => /^(?:人物|角色|故事背景)(?:$|小传|设定)/.test(heading))
   let title = ''
   const preambleLines: string[] = []
   const episodes: Array<{ title: string; content: string[] }> = []
@@ -40,7 +47,7 @@ export function parseScriptDoc(md: string): ParsedScriptDoc {
       continue
     }
     const h2 = line.match(/^##\s+(.+?)\s*$/)
-    if (h2) {
+    if (h2 && !isSinglePlay && !(hasNumberedEpisodes && playSection.test(h2[1].trim()))) {
       if (current) episodes.push(current)
       current = { title: h2[1].trim(), content: [] }
       continue
@@ -56,7 +63,7 @@ export function parseScriptDoc(md: string): ParsedScriptDoc {
     content: ep.content.join('\n').trim()
   }))
 
-  // 没有任何二级标题：整篇当成第一集
+  // 没有独立的集标题时，将整篇剧本作为第一集。
   if (!cleaned.length) {
     return {
       title,

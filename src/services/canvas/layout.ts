@@ -128,7 +128,7 @@ export function nextFreeformPosition(
   let pos: { x: number; y: number }
   if (opts.source) {
     const abs = absoluteCanvasPosition(nodes, opts.source)
-    pos = { x: abs.x + NODE_W + 48, y: abs.y }
+    pos = { x: abs.x + (opts.source.data.width || NODE_W) + 48, y: abs.y }
   } else if (opts.click && Number.isFinite(opts.click.x) && Number.isFinite(opts.click.y)) {
     pos = { x: opts.click.x, y: opts.click.y }
   } else {
@@ -142,7 +142,7 @@ export function nextFreeformPosition(
       pos = { x: 120, y: 120 }
     }
   }
-  const taken = nodes.filter((n) => n.type === 'imageGen' || n.type === 'videoGen')
+  const taken = nodes.filter(n => ['imageGen', 'videoGen', 'audioGen'].includes(n.type))
   let guard = 0
   while (
     guard < 24 &&
@@ -189,12 +189,62 @@ export function rescueStrandedFreeformNodes(nodes: CanvasNode[]): CanvasNode[] |
   })
 }
 
+function placePropsNearSubjects(nodes: CanvasNode[]) {
+  const subjects = nodes.find((node) => node.id === 'group-subjects')
+  const props = nodes.find((node) => node.id === 'group-props')
+  const width = props?.data.width
+  const height = props?.data.height
+  if (!subjects || !props || !width || !height) return
+
+  const occupied = nodes
+    .filter((node) => !node.parentGroupId && node !== props)
+    .map((node) => ({
+      ...node.position,
+      width: node.data.width || NODE_W,
+      height: node.data.height || (node.type === 'audio' || node.type === 'audioGen'
+        ? AUDIO_NODE_H
+        : pipelineNodeHeight(node.data.aspectRatio))
+    }))
+    .sort((a, b) => a.y - b.y)
+
+  const firstOpenPosition = (x: number, startY: number) => {
+    let y = startY
+    for (const box of occupied) {
+      if (x >= box.x + box.width + COL_GAP || x + width + COL_GAP <= box.x) continue
+      if (y + height + COL_GAP <= box.y) break
+      y = Math.max(y, box.y + box.height + COL_GAP)
+    }
+    return { x, y }
+  }
+
+  const right = subjects.position.x + (subjects.data.width || NODE_W)
+  const bottom = subjects.position.y + (subjects.data.height || 0)
+  const beside = firstOpenPosition(right + COL_GAP, subjects.position.y)
+  props.position = beside.y < bottom
+    ? beside
+    : firstOpenPosition(subjects.position.x, bottom + COL_GAP)
+}
+
+function propsWereAppended(prev: Map<string, CanvasNode>, props: CanvasNode) {
+  const output = prev.get('group-export')
+  const subjects = prev.get('group-subjects')
+  const scenes = prev.get('group-scenes')
+  if (props.parentGroupId || !output?.data.width || !subjects?.data.width || !scenes) return false
+  return props.position.x === output.position.x + output.data.width + COL_GAP &&
+    scenes.position.x === subjects.position.x + subjects.data.width + COL_GAP &&
+    props.position.y === output.position.y &&
+    subjects.position.y === output.position.y &&
+    scenes.position.y === subjects.position.y &&
+    scenes.position.x < output.position.x
+}
+
 export function rebuildCanvasGraph(project: Project, preservePositions = true): CanvasGraph {
   const prevList = project.canvas?.nodes ?? []
   const subjects = project.subjects ?? []
   const scenes = project.scenes ?? []
   const shots = project.shots
-  const hasPipelineData = subjects.length > 0 || scenes.length > 0 || shots.length > 0
+  const props = project.props ?? []
+  const hasPipelineData = subjects.length > 0 || props.length > 0 || scenes.length > 0 || shots.length > 0
   // 还没进流水线时只铺用户手动加的节点，不铺空的角色/场景/分镜分组
   const bare = !hasPipelineData
   const hasScriptNode = prevList.some((n) => n.id === 'script' || n.type === 'script')
@@ -306,6 +356,7 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
   }
 
   if (!bare || subjects.length) pushGroup('group-subjects', '人物角色', 'subject', subBox)
+  if (props.length) pushGroup('group-props', '道具', 'prop', groupBox(props.length, 1, sheetH))
   if (!bare || scenes.length) pushGroup('group-scenes', '场景锚点', 'scene', scnBox)
   if ((!bare || shots.length) && useStills) {
     pushGroup('group-shots', stillGroupLabel, 'shot', shotBox)
@@ -324,7 +375,7 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
   function attach(groupId: string, node: CanvasNode) {
     if (!nodes.some((item) => item.id === groupId)) return
     const old = prevAny.get(node.id)
-    if (['subject', 'scene', 'sceneProps', 'shotBoard', 'shotImage', 'shotFrames'].includes(node.type)) {
+    if (['subject', 'prop', 'scene', 'sceneProps', 'shotBoard', 'shotImage', 'shotFrames'].includes(node.type)) {
       node.data = { imageProfileId: old?.data.imageProfileId, imageModel: old?.data.imageModel,
         generationSeed: old?.data.generationSeed, imageResolution: old?.data.imageResolution, imageWidth: old?.data.imageWidth,
         imageHeight: old?.data.imageHeight, ...node.data }
@@ -372,6 +423,18 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
         targetHandle: 'in'
       })
     }
+  })
+
+  props.forEach((prop, i) => {
+    const id = `prop:${prop.id}`
+    attach('group-props', {
+      id,
+      type: 'prop',
+      position: cell(i, 0, sheetH),
+      data: { propId: prop.id, label: prop.name },
+      status: persistStatus(prevAny.get(id)?.status, Boolean(prop.designSheetAssetId))
+    })
+    if (keepScript) edges.push({ id: `e-script-${id}`, source: 'script', target: id, sourceHandle: 'out', targetHandle: 'in' })
   })
 
   scenes.forEach((s, i) => {
@@ -590,7 +653,7 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
   }
 
   // 固定流程是模板层；用户追加的自由生图/视频节点属于创作层，重整布局时不能覆盖。
-  const freeNodes = prevList.filter((node) => node.type === 'imageGen' || node.type === 'videoGen')
+  const freeNodes = prevList.filter((node) => node.type === 'imageGen' || node.type === 'videoGen' || node.type === 'audioGen')
   const freeIds = new Set(freeNodes.map((node) => node.id))
   for (const node of freeNodes) {
     if (!nodes.some((item) => item.id === node.id)) {
@@ -598,6 +661,12 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
       nodes.push({ ...node, position: parentGroupId ? node.position : absoluteCanvasPosition(prevList, node), parentGroupId })
     }
   }
+  // 旧版在合成视频后面自动追加道具。只调整新增或仍处于旧默认位置的道具组。
+  const previousProps = prev.get('group-props')
+  if (props.length && prev.size && (!previousProps || propsWereAppended(prev, previousProps))) {
+    placePropsNearSubjects(nodes)
+  }
+
   const nodeIds = new Set(nodes.map((node) => node.id))
   for (const edge of project.canvas?.edges ?? []) {
     if (!freeIds.has(edge.source) && !freeIds.has(edge.target)) continue
@@ -615,6 +684,7 @@ export function nodeByEntity(graph: CanvasGraph, type: CanvasNode['type'], entit
   return graph.nodes.find((n) => {
     if (n.type !== type) return false
     if (type === 'subject' || type === 'subjectProps') return n.data.subjectId === entityId
+    if (type === 'prop') return n.data.propId === entityId
     if (type === 'scene' || type === 'sceneProps') return n.data.sceneId === entityId
     return n.data.shotId === entityId
   })

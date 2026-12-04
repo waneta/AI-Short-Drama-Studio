@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
+import { withResourceRun, publishGeneratedResource } from '@/services/canvas/resourceVersionActions'
 import TtsSourceAudioSelect from '@/components/common/TtsSourceAudioSelect.vue'
 import RecoverShotVideos from '@/components/common/RecoverShotVideos.vue'
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
@@ -37,6 +39,8 @@ onMounted(async () => {
   if (!isDigitalHuman.value) await loadAudios()
   nextTick(() => drawPreview())
 })
+
+watch(() => project.current?.shots.map(s => s.audioAssetId).join('|'), () => { void loadAudios() })
 
 const timeline = computed(() => project.current?.timeline ?? [])
 const shots = computed(() => project.current?.shots ?? [])
@@ -178,17 +182,18 @@ function isStale(shot: Shot | undefined) {
   return meta.prompt.trim() !== (shot.voiceover || '').trim()
 }
 
-async function saveVoiceover(shot: Shot, blob: Blob, mimeType: string, text: string) {
+async function saveVoiceover(projectId: string, shot: Shot, blob: Blob, mimeType: string, text: string, model: string, voice: string) {
   const typed = blob.type.startsWith('audio/') ? blob : new Blob([blob], { type: mimeType || 'audio/mpeg' })
   const asset = await assets.add(typed, 'audio', 'ai-generated', {
     filename: `vo_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt: text,
-    projectId: project.current?.id,
+    projectId,
+    generation: { version: 1, kind: 'audio', createdAt: Date.now(), model, voice, prompt: text },
     shotId: shot.id
   })
-  project.assignShotAudio(shot.id, asset.id)
-  await project.save()
-  const url = await assets.getUrl(asset.id)
+  await publishGeneratedResource(projectId, { type: 'audio', id: shot.id }, { output: asset.id })
+  const adopted = project.current?.id === projectId && project.current.shots.find(s => s.id === shot.id)?.audioAssetId
+  const url = adopted ? await assets.getUrl(adopted) : undefined
   if (url) audioUrls.value[shot.id] = url
 }
 
@@ -211,9 +216,12 @@ async function generateLine(shotId: string) {
   }
   generating.value.add(shotId)
   try {
-    const result = await generateSpeech({ text, voice: ttsVoice.value })
-    await saveVoiceover(shot, result.blob, result.mimeType, text)
-    toast.success(`第 ${shot.index + 1} 段配音完成`)
+    const projectId = project.current!.id, voice = ttsVoice.value
+    await withResourceRun({ type: 'audio', id: shot.id }, undefined, async () => {
+      const result = await generateSpeech({ text, voice })
+      await saveVoiceover(projectId, shot, result.blob, result.mimeType, text, result.model, voice)
+    })
+    toast.success(`第 ${shot.index + 1} 段配音新版本已保存，请在“结果”中对比采用`)
     return true
   } catch (e: any) {
     toast.error(`第 ${shot.index + 1} 段配音失败：${e.message}`, 8000)
@@ -482,6 +490,7 @@ function next() {
                 </select>
               </label>
               <TtsSourceAudioSelect v-if="line.shot && !isDigitalHuman" :shot-id="line.shotId" :disabled="generating.has(line.shotId) || generatingAll" />
+              <ResourceHistoryControl :target="{ type: 'audio', id: line.shotId }" />
               <audio v-if="audioUrls[line.shotId]" class="vo-player" :src="audioUrls[line.shotId]" controls />
               <div class="line-actions">
                 <GradientButton

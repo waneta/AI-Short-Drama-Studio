@@ -25,3 +25,8 @@ export function isNativeH3VideoProfile(profile?: { adapter?: AdapterConfig } | n
     return Object.values(nodes).some((node: any) => ['MiniMaxH3ImageToVideo', 'MiniMaxH3ReferenceToVideo'].includes(node?.class_type))
   } catch { return false }
 }
+
+/** Several non-H3 providers also use the generic canvas videoModel value "h3". */
+export function isH3WritingProfile(profile?: {adapter?: AdapterConfig; workflowId?: string} | null): boolean {
+  return isNativeH3VideoProfile(profile) || /(?:^|[^a-z0-9])h3(?:$|[^a-z0-9])/i.test(profile?.workflowId || '')
+}

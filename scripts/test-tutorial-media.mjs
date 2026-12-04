@@ -21,7 +21,7 @@ const output = await build({
     b.onResolve({ filter: /(?:^@\/stores$|^@\/services\/desktop$|(?:^\.\/|\/ai\/)runtime$|^@\/services\/ffmpeg$)/ }, args => ({ path: args.path, namespace: 'fixture' }))
     b.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents:
       args.path === '@/stores' ? 'export const useSettingsStore=()=>({config:globalThis.__tutorialConfig}); export const useProjectStore=()=>({current:null});' :
-      args.path.endsWith('desktop') ? 'export const isDesktop=()=>false; export const desktop=()=>({}); export const blobFromPath=()=>{throw Error("unexpected desktop")};' :
+      args.path.endsWith('desktop') ? 'export const isDesktop=()=>Boolean(globalThis.__tutorialDesktop); export const desktop=()=>globalThis.__tutorialDesktop || {}; export const blobFromPath=()=>{throw Error("unexpected desktop")};' :
       args.path.endsWith('ffmpeg') ? 'export const toDigitalHumanWav=()=>{throw Error("unexpected ffmpeg")};' :
       `export const getAIMode=()=> 'real'; export const getImageConfig=()=>globalThis.__tutorialConfig.image; export const getVideoConfig=()=>globalThis.__tutorialConfig.video; export const getTtsConfig=()=>globalThis.__tutorialConfig.tts; export const getLlmConfig=()=>globalThis.__tutorialConfig.llm; export const getVisionConfig=()=>globalThis.__tutorialConfig.vision; export const getVideoPromptStyle=()=> 'scene-narrative'; export const autodlVideoProfileId=()=>undefined;`
     }))
@@ -100,6 +100,52 @@ try {
     return json({ data: [{ b64_json: pngBase64 }] })
   }
   assert.equal((await api.generateImage({ ...imageInput, referenceImages: [videoInput.imageBlob] })).mimeType, 'image/png')
+  // Every ordered reference reaches the API, and transport failures identify their phase without retries.
+  config.image.model = 'gpt-image-2.6-flare'
+  const sixReferences = Array.from({ length: 6 }, (_, i) => new Blob([`reference-${i}`], { type: 'image/png' }))
+  responder = async (url, init) => {
+    assert.equal(url, 'https://api.openai.com/v1/images/edits')
+    assert.deepEqual(await Promise.all(init.body.getAll('image[]').map(file => file.text())), sixReferences.map((_, i) => `reference-${i}`))
+    return json({ data: [{ b64_json: pngBase64 }] })
+  }
+  await api.generateImage({ ...imageInput, referenceImages: sixReferences })
+  let beforeCalls = calls.length
+  responder = () => { throw new TypeError('Failed to fetch') }
+  await assert.rejects(api.generateImage({ ...imageInput, referenceImages: sixReferences }), /生成请求连接失败（api.openai.com）/)
+  assert.equal(calls.length, beforeCalls + 1, 'A failed submission must not trigger another paid request')
+  responder = (url, init) => {
+    if (url.endsWith('/images/generations')) return json({ data: [{ url: 'https://cdn.fixture.invalid/generated.png?signature=private' }] })
+    assert(!init.headers?.Authorization, 'Do not send API credentials to a result CDN')
+    throw new TypeError('Failed to fetch')
+  }
+  await assert.rejects(api.generateImage(imageInput), error => /接口已返回结果.*下载失败（cdn.fixture.invalid）/.test(error.message) && !error.message.includes('signature'))
+  responder = (url, init) => {
+    if (url.endsWith('/images/generations')) return json({ data: [{ url: '/v1/generated.png' }] })
+    assert.equal(url, 'https://api.openai.com/v1/generated.png')
+    assert.equal(init.headers.Authorization, 'Bearer test-fixture-openai')
+    return new Response('image', { headers: { 'Content-Type': 'image/png' } })
+  }
+  await api.generateImage(imageInput)
+  responder = () => new Response('fixture upstream error', { status: 400 })
+  await assert.rejects(api.generateImage(imageInput), /文生图失败 400 fixture upstream error/)
+  const cancelledImage = new AbortController(); cancelledImage.abort()
+  beforeCalls = calls.length
+  await assert.rejects(api.generateImage({ ...imageInput, signal: cancelledImage.signal }), /取消/)
+  assert.equal(calls.length, beforeCalls)
+  globalThis.__tutorialDesktop = { autodlFetch: async opts => {
+    assert.equal(opts.url, 'https://api.openai.com/v1/images/edits')
+    assert.equal(opts.authorization, 'Bearer test-fixture-openai')
+    assert.equal(opts.body, undefined)
+    assert.equal(opts.timeoutMs, 180000)
+    const multipart = new Response(Buffer.from(opts.bodyBase64, 'base64'), { headers: { 'Content-Type': opts.contentType } })
+    const form = await multipart.formData()
+    assert.deepEqual(await Promise.all(form.getAll('image[]').map(file => file.text())), sixReferences.map((_, i) => `reference-${i}`))
+    return { ok: true, status: 200, text: JSON.stringify({ data: [{ b64_json: pngBase64 }] }), contentType: 'application/json' }
+  } }
+  beforeCalls = calls.length
+  await api.generateImage({ ...imageInput, referenceImages: sixReferences })
+  assert.equal(calls.length, beforeCalls, 'Desktop multipart must use the native request channel')
+  delete globalThis.__tutorialDesktop
   config.image.model = 'dall-e-3'
   responder = (url, init) => {
     const body = JSON.parse(init.body)
@@ -303,4 +349,5 @@ try {
   globalThis.fetch = nativeFetch
   globalThis.setTimeout = nativeTimeout
   delete globalThis.__tutorialConfig
+  delete globalThis.__tutorialDesktop
 }

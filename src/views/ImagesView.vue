@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
+import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from '@/services/canvas/resourceVersionActions'
+import { resourceInputProject, resourceOutputs } from '@/services/canvas/resourceVersions'
+import { sceneSendPrompt } from '@/utils/nodePrompt'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useAssetsStore, useToastStore, useLibraryStore } from '@/stores'
-import { generateImage, characterSheetPrompt, ensureCharacterSheetWhiteBackground, scenePlatePrompt } from '@/services/ai'
+import { generateImage, characterSheetPrompt, ensureCharacterSheetWhiteBackground } from '@/services/ai'
 import { imageModelForProject } from '@/services/ai/runtime'
 import { effectiveImagePrompt } from '@/utils/shot'
 import {
@@ -21,7 +25,7 @@ import ImageModelSelect from '@/components/settings/ImageModelSelect.vue'
 import { lookFromScript } from '@/utils/visualStyle'
 import { openLightbox } from '@/composables/useLightbox'
 import { pickLocalFiles } from '@/utils/pickLocalFiles'
-import type { Shot, ID, Subject, Scene } from '@/types'
+import type { Shot, ID, Subject, Scene, Project } from '@/types'
 
 const router = useRouter()
 const project = useProjectStore()
@@ -83,11 +87,14 @@ async function loadCastImages() {
   plateUrls.value = nextPlates
 }
 
-async function productRefBlobs(): Promise<Blob[]> {
+watch(() => JSON.stringify([shots.value.map(s => s.imageAssetId), subjects.value.map(s => s.designSheetAssetId), scenes.value.map(s => s.plateAssetId)]), () => { void loadImages(); void loadCastImages() })
+
+async function productRefBlobs(source = project.current): Promise<Blob[]> {
   const blobs: Blob[] = []
-  for (const id of projectRefIds.value) {
+  for (const id of source?.script?.referenceAssetIds || []) {
     const b = await assets.getBlob(id)
-    if (b) blobs.push(b)
+    if (!b) throw new Error('参考图片原文件无法读取，请重新选择版本')
+    blobs.push(b)
   }
   return blobs.slice(0, 3)
 }
@@ -132,14 +139,14 @@ async function loadRefImages() {
   }
 }
 
-async function collectRefBlobs(shot: Shot): Promise<{ blobs: Blob[]; labels: string[] }> {
-  if (!project.current) return { blobs: [], labels: [] }
-  const bundle = collectShotRefIds(shot, project.current)
+async function collectRefBlobs(shot: Shot, source = project.current): Promise<{ blobs: Blob[]; labels: string[] }> {
+  if (!source) return { blobs: [], labels: [] }
+  const bundle = collectShotRefIds(shot, source)
   const blobs: Blob[] = []
   const labels: string[] = []
   for (let i = 0; i < bundle.ids.length; i++) {
     const b = await assets.getBlob(bundle.ids[i])
-    if (!b) continue
+    if (!b) throw new Error('参考图片原文件无法读取，请重新选择版本')
     blobs.push(b)
     labels.push(bundle.labels[i])
   }
@@ -179,47 +186,52 @@ async function generateSubjectSheet(sub: Subject) {
   if (!project.current) return
   generating.value.add(sub.id)
   try {
-    progress.value[sub.id] = '生成人设图...'
-    const refs = await productRefBlobs()
-    const useRefs = refs.length > 0 && (Boolean(sub.fromReference) || sub.kind === 'other')
-    const look = lookFromScript(project.current.script)
-    const prompt = ensureCharacterSheetWhiteBackground(
-      sub.sheetPrompt?.trim() || characterSheetPrompt(sub, look.style, useRefs, look)
-    )
-    if (prompt !== (sub.sheetPrompt || '')) {
-      project.updateSubject(sub.id, { sheetPrompt: prompt })
-    }
-    const result = await generateImage(
-      {
-        prompt,
-        style: look.style,
-        width: 1792,
-        height: 1024,
-        aspectRatio: '16:9',
-        referenceImages: useRefs ? refs : undefined,
-        referenceLabels: useRefs
-          ? refs.map(() => `photo of character "${sub.name}", copy identity exactly`)
-          : undefined,
-        model: imageModelForProject(project.current.pipelineMode)
-      },
-      (msg) => {
-        progress.value[sub.id] = msg
+    await withResourceRun({ type: 'subject', id: sub.id }, undefined, async () => {
+      const source = resourceInputProject(project.current!, { type: 'subject', id: sub.id })
+      sub = source.subjects?.find(value => value.id === sub.id) || sub
+      progress.value[sub.id] = '生成人设图...'
+      const refs = await productRefBlobs(source)
+      const useRefs = refs.length > 0 && (Boolean(sub.fromReference) || sub.kind === 'other')
+      const look = lookFromScript(source.script)
+      const prompt = ensureCharacterSheetWhiteBackground(
+        sub.sheetPrompt?.trim() || characterSheetPrompt(sub, look.style, useRefs, look, source.script)
+      )
+      if (prompt !== (sub.sheetPrompt || '')) {
+        if (project.current?.id === source.id && project.current.subjects?.find(s => s.id === sub.id)?.sheetPrompt === sub.sheetPrompt) project.updateSubject(sub.id, { sheetPrompt: prompt })
+        sub.sheetPrompt = prompt
       }
-    )
-    const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-      filename: `character_${sub.name}_${Date.now().toString(36)}`,
-      prompt,
-      projectId: project.current.id
+      captureResourceRunInput(source, { type: 'subject', id: sub.id })
+      const result = await generateImage(
+        {
+          prompt,
+          style: look.style,
+          width: 1792,
+          height: 1024,
+          aspectRatio: '16:9',
+          outputBackground: 'white',
+          referenceImages: useRefs ? refs : undefined,
+          referenceLabels: useRefs
+            ? refs.map(() => `photo of character "${sub.name}", copy identity exactly`)
+            : undefined,
+          model: imageModelForProject(source.pipelineMode)
+        },
+        (msg) => {
+          progress.value[sub.id] = msg
+        }
+      )
+      const asset = await assets.add(result.blob, 'image', 'ai-generated', {
+        generation: result.generation && { ...result.generation, promptReferences: (useRefs ? source.script?.referenceAssetIds || [] : []).slice(0, 3).map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
+        filename: `character_${sub.name}_${Date.now().toString(36)}`,
+        prompt,
+        projectId: source.id
+      })
+      await publishGeneratedResource(source.id, { type: 'subject', id: sub.id }, { output: asset.id })
+      await project.save()
+      const adopted = project.current?.id === source.id && resourceOutputs(project.current, { type: 'subject', id: sub.id }).output
+      const url = adopted ? await assets.getUrl(adopted) : undefined
+      if (url) sheetUrls.value = { ...sheetUrls.value, [sub.id]: url }
+      toast.success(`「${sub.name}」新结果已保存，请在“结果”中对比采用`)
     })
-    await library.addCategorized(result.blob, '角色', 'ai-generated', {
-      filename: asset.filename,
-      prompt
-    })
-    project.updateSubject(sub.id, { designSheetAssetId: asset.id })
-    await project.save()
-    const url = await assets.getUrl(asset.id)
-    if (url) sheetUrls.value = { ...sheetUrls.value, [sub.id]: url }
-    toast.success(`「${sub.name}」多角度人设已生成`)
   } catch (e: any) {
     toast.error(`人设「${sub.name}」失败：${e.message}`)
   } finally {
@@ -232,36 +244,39 @@ async function generateScenePlate(scn: Scene) {
   if (!project.current) return
   generating.value.add(scn.id)
   try {
-    progress.value[scn.id] = '生成场景底板...'
-    const look = lookFromScript(project.current.script)
-    const prompt = scenePlatePrompt(scn, look.style, look)
-    const result = await generateImage(
-      {
+    await withResourceRun({ type: 'scene', id: scn.id }, undefined, async () => {
+      const source = resourceInputProject(project.current!, { type: 'scene', id: scn.id })
+      scn = source.scenes?.find(value => value.id === scn.id) || scn
+      progress.value[scn.id] = '生成场景底板...'
+      const look = lookFromScript(source.script)
+      const prompt = sceneSendPrompt(scn, source)
+      captureResourceRunInput(source, { type: 'scene', id: scn.id })
+      const result = await generateImage(
+        {
+          prompt,
+          style: look.style,
+          width: source.settings.width,
+          height: source.settings.height,
+          aspectRatio: source.settings.aspectRatio,
+          model: imageModelForProject(source.pipelineMode)
+        },
+        (msg) => {
+          progress.value[scn.id] = msg
+        }
+      )
+      const asset = await assets.add(result.blob, 'image', 'ai-generated', {
+        generation: result.generation && { ...result.generation, promptReferences: [] },
+        filename: `scene_${scn.name}_${Date.now().toString(36)}`,
         prompt,
-        style: look.style,
-        width: width.value,
-        height: height.value,
-        aspectRatio: aspectRatio.value,
-        model: imageModelForProject(project.current.pipelineMode)
-      },
-      (msg) => {
-        progress.value[scn.id] = msg
-      }
-    )
-    const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-      filename: `scene_${scn.name}_${Date.now().toString(36)}`,
-      prompt,
-      projectId: project.current.id
+        projectId: source.id
+      })
+      await publishGeneratedResource(source.id, { type: 'scene', id: scn.id }, { output: asset.id })
+      await project.save()
+      const adopted = project.current?.id === source.id && resourceOutputs(project.current, { type: 'scene', id: scn.id }).output
+      const url = adopted ? await assets.getUrl(adopted) : undefined
+      if (url) plateUrls.value = { ...plateUrls.value, [scn.id]: url }
+      toast.success(`场景「${scn.name}」新结果已保存，请在“结果”中对比采用`)
     })
-    await library.addCategorized(result.blob, '场景', 'ai-generated', {
-      filename: asset.filename,
-      prompt
-    })
-    project.updateScene(scn.id, { plateAssetId: asset.id })
-    await project.save()
-    const url = await assets.getUrl(asset.id)
-    if (url) plateUrls.value = { ...plateUrls.value, [scn.id]: url }
-    toast.success(`场景「${scn.name}」底板已生成`)
   } catch (e: any) {
     toast.error(`场景「${scn.name}」失败：${e.message}`)
   } finally {
@@ -283,57 +298,63 @@ async function generateOne(shot: Shot) {
   if (!project.current) return
   generating.value.add(shot.id)
   try {
-    if (missing.value.subjects.length || missing.value.scenes.length) {
-      progress.value[shot.id] = '先生成人设/场景底板...'
-      await generateMissingCast()
-    }
-    progress.value[shot.id] = '准备...'
-    const { blobs: refBlobs, labels } = await collectRefBlobs(shot)
-    const prompt = composeShotImagePrompt(
-      shot,
-      project.current,
-      promptOf(shot) || shot.title
-    )
-    if (refBlobs.length > 0) {
-      progress.value[shot.id] = `图生图（${refBlobs.length} 张：人设+场景）...`
-    } else {
-      progress.value[shot.id] = '文生图...'
-    }
-
-    const result = await generateImage(
-      {
-        prompt,
-        style: lookFromScript(project.current.script).style,
-        width: width.value,
-        height: height.value,
-        aspectRatio: aspectRatio.value,
-        referenceImages: refBlobs.length > 0 ? refBlobs : undefined,
-        referenceLabels: labels.length > 0 ? labels : undefined,
-        model: imageModelForProject(project.current.pipelineMode)
-      },
-      (msg) => {
-        progress.value[shot.id] = msg
+    await withResourceRun({ type: 'shotImage', id: shot.id }, undefined, async () => {
+      let source = resourceInputProject(project.current!, { type: 'shotImage', id: shot.id })
+      shot = source.shots?.find(value => value.id === shot.id) || shot
+      if (missing.value.subjects.length || missing.value.scenes.length) {
+        progress.value[shot.id] = '先生成人设/场景底板...'
+        await generateMissingCast()
+        if (project.current?.id !== source.id) throw new Error('项目已切换，请返回原项目继续')
+        source = resourceInputProject(project.current, { type: 'shotImage', id: shot.id })
+        shot = source.shots.find(value => value.id === shot.id) || shot
       }
-    )
-    progress.value[shot.id] = '保存到资源库...'
-    const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-      filename: `shot_${shot.index + 1}_${Date.now().toString(36)}`,
-      prompt,
-      projectId: project.current.id,
-      shotId: shot.id
+      progress.value[shot.id] = '准备...'
+      const { blobs: refBlobs, labels } = await collectRefBlobs(shot, source)
+      const prompt = composeShotImagePrompt(
+        shot,
+        source,
+        promptOf(shot) || shot.title
+      )
+      if (refBlobs.length > 0) {
+        progress.value[shot.id] = `图生图（${refBlobs.length} 张：人设+场景）...`
+      } else {
+        progress.value[shot.id] = '文生图...'
+      }
+
+      captureResourceRunInput(source, { type: 'shotImage', id: shot.id })
+      const result = await generateImage(
+        {
+          prompt,
+          style: lookFromScript(source.script).style,
+          width: source.settings.width,
+          height: source.settings.height,
+          aspectRatio: source.settings.aspectRatio,
+          referenceImages: refBlobs.length > 0 ? refBlobs : undefined,
+          referenceLabels: labels.length > 0 ? labels : undefined,
+          model: imageModelForProject(source.pipelineMode)
+        },
+        (msg) => {
+          progress.value[shot.id] = msg
+        }
+      )
+      progress.value[shot.id] = '保存到资源库...'
+      const asset = await assets.add(result.blob, 'image', 'ai-generated', {
+        generation: result.generation && { ...result.generation, promptReferences: collectShotRefIds(shot, source).ids.map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
+        filename: `shot_${shot.index + 1}_${Date.now().toString(36)}`,
+        prompt,
+        projectId: source.id,
+        shotId: shot.id
+      })
+      await publishGeneratedResource(source.id, { type: 'shotImage', id: shot.id }, { output: asset.id })
+      await project.save()
+      const adopted = project.current?.id === source.id && resourceOutputs(project.current, { type: 'shotImage', id: shot.id }).output
+      const url = adopted ? await assets.getUrl(adopted) : undefined
+      if (url) imageUrls.value[shot.id] = url
+      await loadHistory()
+      toast.success(
+        `分镜 ${shot.index + 1} 新结果已保存，请在“结果”中对比采用${refBlobs.length > 0 ? `（${refBlobs.length} 张锁定参考）` : ''}`
+      )
     })
-    await library.addCategorized(result.blob, '其他', 'ai-generated', {
-      filename: asset.filename,
-      prompt
-    })
-    project.assignShotImage(shot.id, asset.id)
-    await project.save()
-    const url = await assets.getUrl(asset.id)
-    if (url) imageUrls.value[shot.id] = url
-    await loadHistory()
-    toast.success(
-      `分镜 ${shot.index + 1} 已生成${refBlobs.length > 0 ? `（${refBlobs.length} 张锁定参考）` : ''}`
-    )
   } catch (e: any) {
     toast.error(`分镜 ${shot.index + 1} 生成失败：${e.message}`)
   } finally {
@@ -555,6 +576,7 @@ function next() {
             </div>
           </div>
           <div class="cast-meta">
+            <ResourceHistoryControl :target="{ type: 'subject', id: sub.id }" />
             <div class="cast-name">
               {{ sub.name }}
               <Tag size="sm">{{ kindLabel(sub.kind) }}</Tag>
@@ -606,6 +628,7 @@ function next() {
             </div>
           </div>
           <div class="cast-meta">
+            <ResourceHistoryControl :target="{ type: 'scene', id: scn.id }" />
             <div class="cast-name">{{ scn.name }}</div>
             <textarea
               class="cast-desc"
@@ -698,6 +721,7 @@ function next() {
           </div>
         </div>
 
+        <ResourceHistoryControl :target="{ type: 'shotImage', id: shot.id }" />
         <div
           v-if="(shot.imageHistoryIds?.length ?? 0) > 0"
           class="history"

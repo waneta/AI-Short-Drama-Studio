@@ -1,10 +1,10 @@
 /**
- * 存储门面：桌面端走本地文件夹，浏览器走 IndexedDB
+ * 存储门面：桌面端走本地文件夹，Web 通过本机服务读写工作区文件
  */
 
 import { assetFileUrl, isDesktop } from '@/services/desktop'
 import type { Asset, Project } from '@/types'
-import * as idb from './idb'
+import * as webStore from './web'
 import * as fsStore from './fs'
 import * as library from './library'
 import * as scripts from './scripts'
@@ -37,19 +37,24 @@ function useFs() {
 }
 
 export async function saveProject(project: Project): Promise<void> {
-  return useFs() ? fsStore.saveProject(project) : idb.saveProject(project)
+  return useFs() ? fsStore.saveProject(project) : webStore.saveProject(project)
 }
 
 export async function loadProject(id: string): Promise<Project | undefined> {
-  return useFs() ? fsStore.loadProject(id) : idb.loadProject(id)
+  return useFs() ? fsStore.loadProject(id) : webStore.loadProject(id)
+}
+
+/** Background history saves must not switch the foreground project's media directory. */
+export async function loadProjectSnapshot(id: string): Promise<Project | undefined> {
+  return useFs() ? (await fsStore.listProjects()).find(p => p.id === id) : webStore.loadProject(id)
 }
 
 export async function listProjects(): Promise<Project[]> {
-  return useFs() ? fsStore.listProjects() : idb.listProjects()
+  return useFs() ? fsStore.listProjects() : webStore.listProjects()
 }
 
 export async function deleteProject(id: string): Promise<void> {
-  return useFs() ? fsStore.deleteProject(id) : idb.deleteProject(id)
+  return useFs() ? fsStore.deleteProject(id) : webStore.deleteProject(id)
 }
 
 export async function saveAsset(
@@ -57,9 +62,9 @@ export async function saveAsset(
   blob: Blob,
   thumbBlob?: Blob
 ): Promise<void> {
-  return useFs()
+  await (useFs()
     ? fsStore.saveAsset(asset, blob, thumbBlob)
-    : idb.saveAsset(asset, blob, thumbBlob)
+    : webStore.saveAsset(asset, blob, thumbBlob))
 }
 
 export async function loadAssetBlob(id: string): Promise<Blob | undefined> {
@@ -68,7 +73,7 @@ export async function loadAssetBlob(id: string): Promise<Blob | undefined> {
     if (blob) return blob
     return library.loadLibraryAssetBlob(id)
   }
-  return idb.loadAssetBlob(id)
+  return webStore.loadAssetBlob(id)
 }
 
 export async function loadAsset(id: string): Promise<Asset | undefined> {
@@ -77,7 +82,7 @@ export async function loadAsset(id: string): Promise<Asset | undefined> {
     if (hit) return hit
     return (await library.listLibraryAssets()).find((a) => a.id === id)
   }
-  return idb.loadAsset(id)
+  return webStore.loadAsset(id)
 }
 
 export async function loadThumbBlob(id: string): Promise<Blob | undefined> {
@@ -86,23 +91,23 @@ export async function loadThumbBlob(id: string): Promise<Blob | undefined> {
     if (blob) return blob
     return library.loadLibraryThumbBlob(id)
   }
-  return idb.loadThumbBlob(id)
+  return webStore.loadThumbBlob(id)
 }
 
 export async function saveThumb(id: string, blob: Blob): Promise<void> {
-  return useFs() ? fsStore.saveThumb(id, blob) : idb.saveThumb(id, blob)
+  return useFs() ? fsStore.saveThumb(id, blob) : webStore.saveThumb(id, blob)
 }
 
-export async function deleteAsset(id: string): Promise<void> {
-  return useFs() ? fsStore.deleteAsset(id) : idb.deleteAsset(id)
+export async function deleteAsset(id: string, projectId?: string): Promise<void> {
+  return useFs() ? fsStore.deleteAsset(id, projectId) : webStore.deleteAsset(id)
 }
 
 export async function listAssets(): Promise<Asset[]> {
-  return useFs() ? fsStore.listAssets() : idb.listAssets()
+  return useFs() ? fsStore.listAssets() : webStore.listAssets()
 }
 
 export async function estimateStorage(): Promise<{ usage: number; quota: number }> {
-  return useFs() ? fsStore.estimateStorage() : idb.estimateStorage()
+  return useFs() ? fsStore.estimateStorage() : webStore.estimateStorage()
 }
 
 export async function assetAbsPath(id: string): Promise<string | undefined> {
@@ -151,7 +156,12 @@ export async function projectCoverUrl(p: Project): Promise<string | undefined> {
     const lib = await library.libraryAssetAbsPath(id)
     if (lib) return assetFileUrl(lib)
   }
-  const blob = (await idb.loadAssetBlob(id)) || (await library.loadLibraryAssetBlob(id))
+  const blob = (await webStore.loadAssetBlob(id)) || (await library.loadLibraryAssetBlob(id))
   if (!blob) return undefined
   return URL.createObjectURL(blob)
+}
+
+/** Metadata only, without changing the active project directory. */
+export async function listProjectAssetMetadata(projects: Project[]): Promise<Asset[]> {
+  return useFs() ? (await Promise.all(projects.map(p => p.folderPath ? fsStore.listAssetMetadataInDir(p.folderPath) : Promise.resolve([])))).flat() : webStore.listAssets()
 }

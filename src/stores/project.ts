@@ -1,18 +1,23 @@
+import { extractionRuns } from '@/services/assistant/runRecovery'
+import { activeResourceRuns, assignResourceOutputs, ensureResourceHistory, nodeResourceTarget, resourceOutputs, resourceKey, resourcePinKey } from '@/services/canvas/resourceVersions'
+import type { NodePromptHistory } from '@/types/promptHistory'
 /**
  * 项目 store
  *
  * - 持有当前项目
- * - 自动持久化到 IndexedDB
+ * - 自动持久化到 项目文件
  * - 提供新建/加载/保存/删除
  */
 
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import { useSettingsStore } from './settings'
+import { normalizeProjectSkills } from '@/skills/projectSkills'
 import { pinCanvasGenerationSettings } from '@/services/canvas/nodeGeneration'
 import {
   saveProject,
   loadProject,
+  loadProjectSnapshot,
   listProjects,
   deleteProject,
   setActiveProjectDir,
@@ -35,6 +40,7 @@ import type {
   AspectRatio,
   ID,
   Subject,
+  StoryProp,
   Scene,
   CanvasGraph,
   CanvasNode,
@@ -121,7 +127,7 @@ export const useProjectStore = defineStore('project', () => {
   const allProjects = ref<Project[]>([])
   const dirty = ref(false)
   const lastSavedAt = ref<number | null>(null)
-  /** 首次从 IndexedDB 恢复完成，视图据此避免「还没加载就当成空项目」 */
+  /** 首次从 项目文件 恢复完成，视图据此避免「还没加载就当成空项目」 */
   const hydrated = ref(false)
   let hydratePromise: Promise<void> | null = null
 
@@ -197,23 +203,30 @@ export const useProjectStore = defineStore('project', () => {
         p.chapters?.some((chapter) => chapter.id === id)
       )
       p.canvas = p.canvas ?? emptyCanvas()
+      const recoveringNodes = new Set(extractionRuns().filter(run => run.projectId === p.id).map(run => run.nodeId))
       if (p.canvas.nodes?.length) {
         p.canvas = {
           ...p.canvas,
           nodes: p.canvas.nodes.map((n) =>
             n.status === 'running' || n.status === 'pending'
-              ? { ...n, status: 'idle', error: undefined }
+              ? recoveringNodes.has(n.id) ? n : { ...n, status: 'failed', error: '上次执行因页面关闭或刷新而中断；已保存结果保留，请核对后重试。' }
               : n
           )
         }
       }
+      for (const [key, history] of Object.entries(p.resourceHistories || {})) {
+        if (activeResourceRuns.has(`${p.id}/${key}`)) continue
+        for (const attempt of history.attempts) if (attempt.status === 'pending') { attempt.status = 'cancelled'; attempt.finishedAt = Date.now(); attempt.error = '应用重新打开，任务已中断；已保存的结果仍保留，需要时手动重试。' }
+      }
       p.agentState = {
+        apiHistoryRevision:p.agentState?.apiHistoryRevision ?? 0,
         autonomy: p.agentState?.autonomy ?? 'gated',
         messages: p.agentState?.messages ?? [],
         activeConversationId: p.agentState?.activeConversationId,
         conversations: p.agentState?.conversations,
+        skills: normalizeProjectSkills(p.agentState?.skills),
         tasks: (p.agentState?.tasks ?? []).map((t) =>
-          t.status === 'running' ? { ...t, status: 'cancelled' as const, finishedAt: Date.now() } : t
+          t.status === 'running' && !(t.engine === 'api' && t.resume) ? { ...t, status: 'cancelled' as const, error:'上次执行已中断，已保存结果保留。', finishedAt: Date.now() } : t
         ),
         callBudget: p.agentState?.callBudget ?? 24
       }
@@ -251,8 +264,8 @@ export const useProjectStore = defineStore('project', () => {
       const dir = await desktop().ensureProjectDir(p.name, p.id)
       p.folderPath = dir
       setActiveProjectDir(dir)
-      await save()
     }
+    await save()
     return p
   }
 
@@ -330,10 +343,30 @@ export const useProjectStore = defineStore('project', () => {
     const list = current.value.subjects ?? []
     const idx = list.findIndex((s) => s.id === id)
     if (idx === -1) return
+    if (Object.hasOwn(patch, 'designSheetAssetId')) ensureResourceHistory(current.value, { type: 'subject', id })
+    if (Object.hasOwn(patch, 'propSheetAssetId')) ensureResourceHistory(current.value, { type: 'subjectProps', id })
     const next = [...list]
     next[idx] = { ...next[idx], ...patch }
     current.value.subjects = next
+    if (Object.hasOwn(patch, 'designSheetAssetId')) { const target = { type: 'subject' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
+    if (Object.hasOwn(patch, 'propSheetAssetId')) { const target = { type: 'subjectProps' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
     touch()
+  }
+
+  function setProps(props: StoryProp[]) {
+    if (!current.value) return
+    current.value.props = props
+    touch()
+  }
+
+  function updateProp(id: ID, patch: Partial<StoryProp>) {
+    const list = current.value?.props
+    if (!list?.some(item => item.id === id)) return
+    if (current.value && Object.hasOwn(patch, 'designSheetAssetId')) ensureResourceHistory(current.value, { type: 'prop', id })
+    setProps(list.map(item => item.id === id ? { ...item, ...patch } : item))
+    if (current.value && Object.hasOwn(patch, 'designSheetAssetId')) assignResourceOutputs(current.value, { type: 'prop', id }, resourceOutputs(current.value, { type: 'prop', id }))
+    const node = current.value?.canvas?.nodes.find(item => item.type === 'prop' && item.data.propId === id)
+    if (node && patch.name) node.data.label = patch.name
   }
 
   function setScenes(scenes: Scene[]) {
@@ -347,9 +380,13 @@ export const useProjectStore = defineStore('project', () => {
     const list = current.value.scenes ?? []
     const idx = list.findIndex((s) => s.id === id)
     if (idx === -1) return
+    if (Object.hasOwn(patch, 'plateAssetId')) ensureResourceHistory(current.value, { type: 'scene', id })
+    if (Object.hasOwn(patch, 'propSheetAssetId')) ensureResourceHistory(current.value, { type: 'sceneProps', id })
     const next = [...list]
     next[idx] = { ...next[idx], ...patch }
     current.value.scenes = next
+    if (Object.hasOwn(patch, 'plateAssetId')) { const target = { type: 'scene' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
+    if (Object.hasOwn(patch, 'propSheetAssetId')) { const target = { type: 'sceneProps' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
     touch()
   }
 
@@ -358,7 +395,18 @@ export const useProjectStore = defineStore('project', () => {
     if (!current.value) return
     const idx = current.value.shots.findIndex((s) => s.id === id)
     if (idx === -1) return
+    if (Object.hasOwn(patch, 'boardAssetId')) ensureResourceHistory(current.value, { type: 'shotBoard', id })
+    if (Object.hasOwn(patch, 'imageAssetId')) ensureResourceHistory(current.value, { type: 'shotImage', id })
+    if (Object.hasOwn(patch, 'videoAssetId')) ensureResourceHistory(current.value, { type: 'shotVideo', id })
+    if (Object.hasOwn(patch, 'audioAssetId')) ensureResourceHistory(current.value, { type: 'audio', id })
+    if (Object.hasOwn(patch, 'firstFrameAssetId')) ensureResourceHistory(current.value, { type: 'shotFrames', id })
+    if (Object.hasOwn(patch, 'lastFrameAssetId')) ensureResourceHistory(current.value, { type: 'shotFrames', id })
     current.value.shots[idx] = { ...current.value.shots[idx], ...patch }
+    if (Object.hasOwn(patch, 'boardAssetId')) { const target = { type: 'shotBoard' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
+    if (Object.hasOwn(patch, 'imageAssetId')) { const target = { type: 'shotImage' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
+    if (Object.hasOwn(patch, 'videoAssetId')) { const target = { type: 'shotVideo' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
+    if (Object.hasOwn(patch, 'audioAssetId')) { const target = { type: 'audio' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
+    if (Object.hasOwn(patch, 'firstFrameAssetId') || Object.hasOwn(patch, 'lastFrameAssetId')) { const target = { type: 'shotFrames' as const, id }; assignResourceOutputs(current.value, target, resourceOutputs(current.value, target)) }
     touch()
   }
 
@@ -373,59 +421,22 @@ export const useProjectStore = defineStore('project', () => {
       ...shot,
       compiledVideoPrompt: value,
       videoTaskId: undefined,
-      videoHistoryIds: pushHistory(shot.videoAssetId, '', shot.videoHistoryIds).filter(Boolean),
-      videoAssetId: undefined,
-      status: shot.imageAssetId ? 'image-generated' : 'draft'
+      status: shot.status
     }
     touch()
   }
 
   function assignShotBoard(shotId: ID, assetId: ID) {
-    if (!current.value) return
-    const shot = current.value.shots.find((s) => s.id === shotId)
-    if (!shot) return
-    updateShot(shotId, {
-      boardAssetId: assetId,
-      boardHistoryIds: pushHistory(shot.boardAssetId, assetId, shot.boardHistoryIds)
-    })
+    if (current.value) { assignResourceOutputs(current.value, { type: 'shotBoard', id: shotId }, { output: assetId }); touch() }
   }
-
-  /** 把图片绑到分镜：旧图进历史，不从资源库删除 */
   function assignShotImage(shotId: ID, assetId: ID) {
-    if (!current.value) return
-    const shot = current.value.shots.find((s) => s.id === shotId)
-    if (!shot) return
-    updateShot(shotId, {
-      imageAssetId: assetId,
-      imageHistoryIds: pushHistory(shot.imageAssetId, assetId, shot.imageHistoryIds),
-      status:
-        shot.status === 'video-generated' || shot.videoAssetId
-          ? shot.status
-          : 'image-generated'
-    })
+    if (current.value) { assignResourceOutputs(current.value, { type: 'shotImage', id: shotId }, { output: assetId }); touch() }
   }
-
-  /** 把视频绑到分镜：旧视频进历史，不从资源库删除 */
   function assignShotVideo(shotId: ID, assetId: ID) {
-    if (!current.value) return
-    const shot = current.value.shots.find((s) => s.id === shotId)
-    if (!shot) return
-    updateShot(shotId, {
-      videoAssetId: assetId,
-      videoHistoryIds: pushHistory(shot.videoAssetId, assetId, shot.videoHistoryIds),
-      status: 'video-generated'
-    })
+    if (current.value) { assignResourceOutputs(current.value, { type: 'shotVideo', id: shotId }, { output: assetId }); touch() }
   }
-
-  /** 把口播音频绑到分镜 */
   function assignShotAudio(shotId: ID, assetId: ID) {
-    if (!current.value) return
-    const shot = current.value.shots.find((s) => s.id === shotId)
-    if (!shot) return
-    updateShot(shotId, {
-      audioAssetId: assetId,
-      audioHistoryIds: pushHistory(shot.audioAssetId, assetId, shot.audioHistoryIds)
-    })
+    if (current.value) { assignResourceOutputs(current.value, { type: 'audio', id: shotId }, { output: assetId }); touch() }
   }
 
   /** 设置时间线 */
@@ -477,7 +488,10 @@ export const useProjectStore = defineStore('project', () => {
 
   function setFinalVideo(assetId: string | undefined) {
     if (!current.value) return
+    const target = { type: 'final' as const, id: current.value.id }
+    ensureResourceHistory(current.value, target)
     current.value.finalVideoAssetId = assetId
+    assignResourceOutputs(current.value, target, resourceOutputs(current.value, target))
     touch()
   }
 
@@ -508,20 +522,8 @@ export const useProjectStore = defineStore('project', () => {
     const idx = current.value.shots.findIndex((s) => s.id === shotId)
     if (idx < 0) return
     const shot = current.value.shots[idx]
-    const patch: Partial<Shot> = {}
-    if (from === 'image') {
-      patch.imageAssetId = undefined
-      patch.videoAssetId = undefined
-      patch.videoTaskId = undefined
-      patch.status = 'draft'
-    } else if (from === 'video') {
-      patch.videoAssetId = undefined
-      patch.videoTaskId = undefined
-      patch.status = shot.imageAssetId ? 'image-generated' : 'draft'
-    } else {
-      patch.audioAssetId = undefined
-    }
-    current.value.shots[idx] = { ...shot, ...patch }
+    // Draft edits invalidate resumable tasks, not the already adopted media.
+    current.value.shots[idx] = { ...shot, videoTaskId: from === 'audio' ? shot.videoTaskId : undefined }
     touch()
   }
 
@@ -549,7 +551,10 @@ export const useProjectStore = defineStore('project', () => {
   ) {
     const node = current.value?.canvas?.nodes.find((n) => n.id === id)
     if (!node) return
+    const target = current.value && nodeResourceTarget(current.value, node)
+    if (current.value && target && Object.hasOwn(data, 'outputAssetId')) ensureResourceHistory(current.value, target)
     node.data = { ...node.data, ...data }
+    if (current.value && target && Object.hasOwn(data, 'outputAssetId')) assignResourceOutputs(current.value, target, resourceOutputs(current.value, target))
     touch()
   }
 
@@ -589,50 +594,11 @@ export const useProjectStore = defineStore('project', () => {
 
   /** 把已有素材绑到画布节点成片，跳过生成。公共库素材请先 adopt 进项目。 */
   function assignCanvasNodeAsset(nodeId: string, assetId: ID) {
-    const p = current.value
-    const node = p?.canvas?.nodes.find((n) => n.id === nodeId)
-    if (!p || !node) return
-    const shot = node.data.shotId ? p.shots.find((s) => s.id === node.data.shotId) : undefined
-    const subject = node.data.subjectId
-      ? (p.subjects ?? []).find((s) => s.id === node.data.subjectId)
-      : undefined
-    const scene = node.data.sceneId ? (p.scenes ?? []).find((s) => s.id === node.data.sceneId) : undefined
-    if (node.type === 'imageGen' || node.type === 'videoGen') {
-      node.data = { ...node.data, outputAssetId: assetId }
-    } else if (node.type === 'shotImage' && shot) {
-      assignShotImage(shot.id, assetId)
-    } else if (node.type === 'shotBoard' && shot) {
-      assignShotBoard(shot.id, assetId)
-    } else if (node.type === 'shotVideo' && shot) {
-      assignShotVideo(shot.id, assetId)
-    } else if (node.type === 'sceneProps' && scene) {
-      updateScene(scene.id, {
-        propSheetAssetId: assetId,
-        propSheetHistoryIds: pushHistory(
-          scene.propSheetAssetId,
-          assetId,
-          scene.propSheetHistoryIds
-        )
-      })
-    } else if (node.type === 'subject' && subject) {
-      updateSubject(subject.id, {
-        designSheetAssetId: assetId,
-        designSheetHistoryIds: pushHistory(
-          subject.designSheetAssetId,
-          assetId,
-          subject.designSheetHistoryIds
-        )
-      })
-    } else if (node.type === 'scene' && scene) {
-      updateScene(scene.id, {
-        plateAssetId: assetId,
-        plateHistoryIds: pushHistory(scene.plateAssetId, assetId, scene.plateHistoryIds)
-      })
-    } else {
-      return
-    }
-    node.status = 'success'
-    node.error = undefined
+    const p = current.value, node = p?.canvas?.nodes.find(n => n.id === nodeId)
+    const target = p && node && nodeResourceTarget(p, node)
+    if (!p || !target) return
+    if (target.type === 'shotFrames') throw new Error('请分别选择首尾帧，再成组采用')
+    assignResourceOutputs(p, target, { output: assetId })
     touch()
   }
 
@@ -650,7 +616,7 @@ export const useProjectStore = defineStore('project', () => {
     const idx = canvas.nodes.findIndex((n) => n.id === id)
     if (idx < 0) return null
     const src = canvas.nodes[idx]
-    if (src.type !== 'imageGen' && src.type !== 'videoGen') return null
+    if (src.type !== 'imageGen' && src.type !== 'videoGen' && src.type !== 'audioGen') return null
     const type = src.type
     const count = canvas.nodes.filter((n) => n.type === type).length + 1
     const copy: CanvasNode = {
@@ -661,7 +627,7 @@ export const useProjectStore = defineStore('project', () => {
         y: src.position.y
       },
       data: {
-        label: type === 'imageGen' ? `图片 ${count}` : `视频 ${count}`,
+        label: `${type === 'imageGen' ? '图片' : type === 'audioGen' ? '音频' : '视频'} ${count}`,
         prompt: src.data.prompt || '',
         referenceAssetIds: [...(src.data.referenceAssetIds ?? [])],
         referenceSourceNodeIds: [...(src.data.referenceSourceNodeIds ?? [])],
@@ -676,6 +642,12 @@ export const useProjectStore = defineStore('project', () => {
         imageResolution: src.data.imageResolution,
         imageWidth: src.data.imageWidth,
         imageHeight: src.data.imageHeight,
+        ...(type === 'audioGen' ? {
+          ttsModel: src.data.ttsModel,
+          referenceAudioAssetId: src.data.referenceAudioAssetId,
+          clonedVoiceId: src.data.clonedVoiceId,
+          clonedVoiceModel: src.data.clonedVoiceModel
+        } : {}),
         ...(type === 'videoGen'
           ? {
               videoModel: normalizeVideoGenModel(src.data.videoModel),
@@ -714,6 +686,13 @@ export const useProjectStore = defineStore('project', () => {
     for (const edge of removed) {
       if (canvas.edges.some((other) => other.source === edge.source && other.target === edge.target)) continue
       const target = canvas.nodes.find((node) => node.id === edge.target)
+      const source = canvas.nodes.find(node => node.id === edge.source)
+      const consumer = current.value && target && nodeResourceTarget(current.value, target)
+      const owner = current.value && source && nodeResourceTarget(current.value, source)
+      if (current.value && consumer && owner) {
+        const pins = current.value.resourcePins?.[resourceKey(consumer)]
+        if (pins) { delete pins[resourcePinKey(resourceKey(owner), 'output')]; delete pins[resourcePinKey(resourceKey(owner), 'first')]; delete pins[resourcePinKey(resourceKey(owner), 'last')] }
+      }
       if (target && (target.type === 'imageGen' || target.type === 'videoGen')) {
         target.data.referenceSourceNodeIds = (target.data.referenceSourceNodeIds ?? []).filter((id) => id !== edge.source)
       }
@@ -722,11 +701,13 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   function removeCanvasNode(id: string) {
-    if (!current.value?.canvas) return
-    current.value.canvas.nodes = current.value.canvas.nodes.filter((n) => n.id !== id)
-    current.value.canvas.edges = current.value.canvas.edges.filter(
-      (e) => e.source !== id && e.target !== id
-    )
+    const canvas = current.value?.canvas
+    if (!canvas) return
+    const removed = canvas.nodes.find(n => n.id === id)
+    const target = current.value && removed && nodeResourceTarget(current.value, removed)
+    if (current.value && target) ensureResourceHistory(current.value, target)
+    removeCanvasEdges(canvas.edges.filter(edge => edge.source === id || edge.target === id).map(edge => edge.id))
+    canvas.nodes = canvas.nodes.filter(node => node.id !== id)
     touch()
   }
 
@@ -800,20 +781,61 @@ export const useProjectStore = defineStore('project', () => {
 
   /** 主动保存（串行，避免并行生成互相覆盖） */
   let saveChain: Promise<void> = Promise.resolve()
-  async function save() {
-    const run = async () => {
-      if (!current.value) return
-      const stamp = current.value.updatedAt
-      await saveProject(current.value)
-      lastSavedAt.value = Date.now()
-      if (current.value.updatedAt === stamp) {
-        dirty.value = false
-      }
-      await refreshList()
-    }
-    const next = saveChain.then(run, run)
+  function enqueueSave(operation: () => Promise<void>) {
+    const next = saveChain.then(operation, operation)
     saveChain = next.catch(() => undefined)
     return next
+  }
+
+  async function persist(p: Project) {
+    const stamp = p.updatedAt
+    await saveProject(p)
+    if (current.value === p) {
+      lastSavedAt.value = Date.now()
+      if (p.updatedAt === stamp) dirty.value = false
+    }
+    await refreshList()
+  }
+
+  async function save() {
+    return enqueueSave(async () => {
+      if (current.value) await persist(current.value)
+    })
+  }
+
+  function editPromptHistory(p: Project, nodeId: string, edit: (history: NodePromptHistory) => void) {
+    const previous = p.promptHistories
+    const old = previous && Object.hasOwn(previous, nodeId) ? previous[nodeId] : undefined
+    const history = old && Array.isArray(old.versions) && Array.isArray(old.events)
+      ? old : { versions: [], events: [] }
+    if (history !== previous?.[nodeId]) p.promptHistories = { ...previous, [nodeId]: history }
+    edit(history)
+    if (current.value === p) touch()
+    else p.updatedAt = Date.now()
+  }
+
+  function savePromptHistory(projectId: string, nodeId: string, edit: (history: NodePromptHistory) => void) {
+    return enqueueSave(async () => {
+      const p = current.value?.id === projectId ? current.value : await loadProjectSnapshot(projectId)
+      if (!p) return
+      const latest = current.value?.id === projectId ? current.value : p
+      editPromptHistory(latest, nodeId, edit)
+      try { await persist(latest) }
+      finally { setActiveProjectDir(current.value?.folderPath || null) }
+    })
+  }
+
+  /** Serialize resource mutations against the latest project, including late/background results. */
+  function mutateResourceProject(projectId: string, edit: (project: Project) => void | Promise<void>) {
+    return enqueueSave(async () => {
+      const p = current.value?.id === projectId ? current.value : await loadProjectSnapshot(projectId)
+      if (!p) throw new Error('项目已删除，无法保存结果版本')
+      try {
+        await edit(p)
+        p.updatedAt = Date.now()
+        await persist(p)
+      } finally { setActiveProjectDir(current.value?.folderPath || null) }
+    })
   }
 
   /** 删除项目 */
@@ -848,6 +870,8 @@ export const useProjectStore = defineStore('project', () => {
     setShots,
     setSubjects,
     updateSubject,
+    setProps,
+    updateProp,
     setScenes,
     updateScene,
     updateShot,
@@ -874,6 +898,9 @@ export const useProjectStore = defineStore('project', () => {
     setCanvas,
     patchCanvasNode,
     setCanvasNodePrompt,
+    editPromptHistory,
+    savePromptHistory,
+    mutateResourceProject,
     removeCanvasNodeRef,
     assignCanvasNodeAsset,
     addCanvasNode,

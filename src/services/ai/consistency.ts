@@ -1,3 +1,6 @@
+import { compileSceneSheetPrompt } from '@/utils/sceneSheetPrompt'
+import { compileAssetSheetPrompt } from '@/utils/assetSheetPrompt'
+import { ensureAssetSheetWhiteBackground } from '@/utils/assetSheetBackground'
 /**
  * 人设 / 场景底板提示词
  *
@@ -5,70 +8,20 @@
  * 对得上已知画种时补该画种技法；对不上也锁用户原词，不拿水墨或电影感顶替。
  */
 
-import type { Scene, Shot, Subject, VisualStyle } from '@/types'
+import type { Scene, Script, Shot, Subject, VisualStyle } from '@/types'
 import {
-  isPhotographicLook,
   lookFromTexts,
   mediumLockText,
   type VisualLook
 } from '@/utils/visualStyle'
 
-export function characterSheetPrompt(
-  subject: Subject,
-  style: VisualStyle,
-  hasReferencePhotos: boolean,
-  look?: VisualLook
-): string {
-  const resolved = look ?? lookFromTexts(style)
-  const medium = resolved.medium
-  const kindHint =
-    subject.kind === 'animal'
-      ? '同一只动物，品种、斑纹、毛发/羽毛完全一致'
-      : subject.kind === 'other'
-        ? '同一物体/吉祥物，材质、标志、颜色与轮廓完全一致'
-        : '同一人物，脸型、年龄、发型、体型、服装与配饰完全一致'
-
-  const refHint = hasReferencePhotos
-    ? '附件参考图已展示该角色，必须严格按参考图复制身份特征，禁止另造一张脸或换装。'
-    : ''
-
-  const whiteBg =
-    '背景必须是无缝纯白（#FFFFFF），四格同一块白底。禁止灰色/米色影棚、渐变、地面线、阴影底板、风景、室内陈设、路人或任何环境。'
-
-  const layout = isPhotographicLook(resolved)
-    ? `【16:9】「${subject.name}」角色四视图。画风必须是「${medium}」。
-${whiteBg}
-从左到右正好四格、不要第五格：
-1. 面部特写  2. 全身正面  3. 全身侧面  4. 全身背面。`
-    : `【16:9】「${subject.name}」角色四视图。绘制媒介必须是「${medium}」。
-${whiteBg}
-从左到右正好四格：面部特写、全身正面、全身侧面、全身背面。身份特征锁死。
-材料、笔触、质感必须符合「${medium}」。禁止用真人摄影棚或其他画风冒充。`
-
-  return `${layout}
-${refHint}${subject.description}
-
-${kindHint}。四格必须是同一角色、同一服装、同一配色。不要拼贴无关人物，不要画道具拆解图。
-${whiteBg}
-${mediumLockText(resolved)}`
+export function characterSheetPrompt(subject: Subject, style: VisualStyle, hasReferencePhotos: boolean, look?: VisualLook, script?: Script | null): string {
+  return compileAssetSheetPrompt(subject, 'subject', script, hasReferencePhotos, look ?? lookFromTexts(style))
 }
 
-const WHITE_BG_HINT = /纯白背景|#FFFFFF|无缝纯白/
-const STUDIO_BG_HINT = /浅色棚拍|中性灰|影棚背景|干净浅色|浅色干净背景/
-
-/** 角色设计图一律纯白底；旧提示词里的浅色棚拍/灰影棚改掉。 */
+/** 角色设计图一律不透明纯白底，兼容旧提示词。 */
 export function ensureCharacterSheetWhiteBackground(prompt: string): string {
-  const lock =
-    '背景必须是无缝纯白（#FFFFFF），四格同一块白底。禁止灰色/米色影棚、渐变、地面线、阴影底板、风景、室内陈设、路人或任何环境。'
-  let next = prompt
-    .replace(/干净浅色棚拍背景（无风景、无路人）/g, lock)
-    .replace(/中性灰影棚背景/g, '无缝纯白背景（#FFFFFF）')
-    .replace(/浅色棚拍背景/g, '无缝纯白背景（#FFFFFF）')
-    .replace(/浅色干净背景/g, '无缝纯白背景（#FFFFFF）')
-  if (!WHITE_BG_HINT.test(next) || STUDIO_BG_HINT.test(next)) {
-    next = `${next.trim()}\n${lock}`
-  }
-  return next.trim()
+  return ensureAssetSheetWhiteBackground(prompt)
 }
 
 /** 这个角色身上有哪些东西：包、证件、平板、鞋、配饰，单独一张资产图 */
@@ -269,32 +222,6 @@ ${body}
 ${medium}`.trim()
 }
 
-export function scenePlatePrompt(scene: Scene, style: VisualStyle, look?: VisualLook): string {
-  const resolved = look ?? lookFromTexts(style)
-  const medium = resolved.medium
-  const lighting = scene.lighting?.trim() || '与文案匹配的主光源'
-  const main = scene.mainAnchor?.trim() || '这个地点里最能对焦的实物'
-  const extra = scene.anchors?.trim()
-  const grid = extra
-    ? `四格按这个清单来：${extra}。不够四项就用全景、主锚「${main}」、地面站位区、光源「${lighting}」补齐。`
-    : `从左到右、从上到下正好四格：
-1. 全景空镜（能认出这是「${scene.name}」）
-2. 主锚特写（${main}）
-3. 地面 / 站位区（人之后会踩在这里）
-4. 光源或次锚（${lighting}）`
-
-  const photo = isPhotographicLook(resolved)
-  const lead = photo
-    ? `【16:9】「${scene.name}」场景锚点图 / 四宫格。画风必须是「${medium}」。干净、像场景设定表。`
-    : `【16:9】「${scene.name}」场景锚点图 / 四宫格。绘制媒介必须是「${medium}」。材料与质感必须符合「${medium}」，禁止用实景照片或其他画风冒充。`
-
-  return `${lead}
-${scene.description}
-${grid}
-
-这是锚点图，不是成片：四格必须是同一地点、同一时段、同一套材质。
-画面里绝对不能有：人物、人脸、手脚、剪影、模特、假人、路人、人群、镜子或玻璃里的人影、人形雕像。
-只画建筑、家具、地面、门窗、主锚物件和光。一个活物都没有。
-禁止把四格合成一张宽画幅风景。
-${mediumLockText(resolved)}`
+export function scenePlatePrompt(scene: Scene, style: VisualStyle, look?: VisualLook, script?: Script | null): string {
+  return compileSceneSheetPrompt(scene, script, look ?? lookFromTexts(style))
 }

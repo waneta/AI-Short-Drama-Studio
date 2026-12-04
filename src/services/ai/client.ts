@@ -5,6 +5,7 @@
 export type { AIMode } from '@/stores/settings'
 export { getAIMode } from './runtime'
 
+import { measureContextRequest } from './contextUsage'
 import { useSettingsStore } from '@/stores'
 import { withAssistantTask } from '@/services/assistant/state'
 import { desktop, isDesktop } from '@/services/desktop'
@@ -17,12 +18,27 @@ export type LLMContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } }
 
+export interface LLMToolCall {
+  id: string
+  type: 'function'
+  function: {name:string; arguments:string}
+}
+export interface LLMTool {
+  type: 'function'
+  function: {name:string; description:string; parameters:Record<string,unknown>}
+}
 export interface LLMMessage {
-  role: 'system' | 'user' | 'assistant'
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  tool_call_id?: string
+  tool_calls?: LLMToolCall[]
+  reasoning_content?: string
   content: string | LLMContentPart[]
 }
 
 export interface LLMRequest {
+  reasoningEffort?: 'low' | 'medium' | 'high'
+  toolChat?: boolean
+  tools?: LLMTool[]
   messages: LLMMessage[]
   provider?: 'llm' | 'vision'
   /** 覆盖设置页模型，例如视频复刻用 qwen3.8-max */
@@ -35,6 +51,9 @@ export interface LLMRequest {
 }
 
 export interface LLMResponse {
+  toolCalls?: LLMToolCall[]
+  reasoningContent?: string
+  finishReason?: string
   content: string
   model: string
   usage?: {
@@ -221,6 +240,10 @@ export async function callLLM(req: LLMRequest): Promise<LLMResponse> {
       const { callCodexText } = await import('@/services/assistant/transport')
       return callCodexText(req)
     }
+    if (req.provider !== 'vision' && !req.toolChat && getAIMode() === 'real' && !req.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url' && !p.image_url.url.startsWith('data:')))) {
+      const { callPiText } = await import('@/services/assistant/piText')
+      return callPiText(req)
+    }
     return callLLMApi(req)
   })
 }
@@ -230,12 +253,12 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
     return mockLLM(req)
   }
 
+  const { baseUrl, apiKey, model: cfgModel } =
+    req.provider === 'vision' ? getVisionConfig() : getLlmConfig()
   const { abortableDelay, controlledSignal, isAbortError, llmAbortError, throwIfAborted } =
     await import('./abort')
   const timeoutMs = req.timeoutMs ?? 120_000
   const control = controlledSignal(req.signal, timeoutMs)
-  const { baseUrl, apiKey, model: cfgModel } =
-    req.provider === 'vision' ? getVisionConfig() : getLlmConfig()
   const model = req.model?.trim() || cfgModel
 
   if (!baseUrl || !apiKey) {
@@ -250,6 +273,8 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
     temperature: req.temperature ?? 0.7,
     max_tokens: req.maxTokens ?? (withImages ? 8192 : 4000)
   }
+  if (req.reasoningEffort) body.reasoning_effort = req.reasoningEffort
+  if (req.tools?.length) body.tools = req.tools
   if (req.jsonMode) {
     body.response_format = { type: 'json_object' }
   }
@@ -315,9 +340,10 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
 
   const compatibilityKey = `${url}\0${model}`
   const post = async (payload: Record<string, unknown>, signal = control.signal): Promise<LlmHttpResult> => {
+    const measured = req.provider !== 'vision' ? measureContextRequest(req.signal, payload, model) : undefined
     applyLlmCompatibility(payload, llmCompatibility.get(compatibilityKey))
     const changed = new Set<string>()
-    // At most one token-field switch and one temperature removal per request.
+    // Retry each explicitly rejected compatibility parameter at most once.
     for (let attempt = 0; ; attempt++) {
       const result = await postWithNetworkRetry(payload, signal)
       if (result.ok) {
@@ -326,7 +352,12 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
           omitTemperature: payload.temperature === undefined
         })
         if (llmCompatibility.size > 128) llmCompatibility.delete(llmCompatibility.keys().next().value!)
-        return result
+        if (!measured) return result
+        return {...result, json: async () => {
+          const data = await result.json()
+          measured(data)
+          return data
+        }}
       }
       if (attempt >= 2 || !adaptLlmParameters(payload, result.status, result.errText, changed)) return result
     }
@@ -355,6 +386,18 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
     }
     if (!ok) throw llmHttpError(status, errText, baseUrl, req.provider)
     let data = await json()
+    if (req.toolChat) {
+      const choice = data.choices?.[0], message = choice?.message
+      const calls = message?.tool_calls ?? []
+      if (!Array.isArray(calls) || calls.some(call => !call?.id || call.type !== 'function' ||
+        typeof call.function?.name !== 'string' || typeof call.function.arguments !== 'string')) {
+        throw new Error('模型返回的工具调用格式不完整，本批未执行。')
+      }
+      return {content:flattenText(message?.content).trim(), model:data.model || model,
+        usage: data.usage && {promptTokens:data.usage.prompt_tokens, completionTokens:data.usage.completion_tokens, totalTokens:data.usage.total_tokens},
+        finishReason:choice?.finish_reason, toolCalls:calls,
+        reasoningContent:typeof message?.reasoning_content === 'string' ? message.reasoning_content : undefined}
+    }
     let content = pickMessageContent(data.choices?.[0]?.message)
     if (!content.trim() && body.response_format) {
       delete body.response_format

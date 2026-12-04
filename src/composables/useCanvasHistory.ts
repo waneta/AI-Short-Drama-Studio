@@ -3,7 +3,7 @@ import { useProjectStore, useToastStore } from '@/stores'
 import { runningNodeIds } from '@/services/canvas/jobs'
 import type { Project } from '@/types'
 
-type Snapshot = Pick<Project, 'canvas' | 'subjects' | 'scenes' | 'shots' | 'script'>
+type Snapshot = Pick<Project, 'canvas' | 'subjects' | 'props' | 'scenes' | 'shots' | 'script' | 'resourcePins' | 'finalVideoAssetId'>
 export function useCanvasHistory(clearSelection: () => void) {
   const project = useProjectStore(), toast = useToastStore()
   const entries = ref<string[]>([]), index = ref(-1)
@@ -12,7 +12,7 @@ export function useCanvasHistory(clearSelection: () => void) {
     const p = project.current
     if (!p) return ''
     const canvas = p.canvas ? { ...p.canvas, viewport: undefined } : undefined
-    return JSON.stringify({ canvas, subjects: p.subjects, scenes: p.scenes, shots: p.shots, script: p.script })
+    return JSON.stringify({ canvas, subjects: p.subjects, props: p.props, scenes: p.scenes, shots: p.shots, script: p.script, resourcePins: p.resourcePins, finalVideoAssetId: p.finalVideoAssetId })
   }
   function flush() {
     clearTimeout(timer)
@@ -32,10 +32,18 @@ export function useCanvasHistory(clearSelection: () => void) {
     flush()
     const target = index.value + delta, p = project.current
     if (!p || target < 0 || target >= entries.value.length) return
-    replay = true; clearTimeout(timer)
     const snapshot = JSON.parse(entries.value[target]) as Snapshot
+    const cleaned = new Set(Object.values(p.resourceHistories || {}).flatMap(h => h.versions.flatMap(v => v.cleanedAssetIds || [])))
+    const missing = (value: unknown): boolean => {
+      if (typeof value === 'string') return cleaned.has(value)
+      if (Array.isArray(value)) return value.some(missing)
+      return Boolean(value && typeof value === 'object' && Object.entries(value).some(([key, item]) => !['outputAssetIds', 'promptHistories', 'resourceHistories', 'assetOrganization'].includes(key) && !key.endsWith('HistoryIds') && missing(item)))
+    }
+    if (missing(snapshot)) { toast.warn('这一步使用的原文件已清理，无法恢复；请选择仍保留原件的版本'); return }
+    replay = true; clearTimeout(timer)
     const viewport = p.canvas?.viewport || { x: 0, y: 0, zoom: 1 }
-    p.subjects = snapshot.subjects; p.scenes = snapshot.scenes; p.shots = snapshot.shots; p.script = snapshot.script
+    p.resourcePins = snapshot.resourcePins; p.finalVideoAssetId = snapshot.finalVideoAssetId
+    p.subjects = snapshot.subjects; p.props = snapshot.props; p.scenes = snapshot.scenes; p.shots = snapshot.shots; p.script = snapshot.script
     if (snapshot.canvas) project.setCanvas({ ...snapshot.canvas, viewport })
     index.value = target
     clearSelection()

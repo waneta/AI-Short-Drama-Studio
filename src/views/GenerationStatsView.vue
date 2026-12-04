@@ -100,7 +100,7 @@ function exportCsv(){
   const records=tableRows.value
   const csv=statisticsCsv(records,groups.value,tab.value==='models'?'ranking':'records',minimumSamples.value)
   const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}))
-  const link=document.createElement('a');link.href=url;link.download=`剧流-${kind.value==='image'?'图片':'视频'}-${tab.value==='models'?'平均耗时排行':tab.value==='single'?'单次耗时排行':'生成记录'}.csv`;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)
+  const link=document.createElement('a');link.href=url;link.download=`Mesa Studio-${kind.value==='image'?'图片':'视频'}-${tab.value==='models'?'平均耗时排行':tab.value==='single'?'单次耗时排行':'生成记录'}.csv`;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)
   notice.value='已导出当前筛选结果（包含所有分页）；未包含提示词和素材内容。'
 }
 </script>

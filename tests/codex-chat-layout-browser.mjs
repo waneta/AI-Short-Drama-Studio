@@ -100,7 +100,7 @@ try {
   await test('390px详情标题、输入区与发送控件可用',`(()=>{const b=document.querySelector('.composer').getBoundingClientRect(),r=document.querySelector('.run-summary').getBoundingClientRect();return b.bottom<=innerHeight&&b.width>200&&r.right<=innerWidth&&!!document.querySelector('[aria-label="返回会话列表"]')})()`)
   await shot('codex-conversation-narrow.png')
   await evaluate(`s.update({assistantEngine:'api'})`);await wait('!!document.querySelector(".conversation-toggle")')
-  await test('切回原API保留原对话列表与输入交互',`!document.querySelector('[data-codex-view]')&&!!document.querySelector('.creative-tabs')&&!document.querySelector('.codex-history')&&!!document.querySelector('[aria-label="新对话"]')`)
+  await test('切回原API保留原对话列表与输入交互',`!document.querySelector('[data-codex-view]')&&!!document.querySelector('.composer .assistant-engine')&&!!document.querySelector('.composer .skill-trigger')&&!document.querySelector('.codex-history')&&!!document.querySelector('[aria-label="新对话"]')`)
   await evaluate(`document.querySelector('[aria-label="新对话"]').click()`);await wait('p.current.agentState.messages.length===0')
   await test('原API新对话仍按原方式立即创建',`ts.agentConversations().length===6`)
   await evaluate(`window.apiChatId=p.current.agentState.activeConversationId;document.querySelector('[aria-label="切换对话"]').click()`)

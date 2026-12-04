@@ -35,7 +35,7 @@ export async function detectSpeechWindow(blob: Blob): Promise<SpeechWindow> {
 
 export async function trimTimelineBySpeech(
   clips: TimelineClip[],
-  getBlob: (shotId: string) => Promise<Blob | undefined>,
+  getBlob: (shotId: string, clipId?: string) => Promise<Blob | undefined>,
   cache = new Map<string, SpeechWindow>()
 ): Promise<TimelineClip[]> {
   let cursor = 0
@@ -45,13 +45,13 @@ export async function trimTimelineBySpeech(
       next.push(clip)
       continue
     }
-    let win = cache.get(clip.shotId)
+    let win = cache.get(clip.id)
     if (!win) {
-      const blob = await getBlob(clip.shotId)
+      const blob = await getBlob(clip.shotId, clip.id)
       if (blob) {
         try {
           win = await detectSpeechWindow(blob)
-          cache.set(clip.shotId, win)
+          cache.set(clip.id, win)
         } catch {
           win = undefined
         }

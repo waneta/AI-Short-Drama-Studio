@@ -33,3 +33,8 @@ public/ffmpeg/ffmpeg-core.wasm
 public/ffmpeg/ffmpeg-core.worker.js
 src/assets/ffmpeg/ffmpeg-core.esm.js
 src/assets/ffmpeg/ffmpeg-core.wasm
+
+# Pi Agent runtime state and generated plugins
+data/workspaces/
+data/juliu-agent-private/
+build/tools/

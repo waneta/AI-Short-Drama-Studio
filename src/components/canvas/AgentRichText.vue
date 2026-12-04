@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 
 const props = withDefaults(
   defineProps<{
@@ -44,6 +44,7 @@ interface Block {
   /** 代码块原文，供复制使用 */
   raw?: string
   lang?: string
+  table?: string[][]
   lines?: number
 }
 
@@ -127,6 +128,7 @@ const blocks = computed<Block[]>(() => {
         i += 1
       }
       out.push({
+        table: [head,...body],
         html:
           `<div class="tb-wrap"><table><thead><tr>${head.map((c) => `<th>${inline(c)}</th>`).join('')}</tr></thead>` +
           `<tbody>${body
@@ -167,6 +169,7 @@ const blocks = computed<Block[]>(() => {
     while (
       i < lines.length &&
       !blank(lines[i]) &&
+      !(lines[i].includes('|') && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1] || '')) &&
       !/^\s*```/.test(lines[i]) &&
       !/^\s*#{1,4}\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
@@ -176,6 +179,7 @@ const blocks = computed<Block[]>(() => {
       buf.push(lines[i])
       i += 1
     }
+    if (!buf.length) buf.push(lines[i++])
     if (buf.length) {
       out.push({ html: `<p>${buf.map((l) => inline(l)).join('<br />')}</p>` })
     }
@@ -187,9 +191,18 @@ const copiedIdx = ref(-1)
 const expanded = ref<number[]>([])
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 
+onBeforeUnmount(() => { if (copyTimer) clearTimeout(copyTimer) })
+
 const html = computed(() =>
   blocks.value
     .map((b, idx) => {
+      if (b.table) {
+        const button = (action:string,label:string,path:string) => `<button type="button" data-table="${action}" data-index="${idx}" title="${label}" aria-label="${label}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg></button>`
+        return '<div class="table-tools">' +
+          button('copy',copiedIdx.value === idx ? '已复制表格' : '复制表格','M8 8h12v13H8zM5 16H3V3h12v2') +
+          button('download','下载表格','M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5') +
+          button('expand','放大表格','M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6') + '</div>' + b.html
+      }
       if (b.raw === undefined) return b.html
       const isPrompt = !b.lang && (b.raw || '').length > 40
       const foldable = (b.lines || 0) > 12
@@ -229,7 +242,33 @@ async function copyText(text: string) {
   }
 }
 
+const tableDialog = ref<HTMLDialogElement>()
+const tableHtml = ref('')
+async function tableAction(action:string,idx:number) {
+  const block = blocks.value[idx]
+  if (!block?.table) return
+  if (action === 'expand') {
+    tableHtml.value = block.html
+    await nextTick()
+    tableDialog.value?.showModal()
+  } else if (action === 'copy') {
+    if (await copyText(block.table.map(row => row.join('\t')).join('\n'))) {
+      copiedIdx.value = idx
+      if (copyTimer) clearTimeout(copyTimer)
+      copyTimer = setTimeout(() => copiedIdx.value = -1,1600)
+    }
+  } else if (action === 'download') {
+    const field = (cell:string) => '"' + (/^[=+@-]/.test(cell) ? "'" : '') + cell.replaceAll('"','""') + '"'
+    const csv = block.table.map(row => row.map(field).join(',')).join('\r\n')
+    const url = URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}))
+    const link = document.createElement('a')
+    link.href = url; link.download = '表格.csv'; link.click()
+    setTimeout(() => URL.revokeObjectURL(url),1000)
+  }
+}
 async function onClick(ev: MouseEvent) {
+  const button = (ev.target as Element | null)?.closest<HTMLButtonElement>('button[data-table]')
+  if (button) return tableAction(button.dataset.table!,Number(button.dataset.index))
   const el = ev.target as HTMLElement | null
   if (!el) return
   const copyIdx = el.getAttribute?.('data-copy')
@@ -254,6 +293,7 @@ async function onClick(ev: MouseEvent) {
 
 <template>
   <div class="rich" :class="{ compact }" @click="onClick" v-html="html" />
+  <dialog v-if="tableHtml" ref="tableDialog" @close="tableHtml = ''" class="table-dialog" aria-label="表格预览" @click.self="tableDialog?.close()"><div class="dialog-head"><b>表格预览</b><button type="button" aria-label="关闭表格预览" @click="tableDialog?.close()">×</button></div><div class="rich" v-html="tableHtml" /></dialog>
 </template>
 
 <style scoped>
@@ -477,4 +517,12 @@ async function onClick(ev: MouseEvent) {
   position: relative;
   mask-image: linear-gradient(180deg, #000 68%, transparent 100%);
 }
+.rich :deep(.table-tools) {display:flex; justify-content:flex-end; gap:4px; margin-top:12px}
+.rich :deep(.table-tools button),.dialog-head button {display:grid;place-items:center;width:28px;height:26px;color:var(--color-text-3);border:0;background:transparent;border-radius:5px;cursor:pointer}
+.rich :deep(.table-tools svg) {width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.6}
+.rich :deep(.table-tools button:hover),.dialog-head button:hover {background:var(--color-fill-hover)}
+.rich :deep(th),.rich :deep(td) {white-space:normal;min-width:3em}
+.table-dialog {width:min(920px,93vw);max-height:85dvh;box-sizing:border-box;padding:18px;color:var(--color-text-1);background:var(--color-bg-1);border:1px solid var(--color-border);border-radius:12px}
+.table-dialog::backdrop {background:#0009}
+.dialog-head {display:flex;align-items:center;justify-content:space-between}
 </style>

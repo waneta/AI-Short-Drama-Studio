@@ -139,7 +139,7 @@ export function detectIntent(text: string, ctx: IntentContext): AgentIntent {
 }
 
 /** LLM 意图分类的系统提示：只输出 kind，不承担任何任务执行 */
-const INTENT_LLM_SYSTEM = `你是「剧流 Studio」画布里智能体的意图分类器。只判断用户这句话的意图类别，不要执行任务，不要回答用户。
+const INTENT_LLM_SYSTEM = `你是「Mesa Studio」画布里智能体的意图分类器。只判断用户这句话的意图类别，不要执行任务，不要回答用户。
 
 类别（从中选一个）：
 - remember：用户要求记住偏好 / 事实（「记住」「以后都」这类）

@@ -8,7 +8,7 @@
  * - meta       : 宽高、时长、大小
  */
 
-import type { ID } from './project'
+import type { ID, TimelineClip, ProjectSettings } from './project'
 
 export type AssetKind = 'image' | 'video' | 'audio'
 
@@ -18,7 +18,7 @@ export interface GenerationRecord {
   runId?: string
   outputCount?: number
   simulated?: boolean
-  kind: 'image' | 'video'
+  kind: 'image' | 'video' | 'audio'
   createdAt: number
   /** Client elapsed time from submission to downloaded result, including uploads and queueing. */
   elapsedMs?: number
@@ -36,6 +36,9 @@ export interface GenerationRecord {
   aspectRatio?: string
   resolution?: string
   quality?: string
+  outputBackground?: 'white'
+  /** True when the returned transparent pixels were composited over white locally. */
+  whiteBackgroundComposited?: boolean
   style?: string
   seed?: number
   steps?: number
@@ -46,16 +49,22 @@ export interface GenerationRecord {
   samplers?: Array<Record<string, string | number | boolean>>
   checkpoints?: string[]
   promptId?: string
+  promptVersionId?: string
+  promptRunId?: string
+  promptReferences?: Array<{ assetId: string; kind: 'image' | 'audio' | 'video'; number: number }>
   fps?: number
   duration?: number
   mode?: string
   audioEnabled?: boolean
   /** Selected per-shot speech plan for this result, distinct from image/reference generation mode. */
   shotAudioMode?: 'h3-dialogue' | 'h3-voiceover' | 'tts' | 'none'
+  voice?: string
+  voiceInstruction?: string
   referenceCount?: number
   referenceAudio?: { assetId?: string; filename?: string }
   referenceAudios?: Array<{ assetId?: string; filename?: string }>
   /** A preexisting resumed task may not have recorded its original request. */
+  composition?: { format: 'mp4' | 'webm'; timeline: TimelineClip[]; settings: ProjectSettings; captionCues: unknown[] }
   parametersUnknown?: boolean
 }
 

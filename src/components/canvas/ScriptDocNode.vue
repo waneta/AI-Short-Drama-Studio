@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
-import { useProjectStore, useSettingsStore, useToastStore } from '@/stores'
+import { useProjectStore, useScriptsStore, useSettingsStore, useToastStore } from '@/stores'
 import { llmChoiceKey, llmModelGroups, parseLlmChoiceKey } from '@/stores/settings'
 import { runScriptNode } from '@/services/canvas/runner'
 import { isNodeRunning } from '@/services/canvas/jobs'
@@ -12,6 +12,7 @@ import {
 } from '@/utils/scriptMarkdown'
 import { pickPlayMarkdownFile } from '@/utils/pickPlayFile'
 import { markdownToHtml } from '@/utils/markdown'
+import { parseScriptDoc, serializeScriptDoc, type ParsedScriptDoc } from '@/utils/scriptEpisodes'
 import { needsPlayReview } from '@/services/canvas/playGate'
 import { type ExtractStage } from '@/services/canvas/pipeline'
 import { isPlayReady } from '@/services/ai'
@@ -33,10 +34,88 @@ const MIN_W = 320
 const MIN_H = 360
 
 const project = useProjectStore()
+const scripts = useScriptsStore()
 const settings = useSettingsStore()
 const toast = useToastStore()
 const { getViewport, findNode, removeSelectedNodes } = useVueFlow()
 const panelOpen = ref(false)
+const openScriptLinks = inject<(id: string, event: MouseEvent) => void>('openScriptLinks')
+const libraryOpen = ref(false)
+const libraryDialog = ref<HTMLElement>()
+let libraryTrigger: HTMLElement | undefined
+function closeScriptLibrary() {
+  ++libraryRequestId
+  libraryOpen.value = false
+  libraryLoading.value = false
+  libraryTrigger?.focus({ preventScroll: true })
+  libraryTrigger = undefined
+}
+const libraryLoading = ref(false)
+const librarySelected = ref('')
+const libraryScript = ref<ParsedScriptDoc>()
+const libraryEpisodeIndex = ref<number | null>(null)
+let libraryRequestId = 0
+
+async function openScriptLibrary(ev?: Event) {
+  ev?.stopPropagation()
+  if (generating.value) return
+  const trigger = ev?.currentTarget
+  libraryTrigger = trigger instanceof HTMLElement ? trigger : undefined
+  libraryOpen.value = true
+  libraryLoading.value = true
+  librarySelected.value = ''
+  libraryScript.value = undefined
+  libraryEpisodeIndex.value = null
+  const requestId = ++libraryRequestId
+  await nextTick()
+  libraryDialog.value?.focus({ preventScroll: true })
+  try {
+    await scripts.refresh()
+  } catch (error: any) {
+    toast.error(error?.message || '读取剧本库失败')
+  } finally {
+    if (requestId === libraryRequestId) libraryLoading.value = false
+  }
+}
+
+async function selectLibraryScript(id: string) {
+  if (libraryLoading.value) return
+  const requestId = ++libraryRequestId
+  librarySelected.value = id
+  libraryScript.value = undefined
+  libraryEpisodeIndex.value = null
+  libraryLoading.value = true
+  try {
+    const content = await scripts.readContent(id, true)
+    if (requestId !== libraryRequestId || !libraryOpen.value) return
+    libraryScript.value = parseScriptDoc(content)
+  } catch (error: any) {
+    if (requestId === libraryRequestId) toast.error(error?.message || '读取剧本集数失败')
+  } finally {
+    if (requestId === libraryRequestId) libraryLoading.value = false
+  }
+}
+
+async function useLibraryScript() {
+  const doc = scripts.docs.find((item) => item.id === librarySelected.value)
+  const index = libraryEpisodeIndex.value
+  if (!doc || index === null || libraryLoading.value) return
+  const episode = libraryScript.value?.episodes[index]
+  if (!episode?.content.trim()) {
+    toast.warn('这一集还没有正文，请选择有内容的集数')
+    return
+  }
+  libraryLoading.value = true
+  try {
+    const title = `${doc.title} · ${episode.title}`
+    const content = serializeScriptDoc({ title, preamble: libraryScript.value?.preamble || '', episodes: [episode] })
+    if (await applyImportedMarkdown(content, `${title}.md`)) closeScriptLibrary()
+  } catch (error: any) {
+    toast.error(error?.message || '读取剧本失败')
+  } finally {
+    libraryLoading.value = false
+  }
+}
 
 watch(
   () => props.selected,
@@ -196,9 +275,9 @@ async function approvePlay(ev: Event) {
 }
 
 async function applyImportedMarkdown(text: string, filename: string) {
-  if (!project.current) return
+  if (!project.current) return false
   const existing = (project.current.script?.content || '').trim()
-  if (existing && !confirm('导入会替换当前剧本正文，确定吗？')) return
+  if (existing && !confirm('导入会替换当前剧本正文，确定吗？')) return false
   try {
     const script = scriptFromImportedPlay(project.current, text, filename)
     project.setScript(script)
@@ -208,8 +287,10 @@ async function applyImportedMarkdown(text: string, filename: string) {
     editing.value = false
     dirty.value = false
     toast.success(`已导入「${script.topic}」`)
+    return true
   } catch (e: any) {
     toast.error(e?.message || '导入失败')
+    return false
   }
 }
 
@@ -368,6 +449,9 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
           </button>
         </template>
         <template v-else-if="!emptyState">
+          <button type="button" class="sdoc-btn" :disabled="generating" @click="openScriptLibrary" @mousedown.stop>
+            剧本库
+          </button>
           <button type="button" class="sdoc-btn" :disabled="generating" @click="importMarkdown" @mousedown.stop>
             导入
           </button>
@@ -398,6 +482,11 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
       <template v-if="emptyMode === 'pick'">
         <p class="empty-title">这个节点还没有剧本</p>
         <div class="empty-cards">
+          <button type="button" class="empty-card" :disabled="generating" @click="openScriptLibrary">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h11a2 2 0 0 1 2 2v13H6.5A2.5 2.5 0 0 1 4 17V6a1 1 0 0 1 1-1.5Z" /><path d="M4 17a2.5 2.5 0 0 1 2.5-2.5H18M8 8h6M8 11h6" /></svg>
+            <strong>从剧本库选择</strong>
+            <span>从剧本管理中心选择要拍摄的集数</span>
+          </button>
           <button type="button" class="empty-card" :disabled="generating" @click="importMarkdown">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 4.5V16M7.5 11 12 15.5 16.5 11" />
@@ -455,6 +544,36 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
     </div>
     <div v-else class="sdoc-md nowheel nodrag" :class="{ 'has-panel': selected && panelOpen }" v-html="html" />
 
+    <Teleport to="body">
+      <div v-if="libraryOpen" class="script-library-backdrop" @click.self="closeScriptLibrary" @keydown.esc.stop.prevent="closeScriptLibrary">
+        <section ref="libraryDialog" class="script-library-dialog" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="script-library-title" @mousedown.stop @click.stop>
+          <header class="script-library-head">
+            <div><strong id="script-library-title">从剧本库选择</strong><p>先选剧本，再选择本次拍摄的集数；只会载入这一集。</p></div>
+            <button type="button" class="sdoc-btn" aria-label="关闭" @click="closeScriptLibrary">✕</button>
+          </header>
+          <p v-if="libraryLoading" class="script-library-empty">正在读取剧本…</p>
+          <p v-else-if="!scripts.docs.length" class="script-library-empty">剧本库还是空的，请先在剧本管理中心创建或导入剧本。</p>
+          <div v-else class="script-library-list">
+            <button v-for="doc in scripts.docs" :key="doc.id" type="button" class="script-library-item" :class="{ on: librarySelected === doc.id }" @click="selectLibraryScript(doc.id)">
+              <strong>{{ doc.title }}</strong><span>{{ doc.episodeCount }} 集 · {{ doc.totalWords }} 字</span>
+            </button>
+          </div>
+          <div v-if="librarySelected && !libraryLoading && libraryScript?.episodes.length" class="script-library-episodes">
+            <strong>选择集数</strong>
+            <div class="script-library-episode-list">
+              <button v-for="(episode, index) in libraryScript?.episodes" :key="index" type="button" class="script-library-item" :class="{ on: libraryEpisodeIndex === index }" :disabled="!episode.content.trim()" @click="libraryEpisodeIndex = index">
+                <strong>{{ episode.title || `第 ${index + 1} 集` }}</strong><span>{{ episode.content.trim() ? `${episode.content.replace(/\s/g, '').length} 字` : '暂无正文' }}</span>
+              </button>
+            </div>
+          </div>
+          <footer class="script-library-foot">
+            <button type="button" class="sdoc-btn" @click="closeScriptLibrary">取消</button>
+            <button type="button" class="sdoc-btn primary" :disabled="libraryEpisodeIndex === null || libraryLoading" @click="useLibraryScript">使用这一集</button>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
+
     <div v-if="!playReady && !emptyState && !editing" class="sdoc-gate nodrag">
       <span>现在还是草稿，不是完整剧本。生成完整剧本后才能提炼角色、场景和分镜。</span>
       <button type="button" :disabled="generating || !llmModel" @click="generateThis($event, 'play')" @mousedown.stop>
@@ -491,6 +610,9 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
     <p v-if="nodeMeta?.error" class="sdoc-err">{{ nodeMeta.error }}</p>
     <NodeBusyOverlay v-if="generating" label="生成中" />
     <Handle id="out" type="source" :position="Position.Right" class="hndl" />
+    <button v-if="selected && !editing" type="button" class="sdoc-link nodrag nopan"
+      aria-label="从剧本追加节点" title="从剧本追加图片、视频或音频节点"
+      @pointerdown.stop @mousedown.stop @click.stop="openScriptLinks?.(id, $event)">＋</button>
     <div class="rz rz-e nodrag nopan" title="横向缩放" @pointerdown="onResizeStart('e', $event)" />
     <div class="rz rz-s nodrag nopan" title="纵向缩放" @pointerdown="onResizeStart('s', $event)" />
     <div class="rz rz-se nodrag nopan" title="拖动缩放" @pointerdown="onResizeStart('se', $event)" />
@@ -592,6 +714,55 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
 </template>
 
 <style scoped>
+.sdoc-link {
+  position: absolute;
+  left: calc(100% + 14px);
+  top: calc(50% - 12px);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 50%;
+  background: var(--color-bg-2);
+  color: var(--color-text-1);
+  font: inherit;
+  cursor: pointer;
+}
+.sdoc-link:hover, .sdoc-link:focus-visible { color: var(--color-accent); border-color: currentColor; }
+.script-library-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 5000;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.6);
+}
+.script-library-dialog {
+  width: min(520px, 100%);
+  max-height: min(650px, 85vh);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: var(--color-bg-1);
+  color: var(--color-text-1);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+}
+.script-library-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px; }
+.script-library-head p { margin: 6px 0 0; font-size: 12px; color: var(--color-text-3); }
+.script-library-empty { margin: 0; padding: 30px 20px; color: var(--color-text-3); font-size: 13px; }
+.script-library-list { overflow: auto; padding: 0 12px; min-height: 0; }
+.script-library-episodes { padding: 12px 12px 0; border-top: 1px solid var(--color-border); min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.script-library-episodes > strong { padding: 0 12px; color: var(--color-text-2); font-size: 12px; }
+.script-library-episode-list { overflow: auto; min-height: 0; }
+.script-library-item { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; width: 100%; padding: 12px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--color-text-1); text-align: left; cursor: pointer; }
+.script-library-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.script-library-item:hover, .script-library-item.on { background: var(--color-fill); border-color: var(--color-border); }
+.script-library-item.on { border-color: var(--color-accent); }
+.script-library-item span { color: var(--color-text-3); font-size: 12px; }
+.script-library-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px; border-top: 1px solid var(--color-border); }
+.script-library-foot button:disabled { opacity: 0.5; cursor: default; }
 .sdoc {
   width: 100%;
   height: 100%;
@@ -809,6 +980,7 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
   width: 100%;
   max-width: 380px;
 }
+.empty-card:first-child { grid-column: 1 / -1; }
 .empty-card {
   display: flex;
   flex-direction: column;

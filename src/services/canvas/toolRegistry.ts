@@ -1,12 +1,26 @@
+import { withRecoverableExtraction } from './extractRecovery'
+import { allResourceTargets, nodeResourceTarget, resourceHistory, resourceKey } from './resourceVersions'
+import { loadProjectSnapshot } from '@/services/storage'
+import type { Skill } from '@/skills'
+import { selectedPromptSkills } from './promptHistory'
 import { useProjectStore, useSettingsStore } from '@/stores'
 import { needsExternalTts } from '@/utils/shot'
 import { stillModeForShot, shotsMissingKeyframe, shotsMissingStoryboard, needsShotFrames, shotUsesFrames } from '@/utils/videoStill'
 import { inferVisualStyleFromText } from '@/utils/visualStyle'
 import { topicFromBrief } from '@/utils/storyBrief'
 import { controlledSignal, isAbortError, isTimeoutAbort } from '@/services/ai/abort'
-import { VIDEO_GEN_CONCURRENCY } from './jobs'
+import { supportsImageModel } from './assetImageModel'
+import { applyShotVideoProfile } from './videoModel'
+import { videoNodeCapabilities, videoNodeDuration } from '@/services/ai/videoNodeCapabilities'
+import { nodePromptEditor, type PromptFrame } from './nodePromptEditing'
+import { VIDEO_GEN_CONCURRENCY, isNodeRunning } from './jobs'
 import {
   runCanvasNode,
+  optimizeFreeformImagePrompt,
+  optimizeCoachedCanvasPrompt,
+  optimizeAssetSheetPrompt,
+  optimizeScenePlatePrompt,
+  optimizeShotVideoPrompt,
   generateMissingSheets,
   generateMissingPlates,
   generateMissingBoards,
@@ -16,13 +30,17 @@ import {
   generateShotFramePair
 } from './runner'
 import { nextExtractStage, type ExtractStage } from './pipeline'
-import { revealCanvas } from './canvasBridge'
-import { appendCanvasReferenceSource, canvasNodeProducesImage, resolvedCanvasReferenceAssetIds } from './references'
+import { queryCanvas, editCanvas, nodeActions, readOps, editOps, connectCanvasPorts } from './canvasOperations'
+import { activeCanvasControls, revealCanvas } from './canvasBridge'
+import { resolvedCanvasReferenceAssetIds } from './references'
 import { rebuildCanvasGraph } from './layout'
 import type { AgentTaskGraph, AgentTaskGraphNode } from '@/types/pipeline'
 
 export type AgentToolName =
+  | 'canvas_query'
+  | 'canvas_edit'
   | 'seed_script'
+  | 'save_play'
   | 'generate_play'
   | 'continue_play'
   | 'generate_storyboard'
@@ -53,6 +71,7 @@ export type AgentToolName =
   | 'delete_node'
   | 'arrange_canvas'
   | 'check_project'
+  | 'set_node_prompt'
   | 'update_node'
   | 'run_node'
   | 'optimize_node_prompt'
@@ -61,6 +80,8 @@ export type AgentToolName =
 
 export interface AgentToolAction {
   tool: AgentToolName
+  operation?: string
+  args?: Record<string, unknown>
   text?: string
   subjectId?: string
   sceneId?: string
@@ -70,6 +91,11 @@ export interface AgentToolAction {
   sourceNodeId?: string
   /** 连线的下游节点 id */
   targetNodeId?: string
+  videoModel?: string
+  videoProfileName?: string
+  imageProfileName?: string
+  imageModel?: string
+  frame?: PromptFrame
   /** 节点显示名（重命名用） */
   nodeLabel?: string
   visualPrompt?: string
@@ -83,7 +109,11 @@ export interface AgentToolAction {
 }
 
 export interface ToolExecutionContext {
+  selection?: string[]
+  projectId?: string
   signal?: AbortSignal
+  skillPrompt?: string
+  skills?: readonly Skill[]
   onLog: (message: string) => void
 }
 
@@ -356,12 +386,16 @@ export function verifyRegisteredTool(raw: unknown): string | null {
   if (!project) return '项目状态不存在'
   const shot = shotFor(action)
   switch (action.tool) {
+    case 'save_play':
+      return project.script?.playReady && project.script.content === action.text?.trim() && project.canvas?.nodes.some(n => n.id === 'script') ? null : '确认稿未完整写入剧本节点'
     case 'generate_play':
     case 'generate_storyboard':
     case 'continue_play':
       return project.script?.playReady && project.script.content?.trim() ? null : '完整剧本没有成功写入项目'
     case 'extract_cast':
-      return (project.subjects ?? []).length ? null : '人物节点没有成功写入项目'
+      if (action.extractStage === 'scenes') return project.scenes?.length ? null : '场景未写入项目'
+      if (action.extractStage === 'shots') return project.shots?.length ? null : '分镜未写入项目'
+      return project.subjects?.length ? null : '人物节点没有成功写入项目'
     case 'generate_sheet': {
       const subject = (project.subjects ?? []).find((item) => item.id === action.subjectId)
       return subject?.designSheetAssetId ? null : '角色四视图没有落库'
@@ -436,23 +470,8 @@ function linkCanvasNodes(sourceId: string, targetId: string): string {
   if (!target) throw new Error(`找不到下游节点 ${targetId}`)
   if (sourceId === targetId) throw new Error('节点不能连自己')
 
-  let refNote = ''
-  if (canvasNodeProducesImage(source) && (target.type === 'imageGen' || target.type === 'videoGen')) {
-    const ok = appendCanvasReferenceSource(project.current, targetId, sourceId)
-    refNote = ok ? '，上游产出已作为参考图传给下游' : '（提示：下游参考图数量已满，只连了线）'
-  }
-
-  const id = `e-${sourceId}-${targetId}-in`
-  const existed = canvas.edges.some((e) => e.id === id)
-  if (!existed) {
-    canvas.edges = [
-      ...canvas.edges,
-      { id, source: sourceId, target: targetId, sourceHandle: 'out', targetHandle: 'in' }
-    ]
-  }
-  return existed
-    ? `${sourceId} → ${targetId} 本来就连着${refNote}`
-    : `已连线 ${sourceId} → ${targetId}${refNote}`
+  connectCanvasPorts(project.current, source, target, 'out', 'in')
+  return `${sourceId} → ${targetId} 已连接`
 }
 
 /** 上游节点右侧的空位，已有几个下游就往下错开 */
@@ -464,7 +483,34 @@ function spotNextToSource(sourceId: string, fallbackX: number, fallbackY: number
   return { x: source.position.x + 420, y: source.position.y + siblings * 300 + (count % 2) * 40 }
 }
 
+async function executeCanvasEdit(action: AgentToolAction, ctx: ToolExecutionContext) {
+  const store = useProjectStore(), p = store.current
+  if (!p?.canvas || (ctx.projectId && ctx.projectId !== p.id)) throw Error('目标项目画布已关闭')
+  const controls = activeCanvasControls()
+  const result = editCanvas(p, action.operation!, action.args || {}, ctx.selection || [])
+  ctx.signal?.throwIfAborted()
+  if (action.operation !== 'selectNodes' && action.operation !== 'fitCanvas') {
+    controls.commit(result.graph, result.shots, result.entities)
+    await store.save()
+  }
+  if (store.current?.id !== p.id) throw Error('项目已切换，已停止操作')
+  if (result.view) await controls[result.view](result.viewIds)
+  return JSON.stringify({projectId:p.id,operation:action.operation,receipts:result.receipts})
+}
+
 const definitions: ToolDefinition[] = [
+  {
+    name: 'canvas_query', phase: 1, timeoutMs: 5000, required: ['operation'], estimate: noCost,
+    async execute(action, ctx) {
+      const p = useProjectStore().current
+      if (!p?.canvas || (ctx.projectId && ctx.projectId !== p.id)) throw Error('目标项目画布已关闭')
+      return JSON.stringify(queryCanvas(p, action.operation!, action.args || {}, ctx.selection || []))
+    }
+  },
+  {
+    name: 'canvas_edit', phase: 2, timeoutMs: 15000, required: ['operation'], estimate: noCost,
+    execute: executeCanvasEdit
+  },
   {
     name: 'seed_script', phase: 0, timeoutMs: 5_000, required: ['text'], estimate: noCost,
     async execute(action, ctx) {
@@ -514,12 +560,22 @@ const definitions: ToolDefinition[] = [
     }
   },
   {
+    name: 'save_play', phase: 0, timeoutMs: 15_000, required: ['text'], estimate: noCost,
+    async execute(action, ctx) {
+      const { runSavePlay } = await import('./runner')
+      await runSavePlay(action.text!, ctx.onLog, ctx.signal)
+      revealCanvas('script')
+      return '已原文保存完整剧本并创建剧本节点；本工具未发起模型请求。需要分镜时按 subjects、scenes、shots 分阶段提炼，generate_storyboard 会重写剧本，请勿用于提炼分镜。'
+    }
+  },
+  {
     name: 'generate_play', phase: 0, timeoutMs: 420_000, estimate: oneLlm,
     async execute(action, ctx) {
       const { runGeneratePlay } = await import('./runner')
       await runGeneratePlay(ctx.onLog, ctx.signal, undefined, {
         mode: 'write',
-        brief: action.text
+        brief: action.text,
+        skillPrompt: ctx.skillPrompt
       })
       revealCanvas('script')
       return '完整剧本已写好。下一步只拆人物，不会同时拆场景和分镜。'
@@ -531,7 +587,8 @@ const definitions: ToolDefinition[] = [
       const { runGeneratePlay } = await import('./runner')
       await runGeneratePlay(ctx.onLog, ctx.signal, undefined, {
         mode: 'continue',
-        hint: action.text
+        hint: action.text,
+        skillPrompt: ctx.skillPrompt
       })
       revealCanvas('script')
       return '已按当前剧后续写（保留原场次）。若已提炼过节点，请在「分镜关键帧」分组点重新提取以同步新场。'
@@ -543,7 +600,8 @@ const definitions: ToolDefinition[] = [
       const { runGeneratePlay } = await import('./runner')
       await runGeneratePlay(ctx.onLog, ctx.signal, undefined, {
         mode: 'write',
-        brief: action.text
+        brief: action.text,
+        skillPrompt: ctx.skillPrompt
       })
       revealCanvas('script')
       return '完整剧本已写好（第一步，未拆节点）。回「继续」只拆人物。'
@@ -557,7 +615,7 @@ const definitions: ToolDefinition[] = [
       const project = useProjectStore()
       const script = project.current?.script
       if (!isPlayReady(script) && !script?.content?.trim()) {
-        await runGeneratePlay(ctx.onLog, ctx.signal)
+        await runGeneratePlay(ctx.onLog, ctx.signal, undefined, { skillPrompt: ctx.skillPrompt })
         revealCanvas('script')
         return '还没有完整剧本，已先写好剧本（未拆节点）；请再点提炼节点'
       }
@@ -565,7 +623,7 @@ const definitions: ToolDefinition[] = [
       if (!start) {
         throw new Error('人物、场景和分镜都已提炼。要改某一组，请在对应分组上点「重新提取」，或说明要重新提取人物、场景还是分镜。')
       }
-      await runExtractStoryboard(ctx.onLog, ctx.signal, undefined, start)
+      await withRecoverableExtraction('script',{stage:start},signal => runExtractStoryboard(ctx.onLog, signal, undefined, start, ctx.skillPrompt),ctx.signal)
       revealCanvas(
         start === 'subjects' ? 'group-subjects' : start === 'scenes' ? 'group-scenes' : 'group-shots'
       )
@@ -622,7 +680,6 @@ const definitions: ToolDefinition[] = [
       }
       if (!Object.keys(patch).length) throw new Error('revise_shot 没有提供任何修改字段')
       project.updateShot(shot.id, patch)
-      if (action.visualPrompt) project.updateShot(shot.id, { boardAssetId: undefined })
       if (action.visualPrompt || action.imagePrompt) project.invalidateShotAssets(shot.id, 'image')
       else if (action.videoPrompt || action.compiledVideoPrompt !== undefined || action.cameraMovement || action.duration) project.invalidateShotAssets(shot.id, 'video')
       if (action.voiceover !== undefined) {
@@ -631,7 +688,7 @@ const definitions: ToolDefinition[] = [
       }
       await project.save()
       revealCanvas(`shotImage:${shot.id}`)
-      return `第 ${shot.index + 1} 镜已局部修改，只失效受影响的下游产物`
+      return `第 ${shot.index + 1} 镜已局部修改，已采用成品保留；下一次生成将保存为候选版本`
     }
   },
   {
@@ -855,24 +912,8 @@ const definitions: ToolDefinition[] = [
   },
   {
     name: 'delete_node', phase: 2, timeoutMs: 5_000, required: ['nodeId'], estimate: noCost,
-    async execute(action) {
-      const project = useProjectStore()
-      const canvas = project.current?.canvas
-      const node = canvas?.nodes.find((n) => n.id === action.nodeId)
-      if (!canvas || !node) throw new Error(`找不到画布节点 ${action.nodeId}`)
-      if (node.type !== 'imageGen' && node.type !== 'videoGen') {
-        throw new Error('delete_node 只能删自由图片/视频节点；剧本、人设、分镜节点要在画布上手动删')
-      }
-      const label = node.data.label || node.id
-      for (const other of canvas.nodes) {
-        const sources = other.data.referenceSourceNodeIds ?? []
-        if (sources.includes(node.id)) {
-          other.data.referenceSourceNodeIds = sources.filter((id) => id !== node.id)
-        }
-      }
-      project.removeCanvasNode(node.id)
-      await project.save()
-      return `已删除节点「${label}」，相关连线和其它节点对它的参考图引用也一起清掉了`
+    async execute(action, ctx) {
+      return executeCanvasEdit({tool:'canvas_edit',operation:'deleteNodes',args:{nodeIds:[action.nodeId!]}}, ctx)
     }
   },
   {
@@ -960,30 +1001,72 @@ const definitions: ToolDefinition[] = [
     }
   },
   {
+    name: 'set_node_prompt', phase: 2, timeoutMs: 5000, required: ['nodeId', 'text'], estimate: noCost,
+    async execute(action, ctx) {
+      const store = useProjectStore(), p = store.current
+      const n = p?.canvas?.nodes.find(node => node.id === action.nodeId)
+      if (!p || !n || (ctx.projectId && ctx.projectId !== p.id)) throw Error('目标节点已关闭，请重新查找')
+      const editor = nodePromptEditor(p,n,action.frame)
+      if (!editor) throw Error('此节点不支持指定提示词字段，首尾帧需指定 frame 为 start 或 end')
+      const shot = n.type === 'shotVideo' && p.shots.find(s => s.id === n.data.shotId)
+      if (isNodeRunning(n.id) || ['pending','running'].includes(n.status || '') || n.data.videoTaskId || (shot && shot.videoTaskId))
+        throw Error('节点有进行中的任务，请稍后再改提示词')
+      ctx.signal?.throwIfAborted()
+      editor.write(action.text!)
+      await store.save()
+      return JSON.stringify({nodeId:n.id,frame:action.frame,prompt:nodePromptEditor(p,n,action.frame)?.text})
+    }
+  },
+  {
     name: 'update_node', phase: 2, timeoutMs: 5_000, required: ['nodeId'], estimate: noCost,
-    async execute(action) {
+    async execute(action, ctx) {
       const project = useProjectStore()
       const node = project.current?.canvas?.nodes.find((item) => item.id === action.nodeId)
       if (!node) throw new Error(`找不到画布节点 ${action.nodeId}`)
+      if (supportsImageModel(node) && (action.imageModel !== undefined || action.imageProfileName !== undefined)) {
+        if ([action.text, action.duration, action.nodeLabel, action.videoProfileName, action.videoModel].some(value => value !== undefined))
+          throw Error('修改图片模型时请单独传 imageProfileName、imageModel；提示词用 set_node_prompt')
+        return executeCanvasEdit({ tool: 'canvas_edit', operation: 'setImageModel', args: {
+          nodeIds: [node.id], imageProfileName: action.imageProfileName, imageModel: action.imageModel
+        } }, ctx)
+      }
+      if (action.imageProfileName !== undefined || action.imageModel !== undefined) throw Error('请选择支持图片模型的节点')
+      const videoConfigOnly = action.text === undefined && action.nodeLabel === undefined
+      if ((node.type === 'videoGen' || node.type === 'shotVideo') && videoConfigOnly) {
+        return executeCanvasEdit({ tool: 'canvas_edit', operation: 'setVideoModel', args: {
+          nodeIds: [node.id], duration: action.duration, videoProfileName: action.videoProfileName, videoModel: action.videoModel
+        } }, ctx)
+      }
+      if (action.videoModel !== undefined) throw Error('请在视频节点上单独设置内置模型')
       if (node.type !== 'imageGen' && node.type !== 'videoGen') {
-        throw new Error('update_node 只修改自由图片/视频节点；分镜节点请用 revise_shot')
+        throw new Error('请读取 getNodeTools 查询此节点支持的参数，分镜内容请用 revise_shot')
       }
-      if (action.text === undefined && action.duration === undefined && action.nodeLabel === undefined) {
-        throw new Error('update_node 至少需要 prompt(text)、duration 或 label')
+      if (action.text === undefined && action.duration === undefined && action.nodeLabel === undefined && action.videoProfileName === undefined) {
+        throw new Error('update_node 至少需要提示词、时长、标签或视频接入')
       }
+      const settings = useSettingsStore().config
+      const named = action.videoProfileName !== undefined
+        ? settings.videos.filter(profile => profile.name === action.videoProfileName)
+        : undefined
+      if (named && (node.type !== 'videoGen' || named.length !== 1)) throw Error('请在视频节点上指定唯一的已配置视频接入名称')
+      const profile = named?.[0] || settings.videos.find(item => item.id === (node.data.videoProfileId || settings.activeVideoId))
+      if (node.type === 'videoGen' && action.duration !== undefined) {
+        const caps = videoNodeCapabilities(action.videoProfileName ? {...node.data,videoModel:'h3'} : node.data,profile)
+        if (!caps.durationControl || videoNodeDuration(action.duration,caps) !== action.duration) throw Error('当前视频接入不支持该时长，请读取节点的时长范围后再修改')
+      }
+      if (named?.[0]) applyShotVideoProfile(node.id,named[0].id)
       project.patchCanvasNode(node.id, {
         ...(action.text !== undefined ? { prompt: action.text } : {}),
         ...(action.nodeLabel !== undefined ? { label: action.nodeLabel.trim() || undefined } : {}),
         ...(action.duration !== undefined
-          ? { duration: Math.max(1, Math.min(15, Math.round(action.duration))) }
+          ? { duration: node.type === 'videoGen' ? action.duration : Math.max(1, Math.min(15, Math.round(action.duration))) }
           : {}),
-        outputAssetId: undefined
       })
       node.status = 'idle'
       node.error = undefined
       await project.save()
       revealCanvas(node.id)
-      return `已更新节点 ${node.id}，旧输出已失效，可继续 run_node 生成`
+      return `已更新节点 ${node.id}，已采用输出保留，可继续 run_node 生成候选版本`
     }
   },
   {
@@ -996,26 +1079,22 @@ const definitions: ToolDefinition[] = [
       const project = useProjectStore()
       const node = project.current?.canvas?.nodes.find((item) => item.id === action.nodeId)
       if (!node) throw new Error(`找不到画布节点 ${action.nodeId}`)
-      if (node.type !== 'imageGen' && node.type !== 'videoGen') {
-        throw new Error('optimize_node_prompt 只支持自由图片/视频节点')
+      if (!['imageGen', 'videoGen', 'shotVideo', 'subject', 'prop', 'scene'].includes(node.type)) {
+        throw new Error('请选择角色、道具、场景、自由生图或视频节点')
       }
-      const { optimizeNodePrompt } = await import('@/services/ai/promptCoach')
-      const result = await optimizeNodePrompt(
-        {
-          kind: node.type === 'videoGen' ? 'video' : 'image',
-          nodeLabel: `${node.data.label || node.id} · ${node.type === 'videoGen' ? '图生视频' : '生图'}`,
-          currentPrompt: node.data.prompt || '',
-          userHint: action.text,
-          script: project.current?.script?.content || '',
-          duration: node.data.duration,
-          signal: ctx.signal
-        },
-        (msg) => ctx.onLog(msg)
-      )
-      project.setCanvasNodePrompt(node.id, result.prompt)
-      await project.save()
+      const skills = ctx.skills?.length ? ctx.skills : selectedPromptSkills(node.id)
+      const shot = project.current?.shots.find(item => item.id === node.data.shotId)
+      const prompt = node.type === 'scene'
+        ? await optimizeScenePlatePrompt(node.id,ctx.signal,skills,action.text)
+        : node.type === 'subject' || node.type === 'prop'
+        ? await optimizeAssetSheetPrompt(node.id,ctx.signal,skills,action.text)
+        : node.type === 'imageGen' && skills.length
+        ? await optimizeFreeformImagePrompt(node.id, ctx.signal, skills, action.text)
+        : shot && !shot.compiledVideoPrompt?.trim()
+          ? await optimizeShotVideoPrompt(shot, ctx.signal, skills)
+          : await optimizeCoachedCanvasPrompt(node.id, skills, ctx.signal, action.text, ctx.onLog)
       revealCanvas(node.id)
-      return `${result.note}（已写入「${node.data.label || node.id}」）\n\n\`\`\`\n${result.prompt}\n\`\`\``
+      return `已优化并保存「${node.data.label || node.id}」的提示词版本。\n\n\`\`\`\n${prompt}\n\`\`\``
     }
   },
   {
@@ -1046,6 +1125,17 @@ export function validateToolAction(raw: unknown): AgentToolAction {
     throw new AgentToolError('工具动作必须是对象', 'unknown', 'invalid_action')
   }
   const action = raw as Record<string, unknown>
+  if (action.tool === 'nodeTools') {
+    const target = useProjectStore().current?.canvas?.nodes.find(n => n.id === action.nodeId)
+    const args = action.args ?? {}
+    if (!target || !args || typeof args !== 'object' || Array.isArray(args)) throw Error('节点函数目标或参数无效')
+    const allowed = nodeActions(target).some((candidate: Record<string, unknown>) =>
+      candidate.tool === action.operation && Object.keys(args).every(key => key !== 'tool' && key !== 'nodeId' && key in candidate) &&
+      (!candidate.extractStage || candidate.extractStage === (args as Record<string,unknown>).extractStage))
+    if (!allowed) throw Error('当前节点没有注册这项操作或参数')
+    if (action.operation === 'getConfig') return {tool:'canvas_query',operation:'getCanvasNodes',args:{nodeIds:[target.id]}}
+    return validateToolAction({ ...args, nodeId: target.id, tool: action.operation })
+  }
   const name = String(action.tool || '') as AgentToolName
   const definition = registry.get(name)
   if (!definition) throw new AgentToolError(`不允许的工具：${name || '空'}`, name, 'invalid_action')
@@ -1054,14 +1144,33 @@ export function validateToolAction(raw: unknown): AgentToolAction {
       throw new AgentToolError(`${name} 缺少参数 ${key}`, name, 'invalid_action')
     }
   }
+  if (name === 'set_node_prompt' && action.frame !== undefined && !['start','end'].includes(String(action.frame))) throw Error('frame 必须为 start 或 end')
+  if (name === 'update_node') {
+    if (action.duration !== undefined && (typeof action.duration !== 'number' || !Number.isFinite(action.duration))) throw Error('时长必须为数值')
+    for (const key of ['imageProfileName', 'imageModel', 'videoProfileName', 'videoModel']) {
+      if (action[key] !== undefined && (typeof action[key] !== 'string' || !action[key].trim()))
+        throw Error(key + ' 必须是非空名称')
+    }
+  }
+  if (name === 'canvas_query' || name === 'canvas_edit') {
+    const operations = name === 'canvas_query' ? readOps : editOps
+    if (!operations.includes(String(action.operation))) throw Error('不支持的画布操作')
+    if (action.args != null && (typeof action.args !== 'object' || Array.isArray(action.args))) throw Error('画布参数格式无效')
+    return { tool: name, operation: String(action.operation), args: (action.args || {}) as Record<string, unknown> }
+  }
   return {
     tool: name,
+    ...(action.frame === 'start' || action.frame === 'end' ? {frame:action.frame} : {}),
     ...(typeof action.text === 'string' ? { text: action.text } : {}),
     ...(typeof action.subjectId === 'string' ? { subjectId: action.subjectId } : {}),
     ...(typeof action.sceneId === 'string' ? { sceneId: action.sceneId } : {}),
     ...(typeof action.shotId === 'string' ? { shotId: action.shotId } : {}),
     ...(typeof action.nodeId === 'string' ? { nodeId: action.nodeId } : {}),
     ...(typeof action.sourceNodeId === 'string' ? { sourceNodeId: action.sourceNodeId } : {}),
+    ...(typeof action.imageProfileName === 'string' ? { imageProfileName: action.imageProfileName } : {}),
+    ...(typeof action.imageModel === 'string' ? { imageModel: action.imageModel } : {}),
+    ...(typeof action.videoModel === 'string' ? { videoModel: action.videoModel } : {}),
+    ...(typeof action.videoProfileName === 'string' ? {videoProfileName:action.videoProfileName} : {}),
     ...(typeof action.targetNodeId === 'string' ? { targetNodeId: action.targetNodeId } : {}),
     ...(typeof action.nodeLabel === 'string' ? { nodeLabel: action.nodeLabel } : {})
     ,...(typeof action.visualPrompt === 'string' ? { visualPrompt: action.visualPrompt } : {})
@@ -1113,13 +1222,20 @@ export function buildTaskGraph(actions: unknown[]): AgentTaskGraph {
 export async function executeRegisteredTool(action: unknown, ctx: ToolExecutionContext) {
   const valid = validateToolAction(action)
   const definition = registry.get(valid.tool)!
+  const owner = useProjectStore().current
+  const media = valid.tool === 'run_node' || /^generate_(sheet|prop_sheet|all_|scene|shot_|video|audio)/.test(valid.tool)
+  const before = new Set(owner && media ? allResourceTargets(owner).flatMap(t => resourceHistory(owner, t).versions.map(v => v.id)) : [])
   try {
-    return await withControl(
+    const receipt = await withControl(
       valid.tool,
       (signal) => definition.execute(valid, { ...ctx, signal }),
       definition.timeoutMs,
       ctx.signal
     )
+    if (!owner || !media) return receipt
+    const latest = useProjectStore().current?.id === owner.id ? useProjectStore().current : await loadProjectSnapshot(owner.id)
+    const results = latest ? allResourceTargets(latest).flatMap(t => { const h = resourceHistory(latest, t); return h.versions.filter(v => !before.has(v.id)).map(v => ({ source: resourceKey(t), versionId: v.id, outputs: v.outputs, adopted: h.adoptedVersionId === v.id, incomplete: !!v.incomplete })) }) : []
+    return results.length ? `${receipt}。结果版本回执：${JSON.stringify(results)}。adopted=false 为候选，尚未更换节点或下游输入。` : receipt
   } catch (error: any) {
     if (error instanceof AgentToolError) throw error
     const message = error?.message ?? String(error)

@@ -11,6 +11,7 @@ export interface OptimizeNodePromptInput {
   nodeLabel: string
   currentPrompt: string
   userHint?: string
+  skillPrompt?: string
   script?: string
   duration?: number
   signal?: AbortSignal
@@ -149,7 +150,7 @@ async function askOnce(
     maxTokens: 5000,
     signal: input.signal,
     messages: [
-      { role: 'system', content: formatRules(input, current) },
+      { role: 'system', content: [formatRules(input, current), input.skillPrompt].filter(Boolean).join('\n\n') },
       {
         role: 'user',
         content: `节点：${input.nodeLabel}

@@ -7,6 +7,7 @@ import { canvasCommand, type CanvasCommand } from '@/services/canvas/shortcuts'
 import { runCanvasNode } from '@/services/canvas/runner'
 import { runningNodeIds } from '@/services/canvas/jobs'
 import { friendlyAiError } from '@/services/ai/abort'
+import { confirmDeletion } from '@/services/confirmation'
 import { useCanvasHistory } from './useCanvasHistory'
 import { canvasNodeOutputAssetId } from '@/services/canvas/references'
 import { copyCanvasGraph, pasteCanvasGraph, readCanvasClipboard, writeCanvasClipboard } from '@/services/canvas/clipboard'
@@ -62,19 +63,26 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
     } catch (error) { toast.error(error instanceof Error ? error.message : '粘贴失败') }
   }
   function arrange() { const g=project.current?.canvas; if (!g) return; history.begin(); project.setCanvas(arrangeNodes(g, selectedIds.value, sizes())); history.end() }
-  function remove() {
-    const graph = project.current?.canvas
-    if (!graph) return
+  async function remove() {
+    const current = project.current, graph = current?.canvas
+    if (!current || !graph) return
     if (selectedIds.value.length) {
-      const members = selectionMembers(graph, selectedIds.value)
+      const ids = [...selectedIds.value]
+      let members = selectionMembers(graph, ids)
       if (members.some(n => (n.type === 'groupFrame' && !customGroup(n)) || ['export','final'].includes(n.type))) { toast.warn('固定流程分组和导出节点不能删除'); return }
       if (members.some(n => runningNodeIds.value.includes(n.id))) { toast.warn('请等待所选节点生成完成后再删除'); return }
-      const entities = members.filter(n => n.type !== 'groupFrame' && !['imageGen','videoGen'].includes(n.type))
-      if (entities.length && !confirm('删除所选流程节点及对应数据？可用撤销恢复。')) return
+      const entities = members.filter(n => n.type !== 'groupFrame' && !['imageGen','videoGen','audioGen'].includes(n.type))
+      if (entities.length) {
+        if (!await confirmDeletion('删除所选流程节点及对应数据？可用撤销恢复。')) return
+        if (project.current !== current || !current.canvas) return
+        members = selectionMembers(current.canvas, ids)
+        if (members.some(n => (n.type === 'groupFrame' && !customGroup(n)) || ['export', 'final'].includes(n.type))) return
+        if (members.some(n => runningNodeIds.value.includes(n.id))) { toast.warn('请等待所选节点生成完成后再删除'); return }
+      }
       history.begin()
-      for (const n of members) if (n.type !== 'groupFrame' && !['imageGen','videoGen'].includes(n.type)) options.deleteEntity(n.id, true)
+      for (const n of members) if (n.type !== 'groupFrame' && !['imageGen','videoGen','audioGen'].includes(n.type)) options.deleteEntity(n.id, true)
       // Fixed entity deletion handles its own confirmation and persistence.
-      const removed = members.filter(n => customGroup(n) || ['imageGen','videoGen'].includes(n.type)).map(n => n.id)
+      const removed = members.filter(n => customGroup(n) || ['imageGen','videoGen','audioGen'].includes(n.type)).map(n => n.id)
       project.setCanvas(deleteNodes(project.current!.canvas!, removed)); history.end(); clearSelection()
     } else if (flow.getSelectedEdges.value.length) { history.begin(); project.removeCanvasEdges(flow.getSelectedEdges.value.map(e => e.id)); history.end() }
   }
@@ -108,8 +116,11 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
   function execute(command: CanvasCommand) { shortcutsOpen.value=false; commands[command]() }
   function keydown(event:KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || event.keyCode===229) return
+    // Selecting non-focusable chat text leaves key events targeted at body.
+    // Preserve native text shortcuts instead of treating them as canvas commands.
+    if (window.getSelection()?.toString()) return
     const target=event.target as HTMLElement | null
-    if (target?.closest('input,textarea,select,[contenteditable="true"],.agent-shell,[role="dialog"],[role="menu"],[role="listbox"],.ctx-menu')) return
+    if (target?.closest('.nokey,input,textarea,select,[contenteditable="true"],.agent-shell,[role="dialog"],[role="menu"],[role="listbox"],.ctx-menu')) return
     if (event.key==='Escape') { if(shortcutsOpen.value){shortcutsOpen.value=false;return} clearSelection(); return }
     if (shortcutsOpen.value) return
     if (event.code==='Space' && !event.ctrlKey && !event.altKey && !event.metaKey) { event.preventDefault(); space.value=true; return }
@@ -118,8 +129,9 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
     if (command) { event.preventDefault(); if(!event.repeat || command==='zoom-in' || command==='zoom-out') execute(command) }
   }
   function spaceDown(event: KeyboardEvent) {
+    if (window.getSelection()?.toString()) return
     const target = event.target as HTMLElement | null
-    if (event.code !== 'Space' || event.ctrlKey || event.altKey || event.metaKey || target?.closest('input,textarea,select,button,a,[contenteditable="true"],.agent-shell,[role="dialog"],[role="menu"],[role="listbox"],.ctx-menu')) return
+    if (event.code !== 'Space' || event.ctrlKey || event.altKey || event.metaKey || target?.closest('.nokey,input,textarea,select,button,a,[contenteditable="true"],.agent-shell,[role="dialog"],[role="menu"],[role="listbox"],.ctx-menu')) return
     event.preventDefault(); space.value = true
   }
   function keyup(event:KeyboardEvent) { if(event.code==='Space')space.value=false }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { BRAND } from '@/config/brand'
 import { computed, ref } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useProjectStore, useToastStore } from '@/stores'
@@ -48,8 +49,8 @@ function newProject() {
   <header class="topbar">
     <div class="left">
       <button class="logo" @click="goHome">
-        <img class="logo-mark" src="/logo.png" alt="" />
-        <span class="logo-text">剧流 Studio</span>
+        <img class="logo-mark" :src="BRAND.mark" alt="" />
+        <span class="logo-text">{{ BRAND.name }}</span>
       </button>
 
       <div class="divider" />

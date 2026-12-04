@@ -95,7 +95,7 @@ export async function exportVideo(input: ExportInput): Promise<Blob> {
 
     for (let i = 0; i < enabled.length; i++) {
       const clip = enabled[i]
-      const media = input.mediaMap.get(clip.shotId)
+      const media = input.mediaMap.get(clip.id) || input.mediaMap.get(clip.shotId)
       if (!media) {
         console.warn(`[export] clip ${clip.id} 没有媒体，跳过`)
         continue

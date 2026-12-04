@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useProjectStore, useToastStore } from '@/stores'
+import PromptHistoryControl from './PromptHistoryControl.vue'
+import { getPromptHistory, restorePromptVersion, selectedPromptSkills } from '@/services/canvas/promptHistory'
 import { optimizeFreeformImagePrompt, optimizeFreeformVideoPrompt } from '@/services/canvas/runner'
 import { resolvedCanvasReferenceAssetIds } from '@/services/canvas/references'
 import { referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
@@ -21,7 +23,7 @@ const busy = ref<'' | 'optimize' | 'translate' | 'split'>('')
 const optimizeError = ref(''), optimizeStatus = ref('')
 const dialog = ref<'' | 'translate' | 'check'>('')
 const original = ref(''), translated = ref(''), reviewContext = ref(''), clips = ref<PromptClip[]>([]), error = ref('')
-const previous = ref<{ before: string; after: string; key: string }>()
+const previous = ref<{ before: string; after: string; key: string; versionId?: string }>()
 const canUndo = computed(() => previous.value?.after === source.value && previous.value.key === undoKey())
 const panel = ref<HTMLElement>()
 let controller: AbortController | undefined, priorFocus: HTMLElement | null = null
@@ -37,8 +39,10 @@ function open(kind: 'translate' | 'check') {
   void nextTick(() => panel.value?.focus({ preventScroll: true }))
 }
 function unchanged(snapshot: string) { if (snapshot !== context.value) throw new Error('节点内容、参数或素材已变化，请重新打开后操作。') }
+const hasSelectedSkill = computed(() => selectedPromptSkills(props.nodeId).length > 0)
+
 async function optimize() {
-  if (props.disabled || busy.value || (props.isVideo && !props.isH3)) return
+  if (props.disabled || busy.value || (props.isVideo && !props.isH3 && !hasSelectedSkill.value)) return
   if (!source.value.trim()) { optimizeStatus.value = ''; optimizeError.value = '请先写提示词'; toast.warn('请先写提示词'); return }
   const before = source.value
   optimizeError.value = ''; optimizeStatus.value = ''
@@ -48,9 +52,11 @@ async function optimize() {
     const result = await (props.isVideo ? optimizeFreeformVideoPrompt : optimizeFreeformImagePrompt)(props.nodeId, request.signal)
     if (request.signal.aborted || request !== controller) return
     if (result === before) { optimizeStatus.value = '当前提示词已符合优化格式，无需修改'; return }
-    previous.value = { before, after: result, key: undoKey() }
+    const history = getPromptHistory(project.current, props.nodeId)
+    const saved = history?.versions.find(version => version.id === history.activeVersionId)
+    previous.value = { before, after: result, key: undoKey(), versionId: saved?.parentId }
     optimizeStatus.value = '已优化提示词，可点击撤销恢复原文'
-    toast.success(props.isVideo ? '已按 H3 格式优化提示词，可撤销' : '已优化图片提示词，可撤销')
+    toast.success(hasSelectedSkill.value ? '已用所选技能优化，可在历史中查看' : props.isVideo ? '已按 H3 格式优化提示词，可撤销' : '已优化图片提示词，可撤销')
   } catch (e) { if (!request.signal.aborted) { optimizeError.value = e instanceof Error ? e.message : '优化失败，请重试'; toast.error(optimizeError.value) } }
   finally { if (controller === request) { controller = undefined; setBusy('') } }
 }
@@ -80,8 +86,13 @@ async function applyTranslation() {
 }
 async function undo() {
   if (props.disabled || busy.value || !canUndo.value || !previous.value) return
-  project.setCanvasNodePrompt(props.nodeId, previous.value.before); previous.value = undefined
-  await project.save(); toast.success('已恢复修改前的提示词')
+  if (previous.value.versionId) await restorePromptVersion(props.nodeId, previous.value.versionId)
+  else {
+    project.setCanvasNodePrompt(props.nodeId, previous.value.before)
+    await project.save()
+  }
+  previous.value = undefined
+  toast.success('已恢复修改前的提示词')
 }
 async function split() {
   if (props.disabled || busy.value || !original.value.trim()) return
@@ -121,7 +132,8 @@ defineExpose({ optimize })
 
 <template>
   <div class="prompt-assistant-tools" role="group" aria-label="提示词工具">
-    <button v-if="!isVideo || isH3" type="button" class="prompt-assist-icon" :class="{ working: busy === 'optimize' }" :disabled="disabled || !!busy" :aria-busy="busy === 'optimize'" aria-label="优化提示词" :title="busy === 'optimize' ? '正在优化提示词…' : isVideo ? '优化提示词 · 整理画面和对白' : 'AI优化图片提示词 · 整理构图、人物关系和参考图用途'" @click="optimize"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M8 11h5M8 15h8M8 18h5M18 2v6M15 5h6" /></svg><span v-if="busy === 'optimize'">优化中…</span></button>
+    <PromptHistoryControl :node-id="nodeId" :disabled="disabled || !!busy" />
+    <button v-if="!isVideo || isH3 || hasSelectedSkill" type="button" class="prompt-assist-icon" :class="{ working: busy === 'optimize' }" :disabled="disabled || !!busy" :aria-busy="busy === 'optimize'" aria-label="优化提示词" :title="busy === 'optimize' ? '正在优化提示词…' : isVideo ? '优化提示词 · 整理画面和对白' : 'AI优化图片提示词 · 整理构图、人物关系和参考图用途'" @click="optimize"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M8 11h5M8 15h8M8 18h5M18 2v6M15 5h6" /></svg><span v-if="busy === 'optimize'">优化中…</span></button>
     <button type="button" class="prompt-assist-icon" :disabled="disabled || !!busy" aria-label="翻译提示词" title="翻译提示词 · 画面描述转英文，保留中文台词与素材引用" @click="translate"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h11M8 3v2M5 5c0 5 3 8 7 10M12 5c-1 5-4 8-9 10M13 21l4-11 4 11M14.5 17h5" /></svg></button>
     <button v-if="isVideo" type="button" class="prompt-assist-icon density-check" :class="{ warning: density.issues.length }" :disabled="disabled || !!busy" aria-label="检查提示词与拆分" :title="density.issues.length ? `${density.issues.length}项内容密度提示 · 点击查看拆分建议` : '检查提示词与拆分建议'" @click="open('check')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM8 8h8M8 12h5M8 16h8" /><circle v-if="density.issues.length" cx="19" cy="5" r="3" fill="currentColor" stroke="none" /></svg></button>
     <button v-if="canUndo" type="button" class="prompt-assist-icon" :disabled="disabled || !!busy" aria-label="撤销提示词修改" title="撤销本次优化或翻译" @click="undo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4-5 5 5 5M3 9h11a6 6 0 0 1 0 12h-3" /></svg></button>

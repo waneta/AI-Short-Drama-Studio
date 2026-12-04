@@ -1,4 +1,6 @@
+import { chatEndpointId } from '@/services/ai/runtime'
 import { useProjectStore, useSettingsStore } from '@/stores'
+import { splitSkillRequest } from '@/skills/projectSkills'
 import type {
   AgentAutonomy,
   AgentChatMessage,
@@ -24,21 +26,22 @@ export function getAgentState(): AgentWorkspaceState {
 export function agentConversations(state = getAgentState()): AgentConversation[] {
   const activeId = state.activeConversationId || 'legacy'
   const active = state.conversations?.find(c => c.id === activeId)
-  const title = state.messages.find(m => m.role === 'user')?.content.replace(/\s+/g, ' ').slice(0, 28) || '新对话'
-  const current: AgentConversation = { id: activeId, title: active?.customTitle || title, ...(active?.customTitle ? { customTitle: active.customTitle } : {}), messages: state.messages, createdAt: active?.createdAt || state.messages[0]?.createdAt || Date.now(), updatedAt: state.messages.at(-1)?.createdAt || active?.updatedAt || Date.now() }
+  const firstRequest = state.messages.find(m => m.role === 'user')?.content || ''
+  const title = splitSkillRequest(firstRequest).text.replace(/\s+/g, ' ').slice(0, 28) || '新对话'
+  const current: AgentConversation = { apiHistoryRevision:state.apiHistoryRevision ?? 0, id: activeId, title: active?.customTitle || title, ...(active?.customTitle ? { customTitle: active.customTitle } : {}), messages: state.messages, createdAt: active?.createdAt || state.messages[0]?.createdAt || Date.now(), updatedAt: state.messages.at(-1)?.createdAt || active?.updatedAt || Date.now() }
   return [current, ...(state.conversations || []).filter(c => c.id !== activeId)].sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export async function startAgentConversation(): Promise<void> {
+export async function startAgentConversation(messages: AgentChatMessage[] = [], title = '新对话'): Promise<void> {
   const state = getAgentState(), now = Date.now(), activeId = id('conversation')
-  const next: AgentConversation = { id: activeId, title: '新对话', messages: [], createdAt: now, updatedAt: now }
-  await commit({ ...state, activeConversationId: activeId, messages: [], conversations: [next, ...agentConversations(state)] })
+  const next: AgentConversation = { id: activeId, title, customTitle: messages.length ? title : undefined, messages, createdAt: now, updatedAt: now }
+  await commit({ ...state, apiHistoryRevision:0, activeConversationId: activeId, messages, conversations: [next, ...agentConversations(state)] })
 }
 
 export async function switchAgentConversation(conversationId: string): Promise<void> {
   const state = getAgentState(), conversations = agentConversations(state)
   const target = conversations.find(c => c.id === conversationId)
-  if (target) await commit({ ...state, activeConversationId: target.id, messages: [...target.messages], conversations })
+  if (target) await commit({ ...state, apiHistoryRevision:target.apiHistoryRevision ?? 0, activeConversationId: target.id, messages: [...target.messages], conversations })
 }
 
 export async function renameAgentConversation(conversationId: string, name: string): Promise<void> {
@@ -62,23 +65,34 @@ export async function setAgentAutonomy(autonomy: AgentAutonomy) {
 
 export async function appendAgentMessage(
   role: AgentChatMessage['role'],
-  content: string
+  content: string,
+  canvasResults?: AgentChatMessage['canvasResults'],
+  sourceFiles?: AgentChatMessage['sourceFiles'],
+  origin?: Pick<AgentChatMessage, 'engine' | 'model' | 'chatEndpoint'>,
+  presentation?: Pick<AgentChatMessage, 'trace' | 'tokenUsage' | 'decision' | 'taskId'>
 ): Promise<AgentChatMessage> {
+  const projectId = useProjectStore().current?.id
+  const conversation = getAgentState().activeConversationId
   const message: AgentChatMessage = {
     id: id('msg'),
     role,
     engine: useSettingsStore().config.assistantEngine || 'api',
     model: useSettingsStore().config.assistantEngine === 'codex' ? useSettingsStore().config.codexModel || 'codex-default' : useSettingsStore().config.llm.model,
     content,
+    ...(origin || (useSettingsStore().config.assistantEngine === 'api' ? {chatEndpoint:await chatEndpointId()} : {})),
+    ...(sourceFiles?.length ? {sourceFiles:sourceFiles.map(({name,content})=>({name,content}))} : {}),
+    ...presentation,
+    ...(canvasResults?.length ? { canvasResults } : {}),
     createdAt: Date.now()
   }
   const state = getAgentState()
+  if (useProjectStore().current?.id !== projectId || state.activeConversationId !== conversation) throw Error('项目或对话已切换')
   await commit({ ...state, messages: [...state.messages, message] })
   return message
 }
 
 export async function replaceAgentMessages(messages: AgentChatMessage[]) {
-  await commit({ ...getAgentState(), messages: [...messages] })
+  await commit({ ...getAgentState(), apiHistoryRevision:(getAgentState().apiHistoryRevision ?? 0)+1, messages: [...messages] })
 }
 
 export async function beginAgentTask(

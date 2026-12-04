@@ -2,7 +2,11 @@
 import { getTtsConfig } from './runtime'
 import { normalizeForSpeech } from './tts'
 
-const CLONE_MODEL = 'qwen3-tts-vc-2026-01-22'
+export const VOICE_CLONE_MODEL = 'qwen3-tts-vc-2026-01-22'
+
+export function modelAcceptsReferenceAudio(model: string): boolean {
+  return /^qwen3-tts-vc(?:-|$)/i.test(model.trim())
+}
 
 function apiRoot(baseUrl: string): string {
   let value = baseUrl.trim().replace(/\/+$/, '')
@@ -82,7 +86,7 @@ export async function cloneVoiceFromSample(
       model: 'qwen-voice-enrollment',
       input: {
         action: 'create',
-        target_model: CLONE_MODEL,
+        target_model: VOICE_CLONE_MODEL,
         preferred_name: safeName,
         audio: { data: await blobToDataUrl(sample) }
       }
@@ -93,7 +97,7 @@ export async function cloneVoiceFromSample(
   if (!voiceId) throw new Error('声音复刻成功响应中没有 voice ID')
   return {
     voiceId,
-    model: String(data?.output?.target_model || CLONE_MODEL),
+    model: String(data?.output?.target_model || VOICE_CLONE_MODEL),
     fallbackMode: data?.output?.fallback_mode,
     fallbackReason: data?.output?.fallback_reason
   }
@@ -102,7 +106,7 @@ export async function cloneVoiceFromSample(
 export async function synthesizeClonedSpeech(
   text: string,
   voiceId: string,
-  model = CLONE_MODEL,
+  model = VOICE_CLONE_MODEL,
   signal?: AbortSignal
 ): Promise<Blob> {
   const data = await request(

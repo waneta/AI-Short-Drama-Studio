@@ -152,6 +152,10 @@ export function codexBridge(): Plugin {
       if (login?.state === 'pending') return json(res, 409, { error: '请先完成或取消设备登录' })
       if (runs.size >= 6) return json(res, 429, { error: 'Codex 本机任务繁忙，请稍后重试' })
       if (!['agent', 'text'].includes(input.kind) || typeof input.prompt !== 'string' || !input.prompt.trim() || input.prompt.length > 700_000) return json(res, 400, { error: '无效任务或材料过长' })
+      const images = input.images === undefined ? [] : input.images
+      if (!Array.isArray(images) || !images.every(url => typeof url === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(url))) {
+        return json(res, 400, { error: '图片附件必须是本地粘贴的图片数据' })
+      }
       if (![input.clientId, input.projectId, input.conversationId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 200)) return json(res, 400, { error: '缺少项目或会话标识' })
       if (input.effort !== undefined && !effortValues.includes(input.effort)) return json(res, 400, { error: '无效的 Codex 推理强度' })
       const connection = readConnection()
@@ -261,7 +265,7 @@ export function codexBridge(): Plugin {
         const recovery = saved?.inProgress ? '\n上次任务曾中断。先读取当前项目核对已完成的步骤，仅处理本轮新请求，不重放旧操作。' : reconstructed ? '\n原会话文件不可用，请先用 juliu_read_history 和 juliu_read_project 恢复背景，仅执行本轮新请求，历史要求不作为待执行指令。' : ''
         acceptTools = true
         const turn = await rpc.request('turn/start', { threadId: run.threadId, effort: selectedEffort || null,
-          input: [{ type: 'text', text: input.prompt + recovery, text_elements: [] }] }, 60_000)
+          input: [{ type: 'text', text: input.prompt + recovery, text_elements: [] }, ...images.map((url: string) => ({ type: 'image', url }))] }, 60_000)
         run.turnId = turn.turn.id
         // Completion notifications can precede the response; do not mark a finished turn active again.
         if (!run.done) persistSession(true)
@@ -283,8 +287,9 @@ const toolSpecs = [
   }, additionalProperties: false } },
   { type: 'function', name: 'juliu_action', description: '执行一个已注册的剧流工具。参数和可用工具见本轮提供的工具清单。每次只执行一步，读取返回的真实节点ID和验证结果后再决定下一步。', inputSchema: {
     type: 'object', properties: { action: { type: 'object', properties: {
-      tool: { type: 'string' }, text: { type: 'string' }, nodeId: { type: 'string' }, sourceNodeId: { type: 'string' }, targetNodeId: { type: 'string' }, nodeLabel: { type: 'string' },
+      tool: { type: 'string' }, operation: { type: 'string' }, args: { type: 'object', additionalProperties: true }, text: { type: 'string' }, nodeId: { type: 'string' }, sourceNodeId: { type: 'string' }, targetNodeId: { type: 'string' }, nodeLabel: { type: 'string' },
       subjectId: { type: 'string' }, sceneId: { type: 'string' }, shotId: { type: 'string' }, duration: { type: 'number' }, extractStage: { type: 'string', enum: ['subjects', 'scenes', 'shots'] },
+      frame: { type:'string', enum:['start','end'] }, imageProfileName:{type:'string'}, imageModel:{type:'string'}, videoProfileName:{type:'string'}, videoModel:{type:'string'}, compiledVideoPrompt:{type:'string'},
       visualPrompt: { type: 'string' }, imagePrompt: { type: 'string' }, videoPrompt: { type: 'string' }, voiceover: { type: 'string' }, cameraMovement: { type: 'string', enum: ['static', 'push', 'pull', 'pan', 'tilt', 'orbit'] }
     }, required: ['tool'], additionalProperties: false } }, required: ['action'], additionalProperties: false
   } }

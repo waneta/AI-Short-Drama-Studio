@@ -267,7 +267,7 @@ export async function providerHttp(
   init: {
     method?: string
     headers?: Record<string, string>
-    body?: string
+    body?: string | FormData
     bodyBase64?: string
     contentType?: string
     signal?: AbortSignal
@@ -283,7 +283,7 @@ export async function providerHttp(
   if (preferProxy) {
     const api = desktop()
     if (typeof api.autodlFetch !== 'function') {
-      throw new Error('请完全退出并重启剧流 Studio（桌面端需要更新后的请求通道）')
+      throw new Error('请完全退出并重启Mesa Studio（桌面端需要更新后的请求通道）')
     }
     const headers = init.headers || {}
     const auth =
@@ -291,6 +291,16 @@ export async function providerHttp(
       headers.authorization ||
       Object.entries(headers).find(([k]) => k.toLowerCase() === 'authorization')?.[1] ||
       ''
+    let body = typeof init.body === 'string' ? init.body : undefined
+    let bodyBase64 = init.bodyBase64
+    let contentType = init.contentType
+    if (init.body instanceof FormData && !bodyBase64) {
+      const multipart = new Response(init.body)
+      bodyBase64 = bytesToBase64(new Uint8Array(await multipart.arrayBuffer()))
+      contentType = multipart.headers.get('content-type') || undefined
+      body = undefined
+    }
+    throwIfAborted(init.signal)
     const res = await api.autodlFetch({
       url,
       method,
@@ -298,9 +308,9 @@ export async function providerHttp(
       extraHeaders: Object.fromEntries(
         Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'authorization')
       ),
-      body: init.bodyBase64 ? undefined : init.body,
-      bodyBase64: init.bodyBase64,
-      contentType: init.contentType,
+      body: bodyBase64 ? undefined : body,
+      bodyBase64,
+      contentType,
       timeoutMs
     })
     return {

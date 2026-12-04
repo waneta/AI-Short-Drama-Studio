@@ -1,3 +1,5 @@
+import type { ResourceHistory, ResourcePin } from './resourceVersion'
+import type { NodePromptHistory } from './promptHistory'
 /**
  * 项目核心数据类型
  *
@@ -11,12 +13,20 @@
 
 import type { CanvasGraph, H3VideoGenMode } from './canvas'
 import type { AssetOrganization } from './assetOrganization'
+import type { ProjectSkill } from '@/skills/projectSkills'
 
 export type ID = string
 
 export type AgentAutonomy = 'assist' | 'gated' | 'autopilot'
 
 export interface AgentChatMessage {
+  taskId?: string
+  decision?: import('@/services/assistant/decision').DecisionRecord
+  trace?: import('@/services/canvas/agentTrace').TraceRow[]
+  tokenUsage?: import('@/services/ai/contextUsage').ContextUsage
+  chatEndpoint?: string
+  sourceFiles?: { name:string; content:string }[]
+  canvasResults?: Array<{nodeId: string; label: string; detail: string}>
   engine?: 'api' | 'codex'
   model?: string
   id: ID
@@ -26,6 +36,13 @@ export interface AgentChatMessage {
 }
 
 export interface AgentTaskRecord {
+  /** Web API turns can reconnect to the same backend task after a page refresh. */
+  resume?: {
+    text: string; currentMessageId: string; conversationId: string; serviceInstance: string; endpoint: string
+    selectedNodeIds?: string[]; selectedNodeId?: string; reasoningEffort?: 'low'|'medium'|'high'
+    attachments?: import('@/services/canvas/attachments').AgentAttachment[]
+    reply?: string
+  }
   engine?: 'api' | 'codex'
   model?: string
   id: ID
@@ -46,6 +63,7 @@ export interface AgentTaskRecord {
 }
 
 export interface AgentWorkspaceState {
+  apiHistoryRevision?: number
   autonomy: AgentAutonomy
   messages: AgentChatMessage[]
   tasks: AgentTaskRecord[]
@@ -54,9 +72,11 @@ export interface AgentWorkspaceState {
   /** Active transcript stays in messages for compatibility with the agent runner. */
   activeConversationId?: ID
   conversations?: AgentConversation[]
+  skills?: ProjectSkill[]
 }
 
 export interface AgentConversation {
+  apiHistoryRevision?: number
   id: ID
   title: string
   /** User title takes precedence over the automatic first-message title. */
@@ -82,6 +102,17 @@ export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '21:9' | '1:2' | '2:
 
 /** 单个分镜 */
 export interface Shot {
+  /** Stable source identity and audit data from whole-film shot planning. */
+  sourceKey?: string
+  sourceBeatIds?: string[]
+  sourceExcerpt?: string
+  propIds?: string[]
+  cutReason?: string
+  startState?: import('./storyboardPlan').ShotWorldState
+  endState?: import('./storyboardPlan').ShotWorldState
+  extractionSignature?: string
+  storyboardValidation?: 'draft' | 'verified'
+
   id: ID
   index: number
   /** 分镜标题（3-8 字） */
@@ -269,6 +300,7 @@ export interface Script {
   targetDurationSec?: number
   /** 独立制作手册；电影章节与普通短视频、视频复刻互不串线 */
   workflowMode?: 'film-chapter'
+  assetArtDirection?: AssetArtDirection
   /**
    * 项目级整体氛围（中文，1-2 段）
    * 例如：「武侠电影感，典雅东方气质，暖黄灯笼光切开冷雨薄雾……」
@@ -294,6 +326,7 @@ export interface Script {
    * 拆分镜的断点标记：按剧情工作包记录已完成的小组结果。
    * playKey 与剧本正文对应；重跑「拆分镜」时同文本可直接跳过已完成的小组，不再从头消费 token。
    */
+  shotPlanCheckpoint?: import('./storyboardPlan').ShotPlanCheckpoint
   shotBatches?: {
     playKey: string
     batches: Record<string, Array<Record<string, unknown>>>
@@ -429,6 +462,44 @@ export interface TextOverlay {
   bold: boolean
 }
 
+/** 全片资产共用的美术方向，不含某场的天气、机位或环境光。 */
+export interface AssetArtDirection {
+  world: string
+  shapeLanguage: string
+  palette: string
+  materials: string
+  rendering: string
+}
+
+/** 原文依据与美术补全分开记录，结构用于稳定跨视图和跨镜头外观。 */
+export interface AssetVisualDesign {
+  sourceFacts: string[]
+  additions: string[]
+  silhouette: string
+  construction: string
+  palette: string
+  materials: string
+  distinctiveFeatures: string
+  continuity: string
+}
+
+/** 剧本里会反复入镜的同一件道具。只收出现至少两次的物件，并出多角度图。 */
+export interface StoryProp {
+  id: ID
+  name: string
+  /** 形状、材质、颜色、新旧，不含所在房间 */
+  description: string
+  /** 剧本正文里这个名字出现的次数 */
+  mentions?: number
+  /** 正面 / 侧面 / 背面 / 细节，纯白底 */
+  designSheetAssetId?: ID
+  designSheetHistoryIds?: ID[]
+  referenceAssetIds?: ID[]
+  /** 实际发给出图接口的多角度全文 */
+  sheetPrompt?: string
+  visualDesign?: AssetVisualDesign
+}
+
 /** 整片锁定的主体（人物 / 动物 / 关键物体），先出多角度人设图再配分镜 */
 export interface Subject {
   id: ID
@@ -457,6 +528,7 @@ export interface Subject {
   propReferenceAssetIds?: ID[]
   /** 实际发给出图接口的四视图全文。框里有字就原样发送。 */
   sheetPrompt?: string
+  visualDesign?: AssetVisualDesign
   /** 角色音色描述（可选，自然语言）：TTS 语气指令与支持文字描述人声的模型会用 */
   voicePrompt?: string
   /** 参考音频资产（可选）。仅支持声音复刻的模型（百炼 Qwen3-TTS-VC）会使用 */
@@ -467,11 +539,25 @@ export interface Subject {
 }
 
 /** 整片锁定的场景锚点图（四宫格：全景 / 主锚 / 地面 / 光线） */
+export interface SceneVisualDesign {
+  sourceFacts: string[]
+  additions: string[]
+  layout: string
+  scale: string
+  architecture: string
+  materials: string
+  landmarks: string
+  lighting: string
+  continuity: string
+  stateVariants: string
+}
+
 export interface Scene {
   id: ID
   name: string
   /** 环境锁定（中文）：地点、时间、天气、光线、材质 */
   description: string
+  visualDesign?: SceneVisualDesign
   /** 场景主锚（前台接待台 / 电梯门…），站位相对它描述 */
   mainAnchor?: string
   /** 四宫格锚点清单，分号分隔，如「大厅全景；电梯门；大理石地面；天窗」 */
@@ -498,6 +584,9 @@ export interface Scene {
 
 /** 完整项目 */
 export interface Project {
+  resourceHistories?: Record<string, ResourceHistory>
+  /** Fixed references are scoped to the consuming resource, never the source. */
+  resourcePins?: Record<string, Record<string, ResourcePin>>
   /** Asset folders, tags and favorites are saved with this project. */
   assetOrganization?: AssetOrganization
   id: ID
@@ -512,6 +601,7 @@ export interface Project {
   shots: Shot[]
   /** 整片主体（人设），配图/视频前先生成多角度设计图 */
   subjects?: Subject[]
+  props?: StoryProp[]
   /** 整片场景底板 */
   scenes?: Scene[]
   timeline: TimelineClip[]
@@ -532,6 +622,7 @@ export interface Project {
   folderPath?: string
   /** 无限画布图（节点 / 连线 / 分组） */
   canvas?: CanvasGraph
+  promptHistories?: Record<string, NodePromptHistory>
   /**
    * 剧本是否已验收。拆分镜后为 false，确认通过后才做人设/配图/视频。
    * 用户明确要求全流程时会自动视为通过。

@@ -1,3 +1,4 @@
+import { inheritRecoveryScope } from '@/services/assistant/runRecovery'
 /** 写完整剧本 / 提炼节点：长 JSON 很容易超过 2 分钟 */
 export const PLAY_LLM_TIMEOUT_MS = 480_000
 
@@ -57,6 +58,7 @@ export function controlledSignal(parent?: AbortSignal, timeoutMs = 120_000) {
     () => controller.abort(new DOMException(`请求超过 ${Math.round(timeoutMs / 1000)} 秒`, 'TimeoutError')),
     timeoutMs
   )
+  inheritRecoveryScope(parent,controller.signal)
   return {
     signal: controller.signal,
     cleanup() {

@@ -51,6 +51,7 @@ const extractable = computed(() => {
 const generatable = computed(
   () =>
     props.data.kind === 'subject' ||
+    props.data.kind === 'prop' ||
     props.data.kind === 'scene' ||
     props.data.kind === 'shot' ||
     props.data.kind === 'frames' ||
@@ -73,6 +74,7 @@ const childCount = computed(
       (n) =>
         n.parentGroupId === props.id &&
         (n.type === 'subject' ||
+          n.type === 'prop' ||
           n.type === 'scene' ||
           n.type === 'shotBoard' ||
           n.type === 'shotImage' ||
@@ -136,6 +138,8 @@ async function generateAll(ev: Event) {
     toast.success(
       props.data.kind === 'subject'
         ? '人物四视图已全部跑完'
+        : props.data.kind === 'prop'
+          ? '道具多角度图已全部跑完'
         : props.data.kind === 'scene'
           ? '场景锚点图已全部跑完'
           : props.data.kind === 'video'

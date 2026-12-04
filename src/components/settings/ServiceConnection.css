@@ -1,0 +1,85 @@
+.service-settings {
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  container-type: inline-size;
+}
+.connection-panel {
+  min-width: 0;
+  padding: 22px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-1);
+}
+.connection-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; margin-bottom: 18px; }
+.connection-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.connection-status { color: var(--color-text-3); font-size: 12px; }
+.connection-field {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 1fr);
+  gap: 6px 16px;
+  padding: 12px;
+  min-width: 0;
+  border-left: 3px solid transparent;
+  border-radius: 4px 8px 8px 4px;
+}
+.connection-field:focus-within { border-left-color: var(--color-accent); background: rgba(126, 180, 255, .07); }
+.connection-field > label { display: flex; flex-wrap: wrap; align-content: start; align-items: baseline; gap: 4px 6px; grid-row: 1 / span 2; margin: 0; padding-top: 8px; color: var(--color-text-2); font-size: 12px; }
+.connection-field > label small { color: var(--color-text-3); font-size: 10px; }
+.connection-field:focus-within > label { color: var(--color-accent); }
+.editing-indicator { flex-basis: 100%; visibility: hidden; color: var(--color-accent); font-size: 10px; }
+.connection-field:focus-within .editing-indicator { visibility: visible; }
+.url-row { display: flex; gap: 10px; min-width: 0; }
+.url-row input { flex: 1; width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-bg-0); color: var(--color-text-1); font-size: 13px; }
+.apply-button { flex-shrink: 0; min-height: 38px; padding: 8px 14px; border: 1px solid var(--color-accent); border-radius: 7px; background: var(--color-accent); color: var(--color-on-accent); font-size: 12px; font-weight: 600; }
+.apply-button:hover { background: color-mix(in srgb, var(--color-accent) 88%, white); }
+.field-hint { grid-column: 2; margin: 0; color: var(--color-text-3); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.inline-help { margin: 12px 12px 0 167px; color: var(--color-text-3); font-size: 12px; }
+.inline-help summary { cursor: pointer; width: fit-content; }
+.inline-help summary:hover { color: var(--color-text-1); }
+.inline-help p { margin: 10px 0 0; line-height: 1.7; overflow-wrap: anywhere; }
+a { color: var(--color-accent); font-size: 12px; }
+a:hover { text-decoration: underline; }
+.service-disclosure { min-width: 0; border-top: 1px solid var(--color-border); }
+.service-disclosure > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 18px 10px; border-radius: 6px; list-style: none; cursor: pointer; }
+.service-disclosure > summary::before, .workflow-entry > summary::before { content: '▸'; flex: 0 0 10px; color: var(--color-text-3); font-size: 11px; }
+.service-disclosure[open] > summary::before, .workflow-entry[open] > summary::before { content: '▾'; }
+.service-disclosure > summary:hover, .workflow-entry > summary:hover { background: var(--color-fill); }
+.disclosure-title { color: var(--color-text-2); font-size: 13px; font-weight: 500; }
+.disclosure-title small { margin-left: 6px; color: var(--color-text-3); font-size: 11px; font-weight: 400; }
+.disclosure-note { color: var(--color-text-3); font-size: 12px; }
+.disclosure-cue { margin-left: auto; color: var(--color-text-3); font-size: 11px; }
+.disclosure-cue::after { content: '展开'; }
+.service-disclosure[open] > summary .disclosure-cue::after { content: '收起'; }
+.workflow-list { min-width: 0; padding: 0 12px 12px 36px; }
+.workflow-entry { min-width: 0; border-top: 1px solid var(--color-border); }
+.workflow-entry > summary { display: flex; align-items: baseline; gap: 10px; padding: 13px 8px; border-radius: 5px; list-style: none; cursor: pointer; }
+.workflow-title { flex: 1; min-width: 0; color: var(--color-text-2); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.workflow-mode { flex-shrink: 0; color: var(--color-text-3); font-size: 11px; }
+.workflow-description { padding: 0 8px 16px 28px; color: var(--color-text-3); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.workflow-description p { margin: 0 0 6px; }
+.list-section-title { margin: 16px 8px 8px; color: var(--color-text-3); font-size: 12px; font-weight: 500; }
+.ready-list { margin: 0; padding: 0 20px 12px 36px; list-style: none; }
+.ready-list li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 20px; padding: 12px 8px; border-top: 1px solid var(--color-border); color: var(--color-text-2); font-size: 12px; overflow-wrap: anywhere; }
+.ready-list small { min-width: 0; color: var(--color-text-3); font-size: 11px; }
+@container (max-width: 700px) {
+  .connection-field { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .connection-field > label { grid-row: auto; padding-top: 0; }
+  .editing-indicator { flex-basis: auto; margin-left: auto; }
+  .field-hint { grid-column: 1; }
+  .inline-help { margin-left: 15px; }
+}
+@container (max-width: 460px) {
+  .connection-panel { padding: 16px 10px; }
+  .connection-heading { padding: 0 4px; }
+  .url-row { flex-direction: column; }
+  .url-row input { flex: none; }
+  .apply-button { align-self: flex-end; }
+  .service-disclosure > summary { gap: 8px; }
+  .disclosure-note { flex-basis: calc(100% - 26px); order: 1; padding-left: 18px; }
+  .workflow-list, .ready-list { padding-left: 10px; padding-right: 4px; }
+  .workflow-entry > summary { flex-wrap: wrap; }
+  .workflow-title { flex-basis: calc(100% - 30px); }
+  .workflow-mode { padding-left: 20px; }
+}

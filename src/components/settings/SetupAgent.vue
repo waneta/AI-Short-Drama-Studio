@@ -163,7 +163,7 @@ const statusText = computed(() => {
         <h2>接入助手</h2>
         <p>用当前语言模型帮你接入。可以说厂家 + Key，也可以把 API 文档贴进来。</p>
       </div>
-      <span class="status" :class="{ live: busy, warn: !ready }">{{ statusText }}</span>
+      <span class="status" :class="{ live: busy, warn: !ready }" :title="statusText">{{ statusText }}</span>
     </header>
 
     <div v-if="!ready" class="gate">
@@ -182,7 +182,7 @@ const statusText = computed(() => {
       </div>
 
       <details v-if="llmGroups.reduce((n, g) => n + g.models.length, 0) > 1" class="model-switch">
-        <summary>默认使用已配置的语言模型：<b>{{ llmLabel }}</b><span>需要时切换</span></summary>
+        <summary><span class="model-current">默认使用已配置的语言模型：<b>{{ llmLabel }}</b></span><span class="model-switch-hint">需要时切换</span></summary>
         <label class="llm-pick">
           <span>切换本次助手使用的模型</span>
           <select :value="`${settings.config.activeLlmId}::${settings.config.llm.model}`" @change="(e) => {
@@ -241,17 +241,22 @@ const statusText = computed(() => {
 .agent {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 0;
-  height: auto;
-  max-width: 720px;
+  width: 100%;
+  container-type: inline-size;
 }
 .head {
   display: flex;
   justify-content: space-between;
   gap: 16px;
   align-items: flex-start;
+  flex-wrap: wrap;
   margin-bottom: 16px;
 }
+.head > div { flex: 1 1 280px; min-width: 0; }
+.agent > :not(.msgs) { flex-shrink: 0; }
 .head h2 {
   margin: 0 0 4px;
   font-size: 18px;
@@ -265,6 +270,9 @@ const statusText = computed(() => {
 }
 .status {
   flex-shrink: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
   font-size: 12px;
   color: var(--color-text-3);
   padding: 4px 8px;
@@ -292,7 +300,7 @@ const statusText = computed(() => {
 }
 .ability-checklist {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 14px;
 }
@@ -325,9 +333,6 @@ const statusText = computed(() => {
   cursor: pointer;
 }
 .ability-item em { font-style: normal; font-size: 11px; }
-@media (max-width: 680px) {
-  .ability-checklist { grid-template-columns: 1fr; }
-}
 .llm-pick {
   display: flex;
   align-items: center;
@@ -344,12 +349,19 @@ const statusText = computed(() => {
   background: rgba(255, 255, 255, 0.02);
 }
 .model-switch summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   cursor: pointer;
   color: var(--color-text-3);
   font-size: 11px;
+  list-style: none;
 }
+.model-switch summary::before { content: "▸"; flex-shrink: 0; }
+.model-switch[open] summary::before { content: "▾"; }
 .model-switch summary b { color: var(--color-text-2); font-weight: 600; }
-.model-switch summary span { float: right; color: #a78bfa; }
+.model-current { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.model-switch-hint { flex-shrink: 0; color: #a78bfa; }
 .model-switch .llm-pick { margin: 10px 0 0; }
 .current-model {
   margin: 0 0 10px;
@@ -368,17 +380,22 @@ const statusText = computed(() => {
   color: var(--color-text-1);
 }
 .msgs {
-  flex: 0 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 140px;
-  max-height: min(300px, 34vh);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 12px 0 16px;
 }
 .msg {
+  min-width: 0;
   max-width: 92%;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
   padding: 10px 12px;
   border-radius: 6px;
   font-size: 13px;
@@ -428,7 +445,11 @@ const statusText = computed(() => {
   border-color: var(--color-border-strong);
 }
 .composer textarea {
+  display: block;
+  box-sizing: border-box;
   width: 100%;
+  max-width: 100%;
+  max-height: max(96px, 30dvh);
   resize: vertical;
   min-height: 96px;
   padding: 10px;
@@ -447,10 +468,13 @@ const statusText = computed(() => {
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
 }
 .hint {
+  flex: 1 1 180px;
+  min-width: 0;
   margin-right: auto;
   font-size: 11px;
   color: var(--color-text-4);
@@ -473,5 +497,16 @@ const statusText = computed(() => {
 .stop {
   border: 1px solid var(--color-border);
   color: var(--color-text-2);
+}
+@container (min-width: 960px) {
+  .ability-checklist { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container (max-width: 480px) {
+  .ability-checklist { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 420px) {
+  .head { gap: 8px; margin-bottom: 12px; }
+  .llm-pick { flex-direction: column; align-items: stretch; }
+  .llm-pick select { flex: auto; width: 100%; }
 }
 </style>

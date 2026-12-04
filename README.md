@@ -1,23 +1,31 @@
-# 剧流 Studio
+# Mesa Studio · 方寸
 
-> 本地优先、模型自由接入的开源 AI 视频创作工作台。
+<img src="public/mesa-mark.svg" width="72" height="72" alt="Mesa Studio 标识" />
 
-[![Latest Release](https://img.shields.io/github/v/release/JerrIsTheBesta/AI-Short-Drama-Studio?label=最新版&color=5865f2)](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
+> **一念成境，万象可生。**
+>
+> Create Worlds, Let Stories Emerge.
+
+本地优先、模型自由接入的 **AI 原生影视创作工作台**。英文品牌 **Mesa Studio**，中文品牌 **方寸**，仓库名 `mesa-studio`。
+
+未来面向 **AI 原生空间叙事创作平台**，探索三维世界编辑与 MR 空间创作；这是产品愿景，当前版本专注于影视创作。
+
+本项目基于 [AI-Short-Drama-Studio](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio) 发展，保留上游 MIT 许可与版权声明。
+
+[![Latest Release](https://img.shields.io/github/v/release/JerrIsTheBesta/AI-Short-Drama-Studio?label=上游版本&color=5865f2)](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
 [![Vue 3](https://img.shields.io/badge/Vue-3-42b883.svg)](https://vuejs.org/)
 [![Electron](https://img.shields.io/badge/Electron-Windows-47848f.svg)](https://www.electronjs.org/)
 
-![剧流 Studio：一键生成 AI 短剧、云算力、ComfyUI、中转站接入、视频复刻、AI 带货口播和视频剪辑](docs/images/github-hero-2026.png)
-
-剧流 Studio 把剧本、角色、场景、分镜、图片、视频、配音、音乐和最终合成放进一张可视化画布。你可以让智能体推进完整创作，也可以随时修改节点、连接素材、替换模型或只重做其中一步。
+Mesa Studio · 方寸 把剧本、角色、场景、分镜、图片、视频、配音、音乐和最终合成放进一张可视化画布。你可以让智能体推进完整创作，也可以随时修改节点、连接素材、替换模型或只重做其中一步。
 
 项目不绑定某一家 AI 服务。语言模型、视觉理解、生图、视频、配音和音乐都可以使用不同厂商、中转站、本地 ComfyUI 或自定义工作流。
 
 ## 直接下载
 
-不想配置开发环境的 Windows 用户，可以直接下载安装包：
+Mesa Studio 当前请使用源码启动。以下为上游剧流 Studio 的历史发布入口，安装包尚不包含本分支的新品牌和定制功能：
 
-### [下载最新版剧流 Studio](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
+### [下载上游剧流 Studio 安装包](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
 
 在 Release 页面下载 `Studio.Setup.*.exe`，双击安装即可，无需安装 Node.js、npm 或 FFmpeg。
 
@@ -25,7 +33,7 @@
 
 ## 一张画布完成整个创作
 
-![剧流 Studio 统一画布：智能体、剧本、人物、场景、分镜、视频与合成节点](docs/images/studio-workflow-overview.png)
+![Mesa Studio · 方寸 统一画布：智能体、剧本、人物、场景、分镜、视频与合成节点](docs/images/studio-workflow-overview.png)
 
 现在不再区分“普通创作”和“自由画布”。新建项目后会直接进入统一画布：
 
@@ -121,8 +129,8 @@ npm run web
 ### 安装
 
 ```bash
-git clone https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio.git
-cd AI-Short-Drama-Studio
+git clone https://github.com/waneta/mesa-studio.git
+cd mesa-studio
 npm install
 ```
 
@@ -193,7 +201,7 @@ src/
 
 - [贡献指南](CONTRIBUTING.md)
 - [更新日志](CHANGELOG.md)
-- [最新版本](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
+- [上游版本](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
 
 ## License
 

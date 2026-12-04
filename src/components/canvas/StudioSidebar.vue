@@ -1,88 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { useAssetsStore, useProjectStore, useToastStore } from '@/stores'
+import { useAssetsStore, useProjectStore } from '@/stores'
 import HomeIcon from '@/components/common/HomeIcon.vue'
 import StudioAssetPanel from './StudioAssetPanel.vue'
 import type { CanvasNode } from '@/types'
+import { canvasNodeLabels } from '@/services/canvas/nodeLabels'
 
 defineProps<{ selectedId: string | null }>()
 const emit = defineEmits<{
   select: [id: string]
   add: []
-  home: []
 }>()
 const project = useProjectStore()
 const assets = useAssetsStore()
-const toast = useToastStore()
-const renamingProject = ref(false)
-const savingProjectName = ref(false)
-const projectNameDraft = ref('')
-const renameProjectId = ref('')
-const projectNameInput = ref<HTMLInputElement>()
-const projectNameButton = ref<HTMLButtonElement>()
-
-async function beginProjectRename() {
-  if (!project.current || savingProjectName.value) return
-  renameProjectId.value = project.current.id
-  projectNameDraft.value = project.current.name
-  renamingProject.value = true
-  await nextTick()
-  if (!renamingProject.value || renameProjectId.value !== project.current?.id) return
-  projectNameInput.value?.focus()
-  projectNameInput.value?.select()
-}
-
-function cancelProjectRename(restoreFocus = false) {
-  renamingProject.value = false
-  renameProjectId.value = ''
-  projectNameDraft.value = ''
-  if (restoreFocus) void nextTick(() => projectNameButton.value?.focus())
-}
-
-async function commitProjectRename(restoreFocus = false) {
-  if (!renamingProject.value || savingProjectName.value) return
-  const current = project.current
-  if (!current || current.id !== renameProjectId.value) { cancelProjectRename(); return }
-  const name = projectNameDraft.value.trim()
-  if (!name) {
-    toast.warn('项目名称不能为空，已保留原名称')
-    cancelProjectRename(restoreFocus)
-    return
-  }
-  if (name === current.name) { cancelProjectRename(restoreFocus); return }
-  const oldName = current.name
-  savingProjectName.value = true
-  current.name = name
-  current.updatedAt = Date.now()
-  project.dirty = true
-  try {
-    await project.save()
-    if (renameProjectId.value === current.id) cancelProjectRename(restoreFocus)
-  } catch (error) {
-    if (current.name === name) {
-      current.name = oldName
-      if (project.current?.id === current.id) { current.updatedAt = Date.now(); project.dirty = true }
-    }
-    toast.error(`项目名称保存失败：${error instanceof Error ? error.message : String(error)}`)
-  } finally {
-    savingProjectName.value = false
-  }
-}
-
-function onProjectNameKeydown(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229 || savingProjectName.value) return
-  if (event.key === 'Enter') { event.preventDefault(); void commitProjectRename(true) }
-  if (event.key === 'Escape') { event.preventDefault(); cancelProjectRename(true) }
-}
-
-function onProjectTitleKeydown(event: KeyboardEvent) {
-  if (event.key === 'Enter' || event.key === 'F2') {
-    event.preventDefault()
-    event.stopPropagation()
-    void beginProjectRename()
-  }
-}
-const tab = ref<'nodes' | 'assets'>('nodes')
+const tab = defineModel<'nodes' | 'assets'>('activeTab', { default: 'nodes' })
 const search = ref('')
 const searchInput = ref<HTMLInputElement>()
 async function focusNodeSearch() { tab.value = 'nodes'; await nextTick(); searchInput.value?.focus(); searchInput.value?.select() }
@@ -98,12 +29,6 @@ const resources = computed(() => project.current
   ? assets.all.filter(a => !a.library && a.projectId === project.current!.id).sort((a, b) => b.createdAt - a.createdAt)
   : [])
 const query = computed(() => search.value.trim().toLocaleLowerCase())
-const labels: Record<CanvasNode['type'], string> = {
-  script: '剧本', subject: '角色', subjectProps: '角色道具', scene: '场景',
-  sceneProps: '场景道具', shotBoard: '故事看板', shotImage: '分镜图片',
-  shotFrames: '首尾帧', shotVideo: '分镜视频', audio: '声音', export: '剪辑',
-  final: '成片', groupFrame: '分组', imageGen: '图片', videoGen: '视频'
-}
 
 function outputId(node: CanvasNode): string | undefined {
   const p = project.current
@@ -113,6 +38,7 @@ function outputId(node: CanvasNode): string | undefined {
   const scene = p.scenes?.find(s => s.id === node.data.sceneId)
   const shot = p.shots.find(s => s.id === node.data.shotId)
   switch (node.type) {
+    case 'prop': return p.props?.find(item => item.id === node.data.propId)?.designSheetAssetId
     case 'subject': return subject?.designSheetAssetId
     case 'scene': return scene?.plateAssetId
     case 'sceneProps': return scene?.propSheetAssetId
@@ -127,7 +53,7 @@ function outputId(node: CanvasNode): string | undefined {
 
 function nodeIcon(node: CanvasNode): 'script' | 'image' | 'video' | 'mic' | 'canvas' {
   if (node.type === 'script') return 'script'
-  if (node.type === 'audio') return 'mic'
+  if ((node.type === 'audio' || node.type === 'audioGen')) return 'mic'
   if (['videoGen', 'shotVideo', 'final', 'export'].includes(node.type)) return 'video'
   return 'image'
 }
@@ -140,8 +66,8 @@ const groups = computed(() => {
     const frame = nodes.value.find(n => n.id === node.parentGroupId && n.type === 'groupFrame')
     const group = graph?.groups.find(g => g.nodeIds.includes(node.id))
     const id = frame?.id || group?.id || `type:${node.type}`
-    const label = frame?.data.label || group?.label || labels[node.type]
-    if (query.value && !`${node.data.label || ''} ${labels[node.type]} ${label}`.toLocaleLowerCase().includes(query.value)) continue
+    const label = frame?.data.label || group?.label || canvasNodeLabels[node.type]
+    if (query.value && !`${node.data.label || ''} ${canvasNodeLabels[node.type]} ${label}`.toLocaleLowerCase().includes(query.value)) continue
     if (!result.has(id)) result.set(id, { id, label, nodes: [] })
     result.get(id)!.nodes.push(node)
   }
@@ -168,7 +94,6 @@ watch(() => [project.current?.id, ...resources.value.map(a => a.id), ...nodes.va
 }, { immediate: true })
 
 watch(() => project.current?.id, () => {
-  cancelProjectRename()
   search.value = ''
   collapsed.value = new Set()
 })
@@ -177,11 +102,6 @@ onBeforeUnmount(() => { ++thumbRequest })
 
 <template>
   <aside id="studio-project-sidebar" class="studio-sidebar" aria-label="项目节点和资源">
-    <header class="side-head">
-      <button class="workspace-home" type="button" :disabled="savingProjectName" title="返回项目列表" aria-label="返回项目列表" @click="emit('home')"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg></button>
-      <input v-if="renamingProject" ref="projectNameInput" v-model="projectNameDraft" class="project-name-input" aria-label="项目名称" :readonly="savingProjectName" :aria-busy="savingProjectName" title="回车保存，Esc取消" autocomplete="off" @keydown.stop="onProjectNameKeydown" @blur="commitProjectRename()" />
-      <button v-else ref="projectNameButton" class="project-name" type="button" :disabled="!project.current || savingProjectName" :title="`${project.current?.name || '未命名工作区'}\n双击修改项目名称`" aria-label="项目名称，双击重命名" @dblclick.stop="beginProjectRename" @keydown="onProjectTitleKeydown">{{ project.current?.name || '未命名工作区' }}</button>
-    </header>
     <div class="side-tabs" role="tablist" aria-label="项目内容">
       <button id="studio-nodes-tab" type="button" role="tab" :aria-selected="tab === 'nodes'" aria-controls="studio-nodes-panel" :class="{ on: tab === 'nodes' }" @click="tab = 'nodes'">画布</button>
       <button id="studio-assets-tab" type="button" role="tab" :aria-selected="tab === 'assets'" aria-controls="studio-assets-panel" :class="{ on: tab === 'assets' }" @click="tab = 'assets'">资产</button>
@@ -200,9 +120,9 @@ onBeforeUnmount(() => { ++thumbRequest })
           <span class="chevron" :class="{ expanded: !collapsed.has(group.id) || query }">›</span><HomeIcon name="folder" :size="18" /><span>{{ group.label }}</span><em>{{ group.nodes.length }}</em>
         </button>
         <div v-show="!collapsed.has(group.id) || query">
-          <button v-for="node in group.nodes" :key="node.id" class="node-row" :class="{ selected: selectedId === node.id }" :data-node-id="node.id" :aria-pressed="selectedId === node.id" :title="`定位：${node.data.label || labels[node.type]}`" type="button" @click="emit('select', node.id)">
+          <button v-for="node in group.nodes" :key="node.id" class="node-row" :class="{ selected: selectedId === node.id }" :data-node-id="node.id" :aria-pressed="selectedId === node.id" :title="`定位：${node.data.label || canvasNodeLabels[node.type]}`" type="button" @click="emit('select', node.id)">
             <span class="row-thumb"><img v-if="thumbs[outputId(node) || '']" :src="thumbs[outputId(node) || '']" alt="" loading="lazy" /><HomeIcon v-else :name="nodeIcon(node)" :size="19" /></span>
-            <span class="row-text"><b>{{ node.data.label || labels[node.type] }}</b><small>{{ labels[node.type] }}</small></span>
+            <span class="row-text"><b>{{ node.data.label || canvasNodeLabels[node.type] }}</b><small>{{ canvasNodeLabels[node.type] }}</small></span>
             <span v-if="node.status === 'running' || node.status === 'failed'" class="node-status" :class="node.status" :title="node.status === 'running' ? '生成中' : '生成失败'" />
           </button>
         </div>
@@ -215,15 +135,6 @@ onBeforeUnmount(() => { ++thumbRequest })
 
 <style scoped>
 .studio-sidebar { width: 100%; height:100%; box-sizing:border-box; min-width:0; flex: 0 0 auto; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--color-border); background: var(--color-bg-1); color: var(--color-text-1); }
-.side-head { height:44px; box-sizing:border-box; padding:8px 12px; display:flex; align-items:center; gap:7px; flex-shrink:0; min-width:0; }
-.workspace-home { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; width:28px; height:28px; border:0; padding:0; border-radius:7px; background:transparent; color:var(--color-text-3); }
-.workspace-home:hover { background:var(--color-fill-hover); color:var(--color-text-1); }
-.project-name,.project-name-input { min-width:0; flex:1; height:28px; box-sizing:border-box; font:inherit; font-size:12px; font-weight:500; color:var(--color-text-2); }
-.project-name { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; border:1px solid transparent; border-radius:5px; background:transparent; padding:0 4px; text-align:left; cursor:text; }
-.project-name:hover { background:var(--color-fill); color:var(--color-text-1); }
-.project-name-input { width:0; border:1px solid var(--color-accent); border-radius:5px; background:var(--color-bg-0); padding:0 4px; outline:none; color:var(--color-text-1); }
-.project-name-input[readonly] { opacity:.65; }
-.workspace-home:disabled,.project-name:disabled { opacity:.5; cursor:default; }
 button { font: inherit; cursor: pointer; color: inherit; }
 .small-btn { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 28px; height: 28px; padding: 0; border: none; border-radius: 7px; background: transparent; color: var(--color-text-3); font-size: 21px; }
 .small-btn:hover { background: var(--color-fill-hover); color: var(--color-text-1); }

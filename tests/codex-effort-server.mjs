@@ -65,6 +65,16 @@ for(const effort of ['super',{},42,null])assert.equal((await post('/run',{...inp
 const beforeTurns=entries.filter(m=>m.method==='turn/start').length;const unsupported=await post('/run',{...input,model:'luna',effort:'ultra',prompt:'must not start'});assert((await unsupported.text()).includes('不支持该推理强度'))
 entries=(await fs.readFile(process.env.JULIU_PROTOCOL_LOG,'utf8')).trim().split('\n').map(JSON.parse);assert.equal(entries.filter(m=>m.method==='turn/start').length,beforeTurns);pass('模型不支持的档位在提交推理前被拦截')
 const textTask=await post('/run',{...input,kind:'text',model:'fixture',effort:'xhigh',prompt:'text subtask'});await textTask.text();entries=(await fs.readFile(process.env.JULIU_PROTOCOL_LOG,'utf8')).trim().split('\n').map(JSON.parse);assert.equal(entries.filter(m=>m.method==='turn/start').at(-1).params.effort,'xhigh');pass('独立文本子任务也使用所选强度')
+const imageUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jO1sAAAAASUVORK5CYII='
+const imageRun = await post('/run', { ...input, prompt: 'describe image', images: [imageUrl] })
+assert.equal(imageRun.status, 200)
+await imageRun.text()
+const imageLog = (await fs.readFile(process.env.JULIU_PROTOCOL_LOG,'utf8')).trim().split('\n').map(JSON.parse)
+assert.deepEqual(imageLog.filter(m => m.method === 'turn/start').at(-1).params.input, [
+  {type:'text', text:'describe image', text_elements:[]}, {type:'image', url:imageUrl}
+])
+assert.equal((await post('/run', {...input, images:['file:///not-a-clipboard-image']})).status,400)
+pass('粘贴图片以独立图像输入交给 Codex，拒绝外部地址')
 await fs.mkdir('/tmp/juliu-codex-effort-server',{recursive:true});await fs.writeFile('/tmp/juliu-codex-effort-server/server-validation.json',JSON.stringify({checks,realModel:false},null,2))
 console.log('Passed '+checks.length+' server checks')
 }finally{server.closeAllConnections();await new Promise(r=>server.close(r));await fs.rm(temp,{recursive:true,force:true})}

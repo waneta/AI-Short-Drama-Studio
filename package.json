@@ -1,14 +1,14 @@
 {
-  "name": "ai-cut",
+  "name": "mesa-studio",
   "private": true,
   "version": "0.1.16",
   "type": "module",
   "main": "dist-electron/main.js",
-  "description": "剧流 Studio：开源 AI短剧生成、AI短剧工作台与 AI video workflow studio",
-  "homepage": "https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio",
+  "description": "Mesa Studio：AI 原生影视创作工作台。",
+  "homepage": "https://github.com/waneta/mesa-studio",
   "repository": {
     "type": "git",
-    "url": "https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio.git"
+    "url": "https://github.com/waneta/mesa-studio.git"
   },
   "keywords": [
     "AI短剧生成",
@@ -21,23 +21,32 @@
     "image-to-video"
   ],
   "scripts": {
-    "dev": "vite",
-    "web": "vite --mode web",
+    "dev": "npm run build:agent-tools && vite",
+    "web": "npm run build:agent-tools && vite --mode web",
     "setup:web": "node scripts/prepare-ffmpeg.cjs",
     "test:web": "node scripts/test-web.mjs",
     "security:check": "node scripts/assert-source-clean.mjs",
-    "build": "node scripts/assert-source-clean.mjs && vue-tsc --noEmit && vite build && node scripts/assert-pack-clean.mjs",
-    "electron:build": "node scripts/assert-source-clean.mjs && vue-tsc --noEmit && vite build && node scripts/assert-pack-clean.mjs && node scripts/pack-electron.mjs",
-    "preview": "vite preview --host",
+    "build": "npm run build:agent-tools && node scripts/assert-source-clean.mjs && vue-tsc --noEmit && vite build && node scripts/assert-pack-clean.mjs",
+    "electron:build": "npm run build:agent-tools && node scripts/assert-source-clean.mjs && vue-tsc --noEmit && vite build && node scripts/assert-pack-clean.mjs && node scripts/pack-electron.mjs",
+    "preview": "npm run build:agent-tools && vite preview --host",
     "type-check": "vue-tsc --noEmit",
     "diagnose:storyboard": "node scripts/diagnose-storyboard-llm.mjs",
-    "build:web": "node scripts/assert-source-clean.mjs && vue-tsc --noEmit && vite build --mode web && node scripts/assert-pack-clean.mjs",
-    "preview:web": "vite preview --mode web",
-    "test:tutorial-media": "node scripts/test-tutorial-media.mjs"
+    "build:web": "npm run build:agent-tools && node scripts/assert-source-clean.mjs && vue-tsc --noEmit && vite build --mode web && node scripts/assert-pack-clean.mjs",
+    "preview:web": "npm run build:agent-tools && vite preview --mode web",
+    "test:tutorial-media": "node scripts/test-tutorial-media.mjs",
+    "build:agent-tools": "node scripts/build-agent-tools.mjs",
+    "type-check:agent": "tsc -p tsconfig.agent.json",
+    "test:agent": "npm run build:agent-tools && node tests/pi-agent-runtime.mjs && node tests/pi-agent-electron.mjs",
+    "test:agent:browser": "npm run build:agent-tools && node tests/pi-agent-browser.mjs",
+    "type-check:workspaces": "tsc -p tsconfig.workspaces.json",
+    "test:workspaces": "node tests/workspace-storage.mjs",
+    "test:workspaces:browser": "node tests/workspace-browser.mjs",
+    "test:workspaces:preview": "node tests/workspace-preview.mjs",
+    "test:chat-source:browser": "npm run build:agent-tools && node tests/chat-source-browser.mjs"
   },
   "build": {
     "appId": "com.aicuts.desktop",
-    "productName": "剧流 Studio",
+    "productName": "Mesa Studio",
     "icon": "logo.ico",
     "directories": {
       "output": "release"
@@ -48,7 +57,8 @@
       "dist-electron/**/*",
       "!**/.env",
       "!**/.env.*",
-      "!**/*.local"
+      "!**/*.local",
+      "build/tools/**/*.tool.js"
     ],
     "extraResources": [
       {
@@ -73,6 +83,8 @@
     }
   },
   "dependencies": {
+    "@earendil-works/pi-ai": "0.85.1",
+    "@earendil-works/pi-coding-agent": "0.85.1",
     "@ffmpeg/ffmpeg": "^0.12.10",
     "@ffmpeg/util": "^0.12.1",
     "@vue-flow/background": "^1.3.2",
@@ -90,9 +102,14 @@
     "@vitejs/plugin-vue": "^5.0.4",
     "electron": "^43.4.0",
     "electron-builder": "^26.15.3",
+    "https-proxy-agent": "^7.0.6",
     "typescript": "^5.4.5",
     "vite": "^5.2.11",
     "vite-plugin-electron": "^1.1.1",
-    "vue-tsc": "^2.0.19"
+    "vue-tsc": "^2.0.19",
+    "esbuild": "0.21.5"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   }
 }

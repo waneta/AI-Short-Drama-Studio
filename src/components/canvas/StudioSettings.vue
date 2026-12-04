@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useProjectStore, useSettingsStore, uniqueProfileName, endpointReady } from '@/stores'
+import {
+  useProjectStore,
+  useSettingsStore,
+  uniqueProfileName,
+  endpointReady,
+  type ServiceEndpoint
+} from '@/stores'
 import { compatibleVoice, voicesForModel } from '@/services/ai/tts'
 import EndpointForm from '@/components/settings/EndpointForm.vue'
 import AdapterFields from '@/components/settings/AdapterFields.vue'
 import ComfyQuickAdd from '@/components/settings/ComfyQuickAdd.vue'
 import ProfileLibrary from '@/components/settings/ProfileLibrary.vue'
+import PiAgentSettings from '@/components/settings/PiAgentSettings.vue'
 import CodexSettings from '@/components/settings/CodexSettings.vue'
-import type { AdapterConfig } from '@/services/ai/adapters'
 import { type VideoStillMode } from '@/types/canvas'
 import { syncH3ShotStillModes } from '@/services/canvas/videoModel'
 import {
@@ -17,18 +23,31 @@ import {
   VIDEO_PROVIDERS,
   VISION_PROVIDERS,
   applyProviderPreset,
-  findProvider,
-  matchProviderId,
-  type ProviderPreset
+  findProvider
 } from '@/services/ai/providers'
 
-defineProps<{
+const props = defineProps<{
   module: 'llm' | 'vision' | 'image' | 'tts' | 'video'
 }>()
 
+const presets = {
+  llm: LLM_PROVIDERS,
+  vision: VISION_PROVIDERS,
+  image: IMAGE_PROVIDERS,
+  tts: TTS_PROVIDERS,
+  video: VIDEO_PROVIDERS
+}
+
+const customProfileNames = {
+  llm: '自定义 LLM',
+  vision: '自定义视觉',
+  image: '自定义生图',
+  tts: '自定义配音',
+  video: '自定义视频'
+}
+
 const settings = useSettingsStore()
 const project = useProjectStore()
-const showVideoKey = ref(false)
 const apiSaving = ref(false), apiNotice = ref(''), apiError = ref('')
 watch(() => settings.config.llm, () => { apiNotice.value = ''; apiError.value = '' }, { deep: true, flush: 'sync' })
 async function applyLlm() {
@@ -42,43 +61,61 @@ async function applyLlm() {
   finally { apiSaving.value = false }
 }
 
-const llmName = computed({
-  get: () => settings.config.llms.find((p) => p.id === settings.config.activeLlmId)?.name ?? '',
-  set: (v: string) => settings.renameLlm(v)
+const library = computed(() => {
+  const config = settings.config
+  return {
+    llm: {
+      profiles: config.llms, activeId: config.activeLlmId,
+      select: settings.selectLlm, remove: settings.removeLlm, rename: settings.renameLlm
+    },
+    vision: {
+      profiles: config.visions, activeId: config.activeVisionId,
+      select: settings.selectVision, remove: settings.removeVision, rename: settings.renameVision
+    },
+    image: {
+      profiles: config.images, activeId: config.activeImageId,
+      select: settings.selectImage, remove: settings.removeImage, rename: settings.renameImage
+    },
+    tts: {
+      profiles: config.ttsProfiles, activeId: config.activeTtsId,
+      select: settings.selectTts, remove: settings.removeTts, rename: settings.renameTts
+    },
+    video: {
+      profiles: config.videos, activeId: config.activeVideoId,
+      select: settings.selectVideo, remove: settings.removeVideo, rename: settings.renameVideo
+    }
+  }[props.module]
 })
-const visionName = computed({
-  get: () => settings.config.visions.find((p) => p.id === settings.config.activeVisionId)?.name ?? '',
-  set: (v: string) => settings.renameVision(v)
+
+const activeProfileName = computed(() => library.value.profiles.find((profile) => profile.id === library.value.activeId)?.name || '')
+
+const profileRows = computed(() => library.value.profiles.map((profile) => ({
+  id: profile.id,
+  name: profile.name,
+  subtitle: ('workflowId' in profile ? profile.workflowId : profile.model) || '未选模型'
+})))
+
+const endpoint = computed(() => {
+  const config = settings.config
+  if (props.module !== 'video') return config[props.module]
+  return { ...config.video, model: config.video.workflowId, models: [] }
 })
-const imageName = computed({
-  get: () => settings.config.images.find((p) => p.id === settings.config.activeImageId)?.name ?? '',
-  set: (v: string) => settings.renameImage(v)
+
+const providerLabel = computed(() => {
+  if (endpoint.value.adapter?.type === 'comfyui-prompt') return '本地 ComfyUI'
+  if (endpoint.value.provider === 'zealman') return 'Zealman 镜像'
+  return undefined
 })
-const ttsName = computed({
-  get: () => settings.config.ttsProfiles.find((p) => p.id === settings.config.activeTtsId)?.name ?? '',
-  set: (v: string) => settings.renameTts(v)
-})
-const videoName = computed({
-  get: () => settings.config.videos.find((p) => p.id === settings.config.activeVideoId)?.name ?? '',
-  set: (v: string) => settings.renameVideo(v)
-})
-const videoUrl = computed({
-  get: () => settings.config.video.baseUrl,
-  set: (v: string) => settings.patchVideo({ baseUrl: v })
-})
-const videoWorkflow = computed({
-  get: () => settings.config.video.workflowId,
-  set: (v: string) => settings.patchVideo({ workflowId: v })
-})
-const videoCommonModels = computed(() => {
-  const profile = settings.config.video
-  const preset = findProvider(profile.provider || matchProviderId(profile.baseUrl, VIDEO_PROVIDERS), VIDEO_PROVIDERS)
-  return preset.id === 'dashscope-token-plan' ? preset.models : []
-})
-const videoKey = computed({
-  get: () => settings.config.video.apiKey,
-  set: (v: string) => settings.patchVideo({ apiKey: v })
-})
+
+const connectionPanel = ref<HTMLElement>()
+watch(() => library.value.activeId, () => {
+  const panel = connectionPanel.value
+  const scrollArea = panel?.closest('.main')
+  if (panel && scrollArea && panel.getBoundingClientRect().top < scrollArea.getBoundingClientRect().top) {
+    panel.scrollIntoView({ block: 'start' })
+  }
+}, { flush: 'post' })
+
 const ttsVoices = computed(() => voicesForModel(settings.config.tts.model))
 const ttsVoice = computed({
   get: () => compatibleVoice(settings.config.tts.model, settings.config.tts.voice),
@@ -97,456 +134,275 @@ function onVoice(v: string) {
   if (project.current) project.setSettings({ ttsVoice: v })
 }
 
-function subtitle(p: { models?: string[]; model?: string; workflowId?: string }) {
-  if (p.workflowId) return p.workflowId
-  const n = p.models?.length || 0
-  if (n) return `${n} 个模型 · ${p.model || '未选'}`
-  return p.model || '未选模型'
-}
-
-function createNamed(
-  kind: 'llm' | 'vision' | 'image' | 'tts',
-  providerId: string,
-  presets: ProviderPreset[],
-  existing: string[],
-  fallbackName: string
-) {
-  const preset = findProvider(providerId, presets)
-  const applied = applyProviderPreset({ baseUrl: '', model: '', models: [] }, preset)
+function createProfile(providerId: string) {
+  const kind = props.module
+  const preset = findProvider(providerId, presets[kind])
   const name = uniqueProfileName(
-    existing,
-    preset.id === 'custom' ? fallbackName : preset.name
+    library.value.profiles.map((profile) => profile.name),
+    preset.id === 'custom' ? customProfileNames[kind] : preset.name
   )
+  if (kind === 'video') {
+    settings.addVideo({
+      name,
+      baseUrl: preset.baseUrl,
+      apiKey: '',
+      workflowId: preset.defaultModel,
+      promptStyle: 'scene-narrative',
+      provider: preset.id,
+      stillMode: preset.id === 'autodl' || preset.id === 'apimart' ? 'identity' : 'keyframe'
+    })
+    return
+  }
   const seed = {
+    ...applyProviderPreset({ baseUrl: '', model: '', models: [] }, preset),
     name,
-    baseUrl: applied.baseUrl,
-    apiKey: '',
-    model: applied.model,
-    models: applied.models,
-    provider: applied.provider,
-    ...(kind === 'tts' ? { voice: compatibleVoice(applied.model) } : {})
+    apiKey: ''
   }
   if (kind === 'llm') settings.addLlm(seed)
   else if (kind === 'vision') settings.addVision(seed)
   else if (kind === 'image') settings.addImage(seed)
-  else settings.addTts(seed)
+  else settings.addTts({ ...seed, voice: compatibleVoice(seed.model) })
 }
 
-function createVideo(providerId: string) {
-  const preset = findProvider(providerId, VIDEO_PROVIDERS)
-  const name = uniqueProfileName(
-    settings.config.videos.map((p) => p.name),
-    preset.id === 'custom' ? '自定义视频' : preset.name
-  )
-  settings.addVideo({
-    name,
-    baseUrl: preset.baseUrl || '',
-    apiKey: '',
-    workflowId: preset.defaultModel || '',
-    promptStyle: 'scene-narrative',
-    provider: preset.id,
-    stillMode: preset.id === 'autodl' || preset.id === 'apimart' ? 'identity' : 'keyframe'
-  })
+function patchEndpoint(patch: Partial<ServiceEndpoint>) {
+  const kind = props.module
+  if (kind === 'llm') settings.patchLlm(patch)
+  else if (kind === 'vision') settings.patchVision(patch)
+  else if (kind === 'image') settings.patchImage(patch)
+  else if (kind === 'tts') patchTtsEndpoint(patch)
+  else {
+    const { model, ...connection } = patch
+    settings.patchVideo({ ...connection, ...(model !== undefined ? { workflowId: model } : {}) })
+  }
+}
+
+function addModel(name: string) {
+  if (props.module !== 'video') settings.addModel(props.module, name)
+}
+
+function removeModel(name: string) {
+  if (props.module !== 'video') settings.removeModel(props.module, name)
 }
 
 function patchVideoStillMode(mode: VideoStillMode) {
   settings.patchVideo({ stillMode: mode })
   syncH3ShotStillModes(mode)
 }
-
-function patchAdapter(
-  kind: 'llm' | 'vision' | 'image' | 'tts' | 'video',
-  patch: { adapter?: AdapterConfig; workflowId?: string }
-) {
-  if (kind === 'llm') settings.patchLlm({ adapter: patch.adapter })
-  else if (kind === 'vision') settings.patchVision({ adapter: patch.adapter })
-  else if (kind === 'image') settings.patchImage({ adapter: patch.adapter })
-  else if (kind === 'tts') settings.patchTts({ adapter: patch.adapter })
-  else settings.patchVideo({ adapter: patch.adapter, workflowId: patch.workflowId })
-}
 </script>
 
 <template>
   <div class="mods">
-    <template v-if="module === 'llm'">
-      <CodexSettings />
-      <section v-if="settings.config.assistantEngine !== 'codex'" class="llm-api-settings">
-      <div class="llm-api-actions"><button type="button" data-action="apply-api" :disabled="apiSaving" @click="applyLlm">{{ apiSaving ? '保存中…' : '保存 API 配置' }}</button><span>字段自动保存在本机，点击按钮检查是否填全。</span></div>
-      <p v-if="apiNotice" role="status" class="llm-api-notice">{{ apiNotice }}</p><p v-if="apiError" role="alert" class="llm-api-error">{{ apiError }}</p>
-      <div class="llm-api-layout"><aside class="llm-profiles">
-      <ProfileLibrary
-        title="已保存的语言模型"
-        hint="选择已有接入，或添加新的厂商接口。"
-        :profiles="settings.config.llms.map((p) => ({ id: p.id, name: p.name, subtitle: subtitle(p) }))"
-        :active-id="settings.config.activeLlmId"
-        :providers="LLM_PROVIDERS"
-        @select="settings.selectLlm"
-        @create="createNamed('llm', $event, LLM_PROVIDERS, settings.config.llms.map((p) => p.name), '自定义 LLM')"
-        @remove="settings.removeLlm(settings.config.activeLlmId)"
-      />
-      <label class="name-label">名称</label>
-      <input
-        class="name-input"
-        v-model="llmName"
-        placeholder="例如 DeepSeek 官方"
-      />
-      </aside><div class="llm-connection">
-      <EndpointForm
-        title="连接信息"
-        compact
-        :presets="LLM_PROVIDERS"
-        :base-url="settings.config.llm.baseUrl"
-        :api-key="settings.config.llm.apiKey"
-        :model="settings.config.llm.model"
-        :models="settings.config.llm.models"
-        :provider="settings.config.llm.provider"
-        @patch="settings.patchLlm($event)"
-        @add-model="settings.addModel('llm', $event)"
-        @remove-model="settings.removeModel('llm', $event)"
-      />
-      <details class="llm-advanced"><summary>高级设置 · 请求适配</summary><AdapterFields
-        kind="llm"
-        :adapter="settings.config.llm.adapter"
-        @patch="patchAdapter('llm', $event)"
-      /></details>
-      </div></div></section>
-    </template>
+    <CodexSettings v-if="module === 'llm'" />
+    <PiAgentSettings v-if="module === 'llm' && settings.config.assistantEngine !== 'codex'" />
 
-    <template v-else-if="module === 'vision'">
+    <div
+      v-if="module !== 'llm' || settings.config.assistantEngine !== 'codex'"
+      class="provider-layout"
+      :class="{ 'llm-api-settings': module === 'llm' }"
+    >
       <ProfileLibrary
-        title="已保存的视觉接入"
-        hint="它让 AI 看得懂图：自动挑出能用的参考图，并检查生成的图片视频有没有跑偏。用得多可以换更强的模型。"
-        :profiles="settings.config.visions.map((p) => ({ id: p.id, name: p.name, subtitle: subtitle(p) }))"
-        :active-id="settings.config.activeVisionId"
-        :providers="VISION_PROVIDERS"
-        @select="settings.selectVision"
-        @create="createNamed('vision', $event, VISION_PROVIDERS, settings.config.visions.map((p) => p.name), '自定义视觉')"
-        @remove="settings.removeVision(settings.config.activeVisionId)"
+        :key="module"
+        :profiles="profileRows"
+        :active-id="library.activeId"
+        :providers="presets[module]"
+        @select="library.select"
+        @create="createProfile"
+        @rename="library.rename"
+        @remove="library.remove(library.activeId)"
       />
-      <label class="name-label">名称</label>
-      <input
-        class="name-input"
-        v-model="visionName"
-        placeholder="例如 阿里云百炼视觉"
-      />
-      <EndpointForm
-        title="API 接入"
-        hint="只在看图、对画面做质检时调用，不参与写剧本。"
-        :presets="VISION_PROVIDERS"
-        :base-url="settings.config.vision.baseUrl"
-        :api-key="settings.config.vision.apiKey"
-        :model="settings.config.vision.model"
-        :models="settings.config.vision.models"
-        :provider="settings.config.vision.provider"
-        @patch="settings.patchVision($event)"
-        @add-model="settings.addModel('vision', $event)"
-        @remove-model="settings.removeModel('vision', $event)"
-      />
-      <AdapterFields
-        kind="vision"
-        :adapter="settings.config.vision.adapter"
-        @patch="patchAdapter('vision', $event)"
-      />
-    </template>
 
-    <template v-else-if="module === 'image'">
-      <ComfyQuickAdd />
-      <ProfileLibrary
-        title="已保存的生图接入"
-        hint="角色设计、场景图、故事看板。保存多套后，出图节点里可以直接切换。"
-        :profiles="settings.config.images.map((p) => ({ id: p.id, name: p.name, subtitle: subtitle(p) }))"
-        :active-id="settings.config.activeImageId"
-        :providers="IMAGE_PROVIDERS"
-        @select="settings.selectImage"
-        @create="createNamed('image', $event, IMAGE_PROVIDERS, settings.config.images.map((p) => p.name), '自定义生图')"
-        @remove="settings.removeImage(settings.config.activeImageId)"
-      />
-      <label class="name-label">名称</label>
-      <input
-        class="name-input"
-        v-model="imageName"
-        placeholder="例如 火山方舟 Seedream"
-      />
-      <EndpointForm
-        title="API 接入"
-        :hint="settings.config.image.provider === 'apimart' ? '只填接口地址和 API Key 就能出图，默认地址 https://api.aishuch.com，默认模型 gpt-image-2。' : '选好厂商，填 API Key，再把要用的模型名加进列表。出图节点里可以随时切换不同的模型。'"
-        :presets="IMAGE_PROVIDERS"
-        :base-url="settings.config.image.baseUrl"
-        :api-key="settings.config.image.apiKey"
-        :model="settings.config.image.model"
-        :models="settings.config.image.models"
-        :provider="settings.config.image.provider"
-        @patch="settings.patchImage($event)"
-        @add-model="settings.addModel('image', $event)"
-        @remove-model="settings.removeModel('image', $event)"
-      />
-      <AdapterFields
-        v-if="settings.config.image.provider !== 'apimart'"
-        kind="image"
-        :adapter="settings.config.image.adapter"
-        :base-url="settings.config.image.baseUrl"
-        :api-key="settings.config.image.apiKey"
-        @patch="patchAdapter('image', $event)"
-      />
-    </template>
+      <div ref="connectionPanel" class="connection">
+        <EndpointForm
+          :key="`${module}:${library.activeId}`"
+          :presets="presets[module]"
+          :profile-name="activeProfileName"
+          :base-url="endpoint.baseUrl"
+          :api-key="endpoint.apiKey"
+          :model="endpoint.model"
+          :models="endpoint.models"
+          :provider="endpoint.provider"
+          :provider-label="providerLabel"
+          :workflow="module === 'video'"
+          @patch="patchEndpoint"
+          @add-model="addModel"
+          @remove-model="removeModel"
+        >
+          <div v-if="module === 'tts'" class="voice-field">
+            <label :for="`voice-${library.activeId}`">默认音色<span class="voice-editing" aria-hidden="true">正在编辑</span></label>
+            <select :id="`voice-${library.activeId}`" v-model="ttsVoice">
+              <option v-for="voice in ttsVoices" :key="voice.id" :value="voice.id">{{ voice.label }}</option>
+            </select>
+          </div>
+        </EndpointForm>
 
-    <template v-else-if="module === 'tts'">
-      <ProfileLibrary
-        title="已保存的配音接入"
-        hint="后期独立加的人声。下面选的音色是全片默认；某个角色想要别的声音，去画布的角色卡上单独设置。"
-        :profiles="settings.config.ttsProfiles.map((p) => ({ id: p.id, name: p.name, subtitle: subtitle(p) }))"
-        :active-id="settings.config.activeTtsId"
-        :providers="TTS_PROVIDERS"
-        @select="settings.selectTts"
-        @create="createNamed('tts', $event, TTS_PROVIDERS, settings.config.ttsProfiles.map((p) => p.name), '自定义配音')"
-        @remove="settings.removeTts(settings.config.activeTtsId)"
-      />
-      <label class="name-label">名称</label>
-      <input
-        class="name-input"
-        v-model="ttsName"
-        placeholder="例如 阿里云百炼 TTS"
-      />
-      <EndpointForm
-        title="API 接入"
-        hint="后期独立加人声的接口。选好音色后，字幕页和口播节点都能直接生成。"
-        :presets="TTS_PROVIDERS"
-        :base-url="settings.config.tts.baseUrl"
-        :api-key="settings.config.tts.apiKey"
-        :model="settings.config.tts.model"
-        :models="settings.config.tts.models"
-        :provider="settings.config.tts.provider"
-        @patch="patchTtsEndpoint"
-        @add-model="settings.addModel('tts', $event)"
-        @remove-model="settings.removeModel('tts', $event)"
-      >
-        <label class="extra-label">音色</label>
-        <select v-model="ttsVoice">
-          <option v-for="v in ttsVoices" :key="v.id" :value="v.id">{{ v.label }}</option>
-        </select>
-      </EndpointForm>
-      <AdapterFields
-        kind="tts"
-        :adapter="settings.config.tts.adapter"
-        @patch="patchAdapter('tts', $event)"
-      />
-    </template>
-
-    <template v-else-if="module === 'video'">
-      <ComfyQuickAdd />
-      <ProfileLibrary
-        title="已保存的视频接入"
-        hint="图生视频工作流。多套令牌或工作流可以分开保存，出视频时选用。"
-        :profiles="settings.config.videos.map((p) => ({ id: p.id, name: p.name, subtitle: subtitle(p) }))"
-        :active-id="settings.config.activeVideoId"
-        :providers="VIDEO_PROVIDERS"
-        @select="settings.selectVideo"
-        @create="createVideo"
-        @remove="settings.removeVideo(settings.config.activeVideoId)"
-      />
-      <label class="name-label">名称</label>
-      <input
-        class="name-input"
-        v-model="videoName"
-        placeholder="例如 AutoDL H3"
-      />
-      <section class="video">
-        <h3>一键出片设置</h3>
-        <p class="hint">
-          这张对应关系参考视频模型自动处理好：用哪个模型、用几张参考图、最长能生成几秒、提示词按什么格式写，都不用你操心。
-          普通情况只要填下面的接口地址、凭证和模型（或工作流）名称。
-        </p>
-        <details class="rule-details">
-          <summary>自定义出片规则（高级）</summary>
-          <p class="hint">只有云平台的文档明确要求特殊处理时才需要改。出问题先跳过这节，保持默认即可。</p>
-        <label>参考图方式</label>
-        <div class="style-cards">
-          <button
-            type="button"
-            :class="{ on: (settings.config.video.stillMode || 'identity') === 'identity' }"
-            @click="patchVideoStillMode('identity')"
-          >
-            <strong>人设 + 场景</strong>
-            <span>H3 推荐。出视频只传角色设计图和场景图，不经过分镜关键帧或故事看板，减少多人物。</span>
+        <div v-if="module === 'llm'" class="llm-api-actions">
+          <button type="button" data-action="apply-api" :disabled="apiSaving" @click="applyLlm">
+            {{ apiSaving ? '保存中…' : '保存 API 配置' }}
           </button>
-          <button
-            type="button"
-            :class="{ on: settings.config.video.stillMode === 'keyframe' }"
-            @click="patchVideoStillMode('keyframe')"
-          >
-            <strong>人设 + 场景 + 关键帧</strong>
-            <span>万相及其他模型。画布会铺「分镜关键帧」，出视频前先出四宫格。</span>
-          </button>
-          <button
-            type="button"
-            :class="{ on: settings.config.video.stillMode === 'storyboard' }"
-            @click="patchVideoStillMode('storyboard')"
-          >
-            <strong>人设 + 场景 + 故事看板</strong>
-            <span>短剧可选。画布铺看板，出视频带上六格动作计划。</span>
-          </button>
+          <p v-if="apiNotice" role="status" class="llm-api-notice">{{ apiNotice }}</p>
+          <p v-if="apiError" role="alert" class="llm-api-error">{{ apiError }}</p>
         </div>
-        <label>提示词写法</label>
-        <div class="style-cards">
-          <button
-            type="button"
-            :class="{ on: (settings.config.video.promptStyle || 'scene-narrative') === 'scene-narrative' }"
-            @click="settings.patchVideo({ promptStyle: 'scene-narrative' })"
-          >
-            <strong>场景叙事</strong>
-            <span>选 H3 时按 Ref2VA 六段出片：人设/场景/看板不是首帧。[Shot 1] 不加时间戳。台词只进 &lt;d&gt; 标签。选万相不套这套格式。</span>
-          </button>
-          <button
-            type="button"
-            :class="{ on: settings.config.video.promptStyle === 'formatted' }"
-            @click="settings.patchVideo({ promptStyle: 'formatted' })"
-          >
-            <strong>格式化</strong>
-            <span>人物图 + 空镜底板直接出视频。按 Aesthetic / SHOT / Visual Prompt 结构组装。</span>
-          </button>
-        </div>
+
+        <details v-if="module === 'llm'" class="llm-advanced">
+          <summary>高级设置 · 请求适配</summary>
+          <AdapterFields kind="llm" :adapter="endpoint.adapter" @patch="patchEndpoint" />
         </details>
-        <h3 class="api-title">中转站 / 云端工作流 API</h3>
-        <p class="hint">大厂官方接口和 API Router、中转站都填写在这里；本机 ComfyUI 请使用页面顶部的“本地 ComfyUI”。</p>
-        <p v-if="settings.config.video.provider === 'apimart'" class="hint">
-          只填接口地址和 API Key。默认 https://api.aishuch.com，模型默认 grok-imagine-1.5-video-ext。
-        </p>
-        <label>Base URL（接口地址）</label>
-        <input
-          v-model="videoUrl"
-          :placeholder="settings.config.video.provider === 'apimart' ? 'https://api.aishuch.com' : 'https://autodl.art'"
-        />
-        <label>{{ settings.config.video.provider === 'apimart' ? '模型名' : '模型名 / 工作流 ID' }}</label>
-        <input
-          v-model="videoWorkflow"
-          :placeholder="settings.config.video.provider === 'apimart' ? 'grok-imagine-1.5-video-ext' : 'minimax_h3_lightx2v_v5_15s'"
-        />
-        <div v-if="videoCommonModels.length" class="video-common-models" role="group" aria-label="常用视频模型">
-          <span>常用模型，点击使用</span>
-          <button v-for="name in videoCommonModels" :key="name" type="button"
-            :class="{ on: videoWorkflow === name }" :aria-pressed="videoWorkflow === name"
-            @click="videoWorkflow = name">{{ name }}</button>
-        </div>
-        <label>API Key / Token</label>
-        <div class="secret">
-          <input
-            :key="settings.config.activeVideoId"
-            :type="showVideoKey ? 'text' : 'password'"
-            autocomplete="off"
-            v-model="videoKey"
-            placeholder="只填这一家供应商的 API Key 或 Token"
-          />
-          <button type="button" class="eye" @click="showVideoKey = !showVideoKey">
-            {{ showVideoKey ? '隐藏' : '显示' }}
-          </button>
-        </div>
         <AdapterFields
-          v-if="settings.config.video.provider !== 'apimart'"
-          kind="video"
-          :adapter="settings.config.video.adapter"
-          :base-url="settings.config.video.baseUrl"
-          :api-key="settings.config.video.apiKey"
-          @patch="patchAdapter('video', $event)"
+          v-else-if="!(['image', 'video'].includes(module) && endpoint.provider === 'apimart')"
+          :key="`adapter:${module}:${library.activeId}`"
+          :kind="module"
+          :adapter="endpoint.adapter"
+          :base-url="endpoint.baseUrl"
+          :api-key="endpoint.apiKey"
+          @patch="patchEndpoint"
         />
-      </section>
-    </template>
+
+        <details v-if="module === 'video'" class="rule-details">
+          <summary>自定义出片规则</summary>
+          <label>参考图方式</label>
+          <div class="style-cards">
+            <button
+              type="button"
+              :class="{ on: (settings.config.video.stillMode || 'identity') === 'identity' }"
+              @click="patchVideoStillMode('identity')"
+            >
+              <strong>人设 + 场景</strong>
+              <span>H3 推荐。出视频只传角色设计图和场景图，不经过分镜关键帧或故事看板，减少多人物。</span>
+            </button>
+            <button
+              type="button"
+              :class="{ on: settings.config.video.stillMode === 'keyframe' }"
+              @click="patchVideoStillMode('keyframe')"
+            >
+              <strong>人设 + 场景 + 关键帧</strong>
+              <span>万相及其他模型。画布会铺「分镜关键帧」，出视频前先出四宫格。</span>
+            </button>
+            <button
+              type="button"
+              :class="{ on: settings.config.video.stillMode === 'storyboard' }"
+              @click="patchVideoStillMode('storyboard')"
+            >
+              <strong>人设 + 场景 + 故事看板</strong>
+              <span>短剧可选。画布铺看板，出视频带上六格动作计划。</span>
+            </button>
+          </div>
+          <label>提示词写法</label>
+          <div class="style-cards">
+            <button
+              type="button"
+              :class="{ on: (settings.config.video.promptStyle || 'scene-narrative') === 'scene-narrative' }"
+              @click="settings.patchVideo({ promptStyle: 'scene-narrative' })"
+            >
+              <strong>场景叙事</strong>
+              <span>H3 使用 Toonflow 格式：人物、场景和看板参考用六字段，文生与首尾帧用三字段。[Shot 1] 不加时间戳。台词只进 &lt;d&gt; 标签。选万相不套这套格式。</span>
+            </button>
+            <button
+              type="button"
+              :class="{ on: settings.config.video.promptStyle === 'formatted' }"
+              @click="settings.patchVideo({ promptStyle: 'formatted' })"
+            >
+              <strong>格式化</strong>
+              <span>人物图 + 空镜底板直接出视频。按 Aesthetic / SHOT / Visual Prompt 结构组装。</span>
+            </button>
+          </div>
+        </details>
+
+        <details v-if="module === 'image' || module === 'video'" class="rule-details">
+          <summary>接入本地 ComfyUI</summary>
+          <ComfyQuickAdd />
+        </details>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.llm-api-settings{display:grid;gap:10px;padding:18px;border:1px solid var(--color-border);border-radius:12px;min-width:0}
-.llm-advanced{padding-top:12px;border-top:1px solid var(--color-border)}.llm-advanced summary{font-size:12px;color:var(--color-text-3);cursor:pointer}.llm-advanced[open]>summary{margin-bottom:12px}
-.llm-api-layout{display:grid;grid-template-columns:230px minmax(0,1fr);gap:24px}.llm-profiles{display:grid;align-content:start;gap:10px;min-width:0}.llm-connection{display:grid;align-content:start;gap:12px;min-width:0}.llm-api-actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--color-border)}.llm-profiles .name-input{box-sizing:border-box;width:100%}.llm-api-actions button{background:var(--color-accent);color:var(--color-on-accent);padding:9px 14px;border-radius:7px;font-size:12px}.llm-api-actions span{font-size:11px;color:var(--color-text-4)}.llm-api-notice,.llm-api-error{margin:0;font-size:12px;line-height:1.6}.llm-api-error{color:var(--color-error)}.llm-api-notice{color:var(--color-text-3)}
-@media(max-width:1050px){.llm-api-layout{grid-template-columns:1fr;gap:18px}}
-
 .mods {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  container-type: inline-size;
 }
-.video {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-width: 640px;
-}
-.video h3 {
-  margin: 0 0 2px;
-  font-size: 15px;
-  font-weight: 650;
-}
-.video-common-models { display:flex; flex-wrap:wrap; gap:6px; margin:4px 0 8px; }
-.video-common-models > span { width:100%; font-size:11px; color:var(--color-text-4); }
-.video-common-models button { max-width:100%; padding:5px 9px; border:1px solid var(--color-border); border-radius:5px; background:var(--color-bg-2); color:var(--color-text-2); font-size:12px; overflow-wrap:anywhere; }
-.video-common-models button:hover, .video-common-models button.on { border-color:var(--color-accent); color:var(--color-text-1); background:var(--color-fill); }
-.api-title { margin-top: 14px !important; }
-.rule-details { margin: 10px 0 4px; padding: 10px 12px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-bg-1); }
-.rule-details summary { cursor: pointer; color: var(--color-text-2); font-size: 12px; font-weight: 600; }
-.rule-details[open] summary { margin-bottom: 8px; color: var(--color-text-1); }
-.hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--color-text-4);
-  line-height: 1.5;
-}
-label,
-.extra-label,
-.name-label {
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--color-text-4);
-}
-input,
-select {
-  width: 100%;
-  background: var(--color-bg-2);
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  color: var(--color-text-1);
-  padding: 8px 10px;
-  font: inherit;
-  font-size: 13px;
-  -webkit-app-region: no-drag;
-  app-region: no-drag;
-}
-.secret {
-  display: flex;
-  gap: 6px;
-  max-width: 640px;
-}
-.secret input {
-  flex: 1;
+.provider-layout {
+  display: grid;
+  grid-template-columns: clamp(192px, 24%, 250px) minmax(0, 1fr);
+  align-items: start;
+  gap: 22px;
   min-width: 0;
 }
-.eye {
-  flex-shrink: 0;
+.provider-layout > .lib {
+  position: sticky;
+  top: 0;
+  background: var(--color-bg-0);
+}
+.connection {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.connection > .adapter {
+  max-width: none;
+  margin-top: 0;
+}
+.voice-field { display: grid; grid-template-columns: 118px minmax(0, 1fr); align-items: start; gap: 6px 16px; padding: 10px 12px; border-left: 3px solid transparent; border-radius: 4px 8px 8px 4px; }
+.voice-field label { display: grid; gap: 4px; padding-top: 8px; color: var(--color-text-2); font-size: 12px; font-weight: 500; }
+.voice-editing { visibility: hidden; color: var(--color-accent); font-size: 10px; font-weight: 400; }
+.voice-field:focus-within { border-left-color: var(--color-accent); background: rgba(126, 180, 255, .07); }
+.voice-field:focus-within label { color: var(--color-accent); }
+.voice-field:focus-within .voice-editing { visibility: visible; }
+.voice-field select { width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-bg-0); color: var(--color-text-1); font-size: 13px; }
+.llm-api-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+}
+.llm-api-actions button {
+  padding: 9px 14px;
+  border-radius: 7px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+.llm-api-notice,
+.llm-api-error {
   margin: 0;
-  padding: 0 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.llm-api-notice { color: var(--color-text-3); }
+.llm-api-error { color: var(--color-error); }
+.llm-advanced,
+.rule-details {
+  padding: 10px 12px;
   border: 1px solid var(--color-border);
-  border-radius: 4px;
-  background: var(--color-bg-3);
+  border-radius: 8px;
+  background: var(--color-bg-1);
+}
+.llm-advanced summary,
+.rule-details summary {
+  cursor: pointer;
   color: var(--color-text-2);
   font-size: 12px;
-  white-space: nowrap;
+  font-weight: 600;
 }
-.eye:hover {
-  color: var(--color-text-1);
+.llm-advanced[open] > summary,
+.rule-details[open] > summary {
+  margin-bottom: 10px;
 }
-.name-input {
-  max-width: 640px;
+.rule-details label {
+  color: var(--color-text-3);
+  font-size: 12px;
 }
 .style-cards {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 8px;
-  margin: 4px 0 10px;
+  margin: 5px 0 12px;
 }
 .style-cards button {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  display: grid;
   gap: 4px;
-  margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--color-border);
   border-radius: 6px;
@@ -557,14 +413,20 @@ select {
 .style-cards button.on {
   border-color: var(--color-accent);
   color: var(--color-text-1);
-  background: var(--color-fill);
+  background: var(--grad-primary-soft);
 }
-.style-cards strong {
-  font-size: 13px;
-}
+.style-cards strong { font-size: 13px; }
 .style-cards span {
+  color: var(--color-text-3);
   font-size: 12px;
   line-height: 1.5;
-  color: var(--color-text-4);
+}
+@container (max-width: 880px) {
+  .voice-field { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .voice-field label { display: flex; justify-content: space-between; align-items: center; padding-top: 0; }
+}
+@container (max-width: 649px) {
+  .provider-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .provider-layout > .lib { position: static; }
 }
 </style>

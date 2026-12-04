@@ -185,7 +185,9 @@ const MEDIUM_STOP = new Set([
   '风波',
   '风声',
   '风头',
-  '风凉'
+  '风凉',
+  '暴风', '狂风', '寒风', '冷风', '暖风', '大风', '微风', '山风', '海风',
+  '北风', '南风', '东风', '西风', '阵风', '强风', '疾风'
 ])
 
 const OPEN_MEDIUM_CUE =
@@ -215,7 +217,7 @@ export function extractUserMediumPhrase(...texts: Array<string | undefined>): st
   }
   for (const m of blob.matchAll(/([\u4e00-\u9fffA-Za-z]{2,8}风)/g)) {
     const w = m[1]
-    if (w && !MEDIUM_STOP.has(w)) open.push(w)
+    if (w && ![...MEDIUM_STOP].some(stop => w.endsWith(stop))) open.push(w)
   }
   open.sort((a, b) => b.length - a.length)
   if (open[0]) return open[0]

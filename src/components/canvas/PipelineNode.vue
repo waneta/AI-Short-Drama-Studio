@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import ResourceHistoryControl from './ResourceHistoryControl.vue'
+import PromptHistoryControl from './PromptHistoryControl.vue'
+import { nodePromptEditor } from '@/services/canvas/nodePromptEditing'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { useAssetsStore, useLibraryStore, useProjectStore, useSettingsStore, useToastStore } from '@/stores'
-import { runCanvasNode, optimizeShotVideoPrompt, regenerateShotFrame, grabVideoLastFrameNode } from '@/services/canvas/runner'
+import { runCanvasNode, optimizeScenePlatePrompt, optimizeAssetSheetPrompt, optimizeShotVideoPrompt, regenerateShotFrame, grabVideoLastFrameNode } from '@/services/canvas/runner'
 import { isNodeRunning, nodeJobStartedAt, canCancelNodeJob, cancelNodeJob, isNodeCancelling } from '@/services/canvas/jobs'
 import { needsPlayReview } from '@/services/canvas/playGate'
 import { cssAspectRatio } from '@/services/canvas/layout'
@@ -59,6 +62,7 @@ const props = defineProps<{
   selected?: boolean
   data: {
     subjectId?: string
+    propId?: string
     sceneId?: string
     shotId?: string
     label?: string
@@ -102,6 +106,7 @@ const subject = computed(() =>
     ? (project.current?.subjects ?? []).find((s) => s.id === props.data.subjectId)
     : undefined
 )
+const storyProp = computed(() => project.current?.props?.find(item => item.id === props.data.propId))
 const scene = computed(() =>
   props.data.sceneId
     ? (project.current?.scenes ?? []).find((s) => s.id === props.data.sceneId)
@@ -232,6 +237,7 @@ const durationLabel = computed(() => {
 const title = computed(() => {
   if (type.value === 'script') return project.current?.script?.topic || project.current?.name || '文案'
   if (subject.value) return subject.value.name
+  if (storyProp.value) return storyProp.value.name
   if (scene.value) return scene.value.name
   if (shot.value) return `${shot.value.index + 1}. ${shot.value.title}`
   if (type.value === 'export') return '合成视频'
@@ -240,7 +246,9 @@ const title = computed(() => {
 })
 
 const kindLabel = computed(() => {
+  if (type.value === 'subjectProps') return '随身物品'
   if (type.value === 'subject') return '四视图'
+  if (type.value === 'prop') return '道具'
   if (type.value === 'sceneProps') return '关键道具'
   if (type.value === 'scene') return '锚点图'
   if (type.value === 'shotBoard') return '看板'
@@ -257,7 +265,9 @@ const assetId = computed(() => {
   const p = project.current
   if (!p) return undefined
   if (type.value === 'final') return p.finalVideoAssetId
+  if (type.value === 'subjectProps') return subject.value?.propSheetAssetId
   if (type.value === 'subject') return subject.value?.designSheetAssetId
+  if (type.value === 'prop') return storyProp.value?.designSheetAssetId
   if (type.value === 'sceneProps') return scene.value?.propSheetAssetId
   if (type.value === 'scene') return scene.value?.plateAssetId
   if (!shot.value) return undefined
@@ -271,7 +281,7 @@ const assetId = computed(() => {
 })
 
 const mediaAspect = computed(() => {
-  if (type.value === 'subject' || type.value === 'sceneProps' || type.value === 'scene') {
+  if (type.value === 'subject' || type.value === 'prop' || type.value === 'sceneProps' || type.value === 'scene') {
     return cssAspectRatio('16:9')
   }
   if (type.value === 'audio' || type.value === 'export') return '16 / 10'
@@ -289,6 +299,7 @@ const hasAsset = computed(() =>
 const gateBlocked = computed(
   () =>
     type.value !== 'script' &&
+    type.value !== 'prop' &&
     type.value !== 'export' &&
     type.value !== 'final' &&
     needsPlayReview(project.current)
@@ -301,6 +312,8 @@ const isImageNode = computed(
     type.value === 'shotImage' ||
     type.value === 'shotBoard' ||
     type.value === 'subject' ||
+    type.value === 'subjectProps' ||
+    type.value === 'prop' ||
     type.value === 'sceneProps' ||
     type.value === 'scene'
 )
@@ -355,6 +368,8 @@ const showPrompt = computed(
     type.value === 'shotFrames' ||
     type.value === 'shotVideo' ||
     type.value === 'subject' ||
+    type.value === 'subjectProps' ||
+    type.value === 'prop' ||
     type.value === 'sceneProps' ||
     type.value === 'scene' ||
     type.value === 'audio'
@@ -377,13 +392,19 @@ async function loadFrames() {
 
 const extraRefIds = computed({
   get(): ID[] {
+    if (type.value === 'subjectProps') return subject.value?.propReferenceAssetIds ?? []
     if (type.value === 'subject') return subject.value?.referenceAssetIds ?? []
+    if (type.value === 'prop') return storyProp.value?.referenceAssetIds ?? []
     if (type.value === 'sceneProps') return scene.value?.propReferenceAssetIds ?? []
     if (type.value === 'scene') return scene.value?.referenceAssetIds ?? []
     return []
   },
   set(ids: ID[]) {
-    if (type.value === 'subject' && subject.value) {
+    if (type.value === 'subjectProps' && subject.value) {
+      project.updateSubject(subject.value.id, { propReferenceAssetIds: ids })
+    } else if (type.value === 'prop' && storyProp.value) {
+      project.updateProp(storyProp.value.id, { referenceAssetIds: ids })
+    } else if (type.value === 'subject' && subject.value) {
       project.updateSubject(subject.value.id, { referenceAssetIds: ids })
     } else if (type.value === 'sceneProps' && scene.value) {
       project.updateScene(scene.value.id, { propReferenceAssetIds: ids })
@@ -393,33 +414,14 @@ const extraRefIds = computed({
   }
 })
 
+const promptEditor = computed(() => project.current && nodeMeta.value ? nodePromptEditor(project.current, nodeMeta.value) : undefined)
 const promptValue = computed({
-  get() {
-    const p = project.current
-    if (!p) return ''
-    if (type.value === 'subject' && subject.value) return subject.value.sheetPrompt ?? ''
-    if (type.value === 'sceneProps' && scene.value) return scene.value.propSheetPrompt ?? ''
-    if (type.value === 'scene' && scene.value) return scene.value.platePrompt ?? ''
-    if (type.value === 'shotBoard' && shot.value) return shot.value.boardPrompt ?? ''
-    if (type.value === 'shotImage' && shot.value) return shot.value.imagePrompt ?? ''
-    if (type.value === 'shotVideo' && shot.value) return shot.value.compiledVideoPrompt ?? ''
-    if (type.value === 'audio') return shot.value?.voiceover || ''
-    return ''
-  },
-  set(v: string) {
-    if (type.value === 'subject' && subject.value) project.updateSubject(subject.value.id, { sheetPrompt: v })
-    else if (type.value === 'sceneProps' && scene.value) {
-      project.updateScene(scene.value.id, { propSheetPrompt: v })
-    }
-    else if (type.value === 'scene' && scene.value) project.updateScene(scene.value.id, { platePrompt: v })
-    else if (type.value === 'shotBoard' && shot.value) project.updateShot(shot.value.id, { boardPrompt: v })
-    else if (type.value === 'shotImage' && shot.value) project.updateShot(shot.value.id, { imagePrompt: v })
-    else if (type.value === 'shotVideo' && shot.value) project.setShotVideoPrompt(shot.value.id, v)
-    else if (type.value === 'audio' && shot.value) project.updateShot(shot.value.id, { voiceover: v })
-  }
+  get: () => promptEditor.value?.text ?? '',
+  set: (value: string) => promptEditor.value?.write(value)
 })
 
 const promptHint = computed(() => {
+  if (type.value === 'prop') return '留空按道具描述生成正面、侧面、背面和细节图。'
   if (type.value === 'audio') return '改口播后重新合成配音'
   if (type.value === 'shotVideo') return '这里完全由你编辑。清空后不会回填；可自己填写，或主动点“优化提示词 / 按分镜重铺”。'
   return '这里就是实际发出去的全文。改完原样发送，不会再背后加词。'
@@ -442,7 +444,9 @@ const metaLine = computed(() => {
 const genLabel = computed(() => {
   if (gateBlocked.value) return '先验收剧本'
   const again = hasAsset.value
+  if (type.value === 'subjectProps') return again ? '重新生成' : '生成随身物品图'
   if (type.value === 'subject') return again ? '重新生成' : '生成四视图'
+  if (type.value === 'prop') return again ? '重新生成' : '生成道具多角度图'
   if (type.value === 'sceneProps') return again ? '重新生成' : '生成关键道具图'
   if (type.value === 'scene') return again ? '重新生成' : '生成锚点图'
   if (type.value === 'shotBoard') return again ? '重新生成' : '生成看板'
@@ -479,6 +483,7 @@ watch(
     () => type.value,
     () => shot.value?.id,
     () => subject.value?.id,
+    () => storyProp.value?.id,
     () => scene.value?.id
   ],
   ([on]) => {
@@ -494,6 +499,9 @@ watch(
     if (t === 'subject' && subject.value) {
       const patch = fillEmptyGeneratePrompt('subject', p, subject.value)
       if (patch) project.updateSubject(subject.value.id, patch)
+    } else if (t === 'prop' && storyProp.value) {
+      const patch = fillEmptyGeneratePrompt('prop', p, storyProp.value)
+      if (patch) project.updateProp(storyProp.value.id, patch)
     } else if (t === 'scene' && scene.value) {
       const patch = fillEmptyGeneratePrompt('scene', p, scene.value)
       if (patch) project.updateScene(scene.value.id, patch)
@@ -619,11 +627,19 @@ defineExpose({ loadMedia })
 
 async function optimizePrompt(ev?: Event) {
   ev?.stopPropagation()
-  if (type.value !== 'shotVideo' || !shot.value || optimizingPrompt.value || generating.value) return
+  if (!['shotVideo','subject','prop','scene'].includes(type.value) || optimizingPrompt.value || generating.value) return
   optimizingPrompt.value = true
   try {
-    await optimizeShotVideoPrompt(shot.value)
-    toast.success('已按 H3 格式优化提示词')
+    if (type.value === 'scene') {
+      await optimizeScenePlatePrompt(props.id)
+      toast.success('已优化场景空间设计并保存提示词版本')
+    } else if (type.value === 'subject' || type.value === 'prop') {
+      await optimizeAssetSheetPrompt(props.id)
+      toast.success('已优化资产设计并保存提示词版本')
+    } else if (shot.value) {
+      await optimizeShotVideoPrompt(shot.value)
+      toast.success('已按 H3 格式优化提示词')
+    }
   } catch (e: any) {
     toast.error(friendlyAiError(e) || '优化失败')
   } finally {
@@ -1202,9 +1218,21 @@ const cropStyle = computed(() => ({
       <span v-if="isVideoNode && durationLabel" class="len">{{ durationLabel }}</span>
     </div>
 
+    <ResourceHistoryControl :node-id="props.id" />
     <transition name="float-down">
       <div v-if="selected && panelOpen && showPrompt && !cropOn && !trimOn" class="prompt nodrag nowheel" @pointerdown.stop @mousedown.stop @click.stop>
-      <div v-if="type === 'shotVideo'" class="prompt-tools">
+      <template v-if="type === 'prop' && storyProp">
+        <label>道具名称
+          <input class="prop-name-input" :value="storyProp.name" :disabled="generating"
+            @change="project.updateProp(storyProp.id, { name: ($event.target as HTMLInputElement).value.trim() || storyProp.name })" />
+        </label>
+        <label>道具描述
+          <textarea rows="2" :value="storyProp.description" :disabled="generating"
+            placeholder="形状、材质、颜色与辨识点"
+            @input="project.updateProp(storyProp.id, { description: ($event.target as HTMLTextAreaElement).value })" />
+        </label>
+      </template>
+      <div v-if="['shotVideo','subject','prop','scene'].includes(type)" class="prompt-tools">
         <button
           type="button"
           class="opt"
@@ -1213,7 +1241,19 @@ const cropStyle = computed(() => ({
         >
           {{ optimizingPrompt ? '优化中…' : '优化提示词' }}
         </button>
+        <PromptHistoryControl v-if="['subject','prop','scene'].includes(type)" :node-id="props.id" :disabled="optimizingPrompt || generating" />
       </div>
+      <details v-if="(subject || storyProp || (type === 'scene' ? scene : undefined))?.visualDesign" class="asset-design-notes">
+        <summary>提炼时的原文依据与美术补全</summary>
+        <p>原文依据：{{ (subject || storyProp || (type === 'scene' ? scene : undefined))?.visualDesign?.sourceFacts.join('；') }}</p>
+        <p>美术补全：{{ (subject || storyProp || (type === 'scene' ? scene : undefined))?.visualDesign?.additions.join('；') || '无额外补全' }}</p>
+      </details>
+      <details v-if="shot?.sourceKey" class="asset-design-notes">
+        <summary>全片分镜规划 · {{ shot.storyboardValidation === 'verified' ? '提炼时校验通过' : '待全片校验' }}</summary>
+        <p>原文依据：{{ shot.sourceExcerpt }}</p>
+        <p>切镜理由：{{ shot.cutReason }}</p>
+        <p>起止衔接：{{ shot.continuity }}</p>
+      </details>
       <div v-if="type === 'subject' && subject" class="voice-sec">
         <div class="voice-sec-head">
           <span class="voice-sec-title">角色语音</span>
@@ -1314,7 +1354,7 @@ const cropStyle = computed(() => ({
         :mode="type === 'shotBoard' ? 'board' : 'image'"
       />
       <ShotRefStrip
-        v-else-if="type === 'subject' || type === 'sceneProps' || type === 'scene'"
+        v-else-if="type === 'subject' || type === 'prop' || type === 'sceneProps' || type === 'scene'"
         v-model:extra-ids="extraRefIds"
       />
       <AudioReferenceControl v-if="type === 'shotVideo' && isH3Fl2va" :node-id="props.id" />
@@ -1363,6 +1403,21 @@ const cropStyle = computed(() => ({
 </template>
 
 <style scoped>
+.asset-design-notes { font-size: 11px; line-height: 1.5; color: var(--color-text-2); overflow-wrap: anywhere; }
+.asset-design-notes summary { cursor: pointer; }
+.asset-design-notes p { margin: 5px 0; }
+.prompt .prop-name-input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 4px 0 8px;
+  border: 1px solid var(--color-border);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--color-bg-1);
+  color: var(--color-text-1);
+  font: inherit;
+}
 .pnode {
   position: relative;
   width: 240px;
@@ -2129,12 +2184,14 @@ const cropStyle = computed(() => ({
   border: 1px solid #fff;
 }
 .pnode.kind-subject,
+.pnode.kind-prop,
 .pnode.kind-sceneProps,
 .pnode.kind-scene,
 .pnode.kind-shotBoard,
 .pnode.kind-shotImage,
 .pnode.kind-shotVideo { border-color: var(--color-node-border); }
 .pnode.on.kind-subject,
+.pnode.on.kind-prop,
 .pnode.on.kind-sceneProps,
 .pnode.on.kind-scene,
 .pnode.on.kind-shotBoard,

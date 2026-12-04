@@ -1,3 +1,4 @@
+import { resourceInputProject } from '@/services/canvas/resourceVersions'
 import { getVideoConfig } from '@/services/ai/runtime'
 import { isDashScopeEndpoint } from '@/services/ai/dashscopeMedia'
 import type { ID, Project, Scene, Shot, Subject } from '@/types'
@@ -61,6 +62,8 @@ export function boundSubjectIds(shot: Shot, subjects: Subject[]): ID[] {
   const explicit = (shot.subjectIds ?? [])
     .map((token) => matchSubject(String(token), subjects)?.id)
     .filter((id): id is ID => Boolean(id))
+  // Planned shots have audited on-screen IDs; names mentioned in dialogue may be off screen.
+  if (shot.sourceKey) return uniqueIds(explicit)
   const inferred = inferSubjectsFromText(shotCastText(shot), subjects).map((s) => s.id)
   return uniqueIds([...explicit, ...inferred])
 }
@@ -95,6 +98,18 @@ function castRefEntries(
  */
 export function collectShotBoardRefIds(shot: Shot, project: Project): ShotRefBundle {
   return packShotRefs(shot, project, { includeBoard: false, includeProps: true, max: 6 })
+}
+
+function storyPropReferences(shot: Shot, project: Project) {
+  const text = [shot.title, shot.visualPrompt, shot.videoPrompt, shot.propFocus, shot.blocking].filter(Boolean).join('\n')
+  const omitted = new Set(shot.omittedRefAssetIds ?? [])
+  return (project.props ?? []).flatMap(prop => {
+    const id = prop.designSheetAssetId
+    const name = prop.name.trim()
+    return id && name && (shot.propIds ? shot.propIds.includes(prop.id) : text.includes(name)) && !omitted.has(id)
+      ? [{ id, name, label: `multi-angle PROP SHEET of "${name}"; lock this object's shape, material, color and wear` }]
+      : []
+  }).slice(0, 2)
 }
 
 export type VideoRefKind = 'character' | 'scene' | 'board' | 'extra' | 'keyframe'
@@ -152,6 +167,11 @@ export function collectShotVideoEntries(shot: Shot, project: Project): VideoRefE
     })
   }
   const used = new Set(out.map((item) => item.id))
+  for (const prop of storyPropReferences(shot, project)) {
+    if (used.has(prop.id)) continue
+    used.add(prop.id)
+    out.push({ ...prop, kind: 'extra' })
+  }
   for (const id of uniqueIds(shot.referenceAssetIds ?? [])) {
     if (!id || used.has(id) || omitted.has(id)) continue
     if (id === shot.imageAssetId || id === shot.boardAssetId) continue
@@ -283,7 +303,8 @@ function packShotRefs(
 
   const fourViews = chars.filter((c) => c.label.includes('four-view'))
   const props = chars.filter((c) => !c.label.includes('four-view'))
-  if (chars.length > 0 || sceneEntry || boardEntry) {
+  const storyProps = storyPropReferences(shot, project)
+  if (chars.length > 0 || sceneEntry || boardEntry || storyProps.length) {
     const ordered = [
       ...(boardEntry ? [boardEntry] : []),
       ...fourViews.slice(0, 2),
@@ -291,6 +312,10 @@ function packShotRefs(
       ...(scenePropEntry ? [scenePropEntry] : []),
       ...(sceneEntry ? [sceneEntry] : [])
     ]
+    for (const prop of storyProps) {
+      if (ordered.length >= opts.max) break
+      if (!ordered.some(item => item.id === prop.id)) ordered.push(prop)
+    }
     for (const id of uniqueIds(shot.referenceAssetIds ?? [])) {
       if (ordered.length >= opts.max) break
       if (ordered.some((o) => o.id === id)) continue
@@ -376,7 +401,8 @@ export function refSlotLabel(id: ID, project: Project): string {
 }
 
 /** 配图节点上展示：人设/空镜/产品锁定，额外参考可删 */
-export function imageRefSlots(shot: Shot, project: Project): ShotRefSlot[] {
+export function imageRefSlots(shot: Shot, project: Project, ownerType: 'shotImage' | 'shotBoard' = 'shotImage'): ShotRefSlot[] {
+  if (project.resourcePins?.[`${ownerType}:${shot.id}`]) { project = resourceInputProject(project, { type: ownerType, id: shot.id }); shot = project.shots.find(s => s.id === shot.id) || shot }
   const seen = new Set<ID>()
   const omitted = new Set(shot.omittedRefAssetIds ?? [])
   const slots: ShotRefSlot[] = []
@@ -405,11 +431,12 @@ export function imageRefSlots(shot: Shot, project: Project): ShotRefSlot[] {
 
 /** 看板节点：四视图 + 资产 + 空镜，不含看板自己 */
 export function boardRefSlots(shot: Shot, project: Project): ShotRefSlot[] {
-  return imageRefSlots(shot, project).filter((s) => s.id !== shot.boardAssetId)
+  return imageRefSlots(shot, project, 'shotBoard').filter((s) => s.id !== shot.boardAssetId)
 }
 
 /** 视频节点展示实际提交 H3 的图：角色设计图、场景图、故事看板。 */
 export function videoRefSlots(shot: Shot, project: Project): ShotRefSlot[] {
+  if (project.resourcePins?.[`shotVideo:${shot.id}`]) { project = resourceInputProject(project, { type: 'shotVideo', id: shot.id }); shot = project.shots.find(s => s.id === shot.id) || shot }
   return packVideoRefEntries(collectShotVideoEntries(shot, project), 9, shotVideoNode(project, shot.id)?.data.videoReferenceOrder).map((entry, index) => ({
     id: entry.id,
     label:
@@ -477,6 +504,8 @@ export function shotRefOwner(
 ): { kind: ShotRefOwnerKind; name: string } {
   const sub = (project.subjects ?? []).find((item) => item.designSheetAssetId === id)
   if (sub) return { kind: 'character', name: sub.name }
+  const prop = project.props?.find(item => item.designSheetAssetId === id)
+  if (prop) return { kind: 'prop', name: prop.name }
   const scene = (project.scenes ?? []).find(
     (item) => item.plateAssetId === id || item.propSheetAssetId === id
   )

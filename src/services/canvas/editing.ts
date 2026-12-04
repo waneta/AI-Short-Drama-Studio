@@ -117,12 +117,12 @@ export function ungroupNodes(input: CanvasGraph, ids: string[]) {
 export function duplicateNodes(input: CanvasGraph, ids: string[], offset: Point = { x: 48, y: 48 }, withEdges = true) {
   const graph = cloneGraph(input), roots = selectionRoots(graph, ids)
   const members = selectionMembers(graph, roots.map(n => n.id))
-  if (!members.length || members.some(n => !customGroup(n) && !['imageGen', 'videoGen'].includes(n.type))) return null
+  if (!members.length || members.some(n => !customGroup(n) && !['imageGen', 'videoGen', 'audioGen'].includes(n.type))) return null
   const map = new Map(members.map(n => [n.id, editId(n.type)]))
   const copies = members.map(n => {
     const copy = JSON.parse(JSON.stringify(n)) as CanvasNode
     copy.id = map.get(n.id)!
-    copy.data.label = `${n.data.label || (customGroup(n) ? '组合' : n.type === 'imageGen' ? '图片' : '视频')} 副本`
+    copy.data.label = `${n.data.label || (customGroup(n) ? '组合' : n.type === 'imageGen' ? '图片' : n.type === 'audioGen' ? '音频' : '视频')} 副本`
     copy.data.videoTaskId = undefined; copy.error = undefined
     copy.status = copy.data.outputAssetId ? 'success' : 'idle'
     if (n.parentGroupId && map.has(n.parentGroupId)) copy.parentGroupId = map.get(n.parentGroupId)

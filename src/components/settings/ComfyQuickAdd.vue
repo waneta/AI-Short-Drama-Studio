@@ -58,7 +58,7 @@ async function onAdd() {
       <h3>本地 ComfyUI</h3>
       <p class="hint">
         只用于你电脑上或局域网里的 ComfyUI，例如 <code>http://127.0.0.1:8188</code>。
-        云端大厂和中转站请使用下面的“API 来源 / Base URL / API Key”。
+        云端服务商和中转站请在上方填写接口地址和 API Key。
       </p>
     </header>
 

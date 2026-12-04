@@ -14,6 +14,17 @@ const paths: Record<string, string> = {
   chevron: 'm8 10 4 4 4-4',
   arrow: 'M5 12h14m-5-5 5 5-5 5',
   reference: 'M9 7H6v10h3M15 7h3v10h-3M10 12h4',
+  search: 'M15.5 15.5 20 20M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0z',
+  book: 'M12 6c-3-2-6-2-9-1v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1v14',
+  edit: 'm14 5 5 5M4 20l5-1L21 7l-4-4L5 15z',
+  history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2',
+  branch: 'M5 3v4l12 10v4M5 21v-4l4-4M14 9l4-4M14 5h4v4',
+  trash: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7',
+  copy: 'M8 8h12v13H8zM5 16H3V3h12v2',
+  mic: 'M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11v1a7 7 0 0 0 14 0v-1M12 19v3',
+  usage: 'M12 3a9 9 0 1 1-8 5M12 3v4',
+  tool: 'M14 6a5 5 0 0 0 6 6l-2-2-2-2 3-3a5 5 0 0 0-5 1zM14 11l-9 9-2-2 9-9',
+  thought: 'M4 8c-3 4 10 12 15 9S11 4 6 5M5 18c4 4 16-8 13-12S1 13 5 18z',
   close: 'm6 6 12 12M18 6 6 18'
 }
 </script>

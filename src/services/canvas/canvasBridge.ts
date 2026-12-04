@@ -52,3 +52,15 @@ export function onCanvasActivity(fn: ActivityFn) {
 export function emitCanvasActivity(ev: CanvasActivity) {
   for (const fn of activityFns) fn(ev)
 }
+
+type CanvasControls = {
+  select: (ids: string[]) => Promise<void>
+  fit: (ids: string[]) => Promise<void>
+  commit: (graph: import('@/types').CanvasGraph, shots?: import('@/types').Shot[], entities?: Pick<import('@/types').Project, 'subjects' | 'props' | 'scenes'>) => void
+}
+let controls: CanvasControls | undefined
+export function setCanvasControls(value?: CanvasControls) { controls = value }
+export function activeCanvasControls() {
+  if (!controls) throw Error('请先打开项目画布')
+  return controls
+}

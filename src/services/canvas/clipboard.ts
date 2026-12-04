@@ -8,7 +8,7 @@ type ClipboardGraph = { format: 'juliu-canvas'; version: 1; projectId: string; g
 let localClipboard: ClipboardGraph | undefined
 export function copyCanvasGraph(graph: CanvasGraph, ids: string[], projectId: string, output: (node?: CanvasNode) => string | undefined = node => node?.data.outputAssetId): ClipboardGraph {
   const roots = selectionRoots(graph, ids), members = selectionMembers(graph, roots.map(n => n.id))
-  if (!members.length || members.some(n => !customGroup(n) && !['imageGen', 'videoGen'].includes(n.type))) throw new Error('请选择图片、视频或用户组合')
+  if (!members.length || members.some(n => !customGroup(n) && !['imageGen', 'videoGen', 'audioGen'].includes(n.type))) throw new Error('请选择图片、视频、音频或用户组合')
   const selected = new Set(members.map(n => n.id)), copied = cloneGraph(graph)
   copied.nodes = copied.nodes.filter(n => selected.has(n.id))
   for (const n of copied.nodes) {
@@ -49,17 +49,17 @@ export async function writeCanvasClipboard(payload: ClipboardGraph) {
 export async function readCanvasClipboard(): Promise<ClipboardGraph> {
   if (localClipboard) return JSON.parse(JSON.stringify(localClipboard))
   let text: string
-  try { text = await navigator.clipboard.readText() } catch { throw new Error('请先在剧流中复制节点') }
+  try { text = await navigator.clipboard.readText() } catch { throw new Error('请先在Mesa Studio中复制节点') }
   if (text.length > 2_000_000) throw new Error('节点剪贴板内容过大')
   let value: ClipboardGraph
-  try { value = JSON.parse(text) } catch { throw new Error('剪贴板中没有剧流节点') }
+  try { value = JSON.parse(text) } catch { throw new Error('剪贴板中没有Mesa Studio节点') }
   if (value?.format !== 'juliu-canvas' || value.version !== 1 || typeof value.projectId !== 'string' || !Array.isArray(value.ids) || !value.ids.every(id => typeof id === 'string') || !Array.isArray(value.graph?.nodes) || !Array.isArray(value.graph?.edges) || value.graph.nodes.length > 1000 || value.graph.edges.length > 5000) throw new Error('剪贴板节点格式无效')
   const ids = new Set<string>()
   for (const n of value.graph.nodes) {
-    if (!n || typeof n.id !== 'string' || ids.has(n.id) || !n.data || typeof n.data !== 'object' || Array.isArray(n.data) || ![n.position?.x, n.position?.y].every(v => typeof v === 'number' && Number.isFinite(v)) || (!customGroup(n) && !['imageGen', 'videoGen'].includes(n.type))) throw new Error('剪贴板含无效节点')
+    if (!n || typeof n.id !== 'string' || ids.has(n.id) || !n.data || typeof n.data !== 'object' || Array.isArray(n.data) || ![n.position?.x, n.position?.y].every(v => typeof v === 'number' && Number.isFinite(v)) || (!customGroup(n) && !['imageGen', 'videoGen', 'audioGen'].includes(n.type))) throw new Error('剪贴板含无效节点')
     if (customGroup(n) && ![n.data.width, n.data.height].every(v => typeof v === 'number' && v > 0 && v < 100000)) throw new Error('组合尺寸无效')
     for (const key of ['referenceAssetIds', 'referenceImageOrder', 'referenceSourceNodeIds', 'referenceAudioAssetIds', 'videoReferenceOrder', 'outputAssetIds'] as const) if (n.data[key] !== undefined && (!Array.isArray(n.data[key]) || !n.data[key]!.every(id => typeof id === 'string'))) throw new Error('节点引用格式无效')
-    const strings = ['subjectId','sceneId','shotId','label','kind','prompt','referenceAudioAssetId','outputAssetId','aspectRatio','imageProfileId','imageModel','imageQuality','imageResolution','videoGenerationMode','videoModel','videoProfileId','videoStillMode','videoResolution','h3GenMode','firstFrameAssetId','lastFrameAssetId','videoTaskId'] as const
+    const strings = ['subjectId','sceneId','shotId','label','kind','prompt','referenceAudioAssetId','ttsModel','clonedVoiceId','clonedVoiceModel','outputAssetId','aspectRatio','imageProfileId','imageModel','imageQuality','imageResolution','videoGenerationMode','videoModel','videoProfileId','videoStillMode','videoResolution','h3GenMode','firstFrameAssetId','lastFrameAssetId','videoTaskId'] as const
     const numbers = ['width','height','rating','duration','imageCount','generationSeed','imageWidth','imageHeight','videoCount'] as const
     if (strings.some(key => n.data[key] !== undefined && typeof n.data[key] !== 'string') || numbers.some(key => n.data[key] !== undefined && (typeof n.data[key] !== 'number' || !Number.isFinite(n.data[key]))) || (n.data.videoAudioEnabled !== undefined && typeof n.data.videoAudioEnabled !== 'boolean')) throw new Error('剪贴板节点参数类型无效')
     ids.add(n.id)

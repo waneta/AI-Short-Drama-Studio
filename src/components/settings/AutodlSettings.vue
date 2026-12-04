@@ -53,53 +53,45 @@ function apply() {
 </script>
 
 <template>
-  <div class="autodl-settings">
-    <section class="panel">
-      <div class="heading">
-        <div><h2>AutoDL 算力</h2><p>H3 系列图生视频都走 AutoDL。填写 ComfyUI 分组的 AutoDL Art Token，自动配置内置工作流。</p></div>
-        <span class="badge" :class="{ ok: configured }">{{ configured ? '已保存，未验证权限' : '待配置' }}</span>
+  <div class="autodl-settings service-settings">
+    <section class="connection-panel" aria-label="AutoDL 连接配置">
+      <header class="connection-heading">
+        <h2>连接配置</h2>
+        <span class="connection-status" role="status">{{ configured ? '已保存 · 生成时验证权限' : '待配置' }}</span>
+      </header>
+      <div class="connection-field">
+        <label for="autodl-token">AutoDL Token<span class="editing-indicator" aria-hidden="true">正在编辑</span></label>
+        <div class="url-row">
+          <input id="autodl-token" v-model="token" type="password" autocomplete="off" aria-describedby="autodl-token-hint" placeholder="填写 ComfyUI 分组的令牌" @keyup.enter="apply" />
+          <button type="button" class="apply-button" @click="apply">应用配置</button>
+        </div>
+        <p id="autodl-token-hint" class="field-hint">Token 仅保存在本机，需使用 ComfyUI 分组。</p>
       </div>
-      <label for="autodl-token">AutoDL Token</label>
-      <div class="url-row">
-        <input
-          id="autodl-token"
-          v-model="token"
-          type="password"
-          autocomplete="off"
-          placeholder="在 AutoDL Art → 令牌管理创建 ComfyUI 分组令牌"
-          @keyup.enter="apply"
-        />
-        <button type="button" @click="apply">应用配置</button>
-      </div>
-      <p class="hint">
-        Token 只保存在本机，且只用于 AutoDL 接入。获取方式：登录
-        <a href="https://autodl.art/large-model/tokens" target="_blank" rel="noopener">AutoDL Art 令牌管理</a>
-        → 创建令牌 → 分组选择 ComfyUI → 复制令牌。
-      </p>
+      <details class="inline-help">
+        <summary>如何获取 Token</summary>
+        <p>登录 <a href="https://autodl.art/large-model/tokens" target="_blank" rel="noopener">AutoDL Art 令牌管理 ↗</a>，创建令牌时选择 ComfyUI 分组，然后复制到上方。</p>
+      </details>
     </section>
-    <section class="panel">
-      <h2>内置 H3 工作流（应用 Token 后自动添加）</h2>
+
+    <details class="service-disclosure workflow-library">
+      <summary><span class="disclosure-title">内置 H3 工作流 <small>{{ AUTODL_WORKFLOWS.length }} 项</small></span><span class="disclosure-note">应用 Token 后自动添加</span><span class="disclosure-cue" aria-hidden="true"></span></summary>
       <div class="workflow-list">
-        <article v-for="workflow in AUTODL_WORKFLOWS" :key="workflow.id">
-          <strong>{{ workflow.name }}</strong>
-          <span>{{ workflow.mode === 'fl2va' ? '首尾帧' : workflow.mode === 'audio-sync' ? '口播' : workflow.maxAudios ? '多图多音频' : '图生视频' }}</span>
-          <small>{{ workflow.note }} · {{ workflow.minDuration }}–{{ workflow.maxDuration }} 秒 · {{ workflow.resolutions.join(' / ') }} · {{ workflow.ratios.join(' / ') }}</small>
-          <a class="workflow-link" :href="`https://www.autodl.art/large-model/comfyui/${workflow.id}`" target="_blank" rel="noopener">{{ workflow.id }} ↗</a>
-        </article>
+        <details v-for="workflow in AUTODL_WORKFLOWS" :key="workflow.id" class="workflow-entry">
+          <summary><span class="workflow-title">{{ workflow.name }}</span><span class="workflow-mode">{{ workflow.mode === 'fl2va' ? '首尾帧' : workflow.mode === 'audio-sync' ? '口播' : workflow.maxAudios ? '多图多音频' : '图生视频' }}</span></summary>
+          <div class="workflow-description">
+            <p>{{ workflow.note }}</p>
+            <p>{{ workflow.minDuration }}–{{ workflow.maxDuration }} 秒 · {{ workflow.resolutions.join(' / ') }} · {{ workflow.ratios.join(' / ') }}</p>
+            <a :href="`https://www.autodl.art/large-model/comfyui/${workflow.id}`" target="_blank" rel="noopener">在 AutoDL 查看 ↗</a>
+          </div>
+        </details>
       </div>
-    </section>
-    <section v-if="configured" class="panel">
-      <h2>已接入</h2>
-      <ul class="ready-list">
-        <li v-for="profile in existing" :key="profile.id">
-          <b>{{ profile.name }}</b>
-          <span>{{ profile.workflowId }}</span>
-        </li>
-      </ul>
-    </section>
+    </details>
+
+    <details v-if="configured" class="service-disclosure connected-profiles">
+      <summary><span class="disclosure-title">已接入 <small>{{ existing.length }} 项</small></span><span class="disclosure-note">查看模型档案</span><span class="disclosure-cue" aria-hidden="true"></span></summary>
+      <ul class="ready-list"><li v-for="profile in existing" :key="profile.id"><span>{{ profile.name }}</span><small>{{ profile.workflowId }}</small></li></ul>
+    </details>
   </div>
 </template>
 
-<style scoped>
-.autodl-settings{display:grid;gap:16px;max-width:820px}.panel{padding:20px;border:1px solid var(--color-border);border-radius:12px;background:var(--color-bg-1)}.heading{display:flex;justify-content:space-between;gap:20px;align-items:flex-start}h2{margin:0 0 7px;font-size:16px}p{margin:0;color:var(--color-text-3);font-size:12px;line-height:1.6}.badge{padding:5px 9px;border-radius:999px;background:rgba(255,255,255,.08);color:var(--color-text-3);font-size:11px;white-space:nowrap}.badge.ok{background:rgba(66,199,124,.16);color:#57d08b}label{display:block;margin:18px 0 7px;color:var(--color-text-2);font-size:12px}.url-row{display:flex;gap:8px}input{flex:1;min-width:0;height:38px;padding:0 12px;border:1px solid var(--color-border);border-radius:8px;background:var(--color-bg-2);color:var(--color-text-1);outline:none}input:focus{border-color:#6792ff}button{height:38px;padding:0 16px;border:0;border-radius:8px;background:#5686f5;color:#fff;cursor:pointer}.hint{margin-top:9px}.hint a{color:#7fa7ff}.workflow-list{display:grid;gap:8px;margin-top:12px}article{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 16px;padding:13px 14px;border:1px solid var(--color-border);border-radius:9px;background:var(--color-bg-2)}article strong{overflow-wrap:anywhere;font-size:12px}article span{color:#83a8ff;font-size:11px}article small{grid-column:1/-1;color:var(--color-text-4)}.workflow-link{grid-column:1/-1;color:#7fa7ff;font-size:11px;overflow-wrap:anywhere}.ready-list{display:grid;gap:6px;margin:10px 0 0;padding:0;list-style:none}.ready-list li{display:flex;justify-content:space-between;gap:12px;padding:9px 12px;border:1px solid var(--color-border);border-radius:8px;background:var(--color-bg-2);font-size:12px}.ready-list span{color:var(--color-text-4);overflow-wrap:anywhere}
-</style>
+<style scoped src="./ServiceConnection.css"></style>

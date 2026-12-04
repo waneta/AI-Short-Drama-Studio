@@ -1,3 +1,7 @@
+import { generatePlannedStoryboard } from './plannedStoryboard'
+import { sceneDesignSystem, designScenes, normalizeSceneDesign, applySceneDesign } from './sceneDesign'
+import { assetDesignSystem, designAssets, normalizeAssetDesign, applyAssetDesign } from './assetDesign'
+import { assetStyleBrief } from '@/utils/assetSheetPrompt'
 /**
  * 分镜生成服务
  *
@@ -8,10 +12,11 @@
  * 失败/未配置则走演示数据
  */
 
+import { ModelRequestError } from '@/services/assistant/modelFailure'
 import { callLLM, getAIMode, type LLMMessage, type LLMContentPart } from './client'
 import { PLAY_LLM_TIMEOUT_MS, isAbortError, isTimeoutAbort, throwIfAborted } from './abort'
 import { mockStoryboardFromPrompt } from './mock'
-import type { Scene, Script, Shot, ShotAudioMode, Subject, VisualStyle } from '@/types'
+import type { Scene, Script, Shot, ShotAudioMode, StoryProp, Subject, VisualStyle } from '@/types'
 import { getSkillBody } from '@/skills'
 import { getLlmConfig, getVideoPromptStyle } from './runtime'
 import {
@@ -39,6 +44,8 @@ import {
   looksLikeFilmChapterPlay
 } from '@/utils/scriptMarkdown'
 
+import { hasExtractedAssetLists, partitionExtractedAssets } from '@/utils/extractAssets'
+
 export interface StoryboardInput {
   topic: string
   content: string
@@ -46,6 +53,8 @@ export interface StoryboardInput {
   shotDuration: number
   /** 当前所选视频模型允许的单镜最长时长。导演应优先在此范围内完成连续动作。 */
   maxShotDuration?: number
+  minShotDuration?: number
+  allowedShotDurations?: number[]
   aspectRatio: string
   /** 文案关键词（若有） */
   keywords?: string[]
@@ -60,6 +69,7 @@ export interface StoryboardInput {
   playMode?: 'write' | 'continue'
   /** 续写方向，例如「再写两场，写父亲回家之后」 */
   continueHint?: string
+  skillPrompt?: string
   /** 覆盖设置页当前主 LLM，须是设置里已保存的模型名 */
   model?: string
   signal?: AbortSignal
@@ -73,7 +83,9 @@ export interface StoryboardInput {
   extractStartAt?: 'subjects' | 'scenes' | 'shots'
   /** 一次用户操作只完成一个阶段。 */
   extractStopAfter?: 'subjects' | 'scenes' | 'shots'
+  existingProps?: StoryProp[]
   existingSubjects?: Subject[]
+  existingAssetArtDirection?: import('@/types').AssetArtDirection
   existingScenes?: Scene[]
   /** 原创电影章节：按场次/蒙太奇拆，不压成短视频口播表。 */
   workflowMode?: Script['workflowMode']
@@ -82,13 +94,9 @@ export interface StoryboardInput {
    * 剧本和分镜都按它反推规模，避免「要 40 秒却拆出 20 镜」。
    */
   targetDurationSec?: number
-  /**
-   * 断点续跑：按工作包序号给已完成的分镜结果，执行时直接跳过这些小组，不再调模型。
-   * 数组须与 buildShotWorkBatches 对同一份剧本的切分一致（剧本文本没变时天然一致）。
-   */
-  resumeBatchShots?: Array<Record<string, unknown>[] | undefined>
-  /** 每个小组真实完成（含跳过）时回调，供调用方写断点标记。 */
-  onBatchDone?: (index: number, shots: Record<string, unknown>[], model?: string) => void
+  /** Versioned whole-film plan and validated per-shot details for retry. */
+  resumeShotPlan?: import('@/types').ShotPlanCheckpoint
+  onShotPlanCheckpoint?: (checkpoint: import('@/types').ShotPlanCheckpoint) => void | Promise<void>
 }
 
 function isFilmChapterInput(input: Pick<StoryboardInput, 'workflowMode' | 'content'>): boolean {
@@ -138,6 +146,17 @@ function isLongFormPlay(input: Pick<StoryboardInput, 'workflowMode' | 'content'>
 }
 
 export interface StoryboardShot {
+  /** Stable source identity and audit data from whole-film shot planning. */
+  sourceKey?: string
+  sourceBeatIds?: string[]
+  sourceExcerpt?: string
+  propIds?: string[]
+  cutReason?: string
+  startState?: import('@/types/storyboardPlan').ShotWorldState
+  endState?: import('@/types/storyboardPlan').ShotWorldState
+  extractionSignature?: string
+  storyboardValidation?: 'draft' | 'verified'
+
   /** 简短标题（3-8 字） */
   title: string
   /**
@@ -175,6 +194,8 @@ export interface StoryboardShot {
 }
 
 export interface StoryboardResult {
+  assetArtDirection?: import('@/types').AssetArtDirection
+  props?: StoryProp[]
   /** 项目级整体氛围（中文，1-2 段） */
   aesthetic?: string
   h3Aesthetic?: string
@@ -555,10 +576,6 @@ const SHOT_OUTLINE_TIMEOUT_MS = 60_000
 const FILM_SHOT_OUTLINE_TIMEOUT_MS = 180_000
 const SHOT_EXPAND_TIMEOUT_MS = 45_000
 const SHOT_EXPAND_CONCURRENCY = 5
-const SHOT_BATCH_CONCURRENCY = 3
-const SHOTS_PER_BATCH = 3
-const SHOT_BATCH_MAX_CHARS = 1100
-const SHOT_BATCH_MAX_PARAGRAPHS = 4
 
 interface ShotOutline {
   title: string
@@ -572,251 +589,6 @@ interface ShotOutline {
   audioMode?: ShotAudioMode
   subjectNames?: string[]
   sceneName?: string
-}
-
-interface ShotWorkBatch {
-  index: number
-  label: string
-  excerpt: string
-  previousHint?: string
-  nextHint?: string
-}
-
-function splitLongStoryBeat(text: string, maxChars: number): string[] {
-  const clean = text.trim()
-  if (!clean) return []
-  if (clean.length <= maxChars) return [clean]
-  const pieces = clean
-    .split(/(?<=[。！？!?；;])\s*|\n+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-  const out: string[] = []
-  let current = ''
-  for (const piece of pieces.length ? pieces : [clean]) {
-    if (piece.length > maxChars) {
-      if (current) out.push(current)
-      current = ''
-      for (let offset = 0; offset < piece.length; offset += maxChars) {
-        out.push(piece.slice(offset, offset + maxChars))
-      }
-      continue
-    }
-    const next = current ? `${current}\n${piece}` : piece
-    if (next.length > maxChars && current) {
-      out.push(current)
-      current = piece
-    } else {
-      current = next
-    }
-  }
-  if (current) out.push(current)
-  return out
-}
-
-/**
- * 先在本地按场次和剧情段落切工作包，避免把整份剧本交给一个模型。
- * 每个工作包只允许产出 1–3 镜；并发数由调用方限制为 3。
- *
- * targetBatches：期望的工作包总数。给了这个值就不再按固定字数切，
- * 而是把切分口径放宽到「正文总长 / 期望包数」，让包数收敛到目标。
- * 不传时保持原来的 1100 字 / 4 段口径。
- */
-function buildShotWorkBatches(play: string, targetBatches?: number): ShotWorkBatch[] {
-  const normalized = String(play || '').replace(/\r\n?/g, '\n').trim()
-  if (!normalized) return []
-  const headingRe = /^#{1,4}\s+(.+)$/gm
-  const headings = [...normalized.matchAll(headingRe)].map((match) => ({
-    title: String(match[1] || '').trim(),
-    level: String(match[0] || '').match(/^#+/)?.[0].length || 2,
-    start: match.index || 0,
-    bodyStart: (match.index || 0) + match[0].length
-  }))
-  const sceneHeading = (title: string) =>
-    /^(?:场景\s*[一二三四五六七八九十百0-9]|第[^\n]{1,12}场(?:\b|[：:]?)|scene\b)/i.test(title)
-  const scenes = headings
-    .map((heading, index) => ({
-      ...heading,
-      end:
-        headings.slice(index + 1).find((next) => next.level <= heading.level)?.start ??
-        normalized.length
-    }))
-    .filter((heading) => sceneHeading(heading.title))
-    .map((heading) => ({
-      title: heading.title,
-      text: normalized.slice(heading.bodyStart, heading.end).trim()
-    }))
-
-  let sections = scenes.length ? scenes : [{ title: '完整剧情', text: normalized }]
-
-  // 场次比期望包数还多时，先把相邻场次并成一组——工作包数永远不会少于场次数，
-  // 不合并的话长剧本照样拆出十几个小组。
-  const wanted0 = Math.floor(Number(targetBatches) || 0)
-  if (wanted0 > 0 && sections.length > wanted0) {
-    const per = Math.ceil(sections.length / wanted0)
-    const merged: Array<{ title: string; text: string }> = []
-    for (let i = 0; i < sections.length; i += per) {
-      const chunk = sections.slice(i, i + per)
-      merged.push({
-        title: chunk.length > 1 ? `${chunk[0].title} 等 ${chunk.length} 场` : chunk[0].title,
-        text: chunk.map((s) => s.text).join('\n\n')
-      })
-    }
-    sections = merged
-  }
-
-  // 切分口径：默认 1100 字 / 4 段；给了期望包数就按正文总长摊平，使包数收敛到目标。
-  let maxChars = SHOT_BATCH_MAX_CHARS
-  let maxParagraphs = SHOT_BATCH_MAX_PARAGRAPHS
-  const wanted = Math.floor(Number(targetBatches) || 0)
-  if (wanted > 0) {
-    const bodyLen = sections.reduce((sum, s) => sum + s.text.length, 0)
-    const roughChars = Math.ceil(bodyLen / wanted)
-    if (roughChars > maxChars) maxChars = Math.ceil(roughChars * 1.12)
-    const totalParas = sections.reduce(
-      (sum, s) => sum + s.text.split(/\n\s*\n+/).filter((p) => p.trim()).length,
-      0
-    )
-    const roughParas = Math.ceil(totalParas / wanted)
-    if (roughParas > maxParagraphs) maxParagraphs = roughParas + 1
-  }
-
-  const drafts: Array<{ label: string; excerpt: string }> = []
-  for (const section of sections) {
-    const paragraphs = section.text
-      .split(/\n\s*\n+/)
-      .flatMap((paragraph) => splitLongStoryBeat(paragraph, maxChars))
-      .filter(Boolean)
-    let current = ''
-    let paragraphCount = 0
-    let part = 1
-    const flush = () => {
-      if (!current.trim()) return
-      drafts.push({
-        label: paragraphs.length > 1 ? `${section.title} · 第${part++}段` : section.title,
-        excerpt: `## ${section.title}\n\n${current.trim()}`
-      })
-      current = ''
-      paragraphCount = 0
-    }
-    for (const paragraph of paragraphs.length ? paragraphs : [section.text]) {
-      const next = current ? `${current}\n\n${paragraph}` : paragraph
-      if (current && (next.length > maxChars || paragraphCount >= maxParagraphs)) {
-        flush()
-      }
-      current = current ? `${current}\n\n${paragraph}` : paragraph
-      paragraphCount++
-    }
-    flush()
-  }
-
-  return drafts.map((draft, index) => ({
-    index,
-    ...draft,
-    previousHint: index > 0 ? drafts[index - 1].excerpt.slice(-320) : undefined,
-    nextHint: index + 1 < drafts.length ? drafts[index + 1].excerpt.slice(0, 320) : undefined
-  }))
-}
-
-async function generateShotWorkBatch(
-  input: StoryboardInput,
-  model: string,
-  batch: ShotWorkBatch,
-  subjectNames: string[],
-  sceneNames: string[],
-  directives: string,
-  retry = false,
-  /** 本工作包的镜数配额（全片预算分摊后）；不给则退回 1–3 镜。 */
-  shotBudget?: number,
-  /** 全片镜数预算，用于向模型交代「这就是总数，不许超」。 */
-  totalShotBudget?: number,
-  targetDurationSec?: number
-): Promise<{ shots: Record<string, unknown>[]; model?: string }> {
-  const limit = Math.max(
-    1,
-    Math.min(SHOTS_PER_BATCH, Math.round(Number(shotBudget) || SHOTS_PER_BATCH))
-  )
-  const budgetLine =
-    totalShotBudget && totalShotBudget > 0
-      ? `\n【镜数硬上限】全片成片目标 ${targetDurationSec || '?'} 秒，只批 ${totalShotBudget} 个镜头；本工作包最多 ${limit} 镜，绝对不许超。先把本段所有动作与对白压缩进这 ${limit} 个镜头：同一地点、同一组人物的连续动作合并成一个长镜头，靠运镜和画内调度表达，不要靠切镜。`
-      : ''
-  const parseBatch = (content: string): Record<string, unknown>[] => {
-    try {
-      const raw = parseJsonRobust(content)
-      const rows = Array.isArray(raw?.shots)
-        ? raw.shots
-        : Array.isArray(raw)
-          ? raw
-          : []
-      if (rows.length) {
-        return rows
-          .slice(0, limit)
-          .filter((item: unknown) => item && typeof item === 'object') as Record<string, unknown>[]
-      }
-    } catch {
-      /* 兼容普通聊天模型返回的自然语言分镜表。 */
-    }
-    return parseOutlineText(content)
-      .slice(0, limit)
-      .map((outline) => outlineToRawShot(outline))
-  }
-  const ask = async () =>
-    callLLM({
-      messages: [
-        {
-          role: 'system',
-          content: `你是电影分镜导演小组。你只负责眼前这一小段剧本，不处理整部剧本。把本段拆成 1–${limit} 个真正能拍的连续镜头，绝对不得超过 ${limit} 个。${budgetLine}
-
-画面必须有生命：明确起幅里人物和关键物处于什么状态，什么事件触发动作，人物怎样连续行动和反应，摄影机为什么移动、最后落在哪里。不要用“固定镜头、轻微自然晃动、保持表情、让画面呼吸”这类模板填空；只有剧情确实需要静止时才用 static。运镜必须服务于空间揭示、人物关系或情绪变化。
-忠实覆盖本段所有可见动作与对白，不另编故事。对白逐字放进 voiceover，格式“人物名：原台词”；只有剧本明确写旁白/画外音才使用 h3-voiceover，否则出镜说话使用 h3-dialogue。没有对白才写空字符串和 none。
-visualPrompt 是最有代表性的关键帧静态画面；videoPrompt 是具体、连续、可执行的动态图生视频时间轴，从0秒到本镜结束按实际拍点分2–5段。每段写清谁行动、谁说话、其他人如何占位和反应、表情变化以及一个有动机的运镜，并让环境中的风、雨、烟、衣摆、光影或道具有合理反馈。不要复述 visualPrompt，不要机械等分时间。
-每镜要写清景别和人物空间关系。人物看场景内的人或物，不看镜头。
-优先输出 JSON：{"shots":[{"title":"3-8字","purpose":"戏剧作用","shotSize":"景别变化","visualPrompt":"电影关键帧画面","videoPrompt":"220-650字、从0秒覆盖到结束的2-5段电影化时间轴","duration":6,"audioDescription":"同步现场声","voiceover":"人物名：原台词或空字符串","audioMode":"h3-dialogue|h3-voiceover|none","cameraMovement":"push|pull|pan|tilt|static|orbit","subjectNames":["人物短名"],"sceneName":"已有地点短名"}]}。shots 数组只能有 1–${limit} 项。若不能输出 JSON，也可按“镜头 N / 画面 / 内容 / 时长 / 声音 / 口播”返回；系统可以解析。${retry ? '上一轮没有可解析镜头；这次直接交付，不要写思考过程。' : ''}`
-        },
-        {
-          role: 'user',
-          content: `工作包：${batch.label}
-已有人物：${subjectNames.join('、') || '（按原文识别）'}
-已有地点：${sceneNames.join('、') || '（按原文识别）'}
-当前视频模型单镜最长 ${shotDurationLimit(input)} 秒。按完整动作与对白决定时长，可在 3–${shotDurationLimit(input)} 秒调整；同一地点、同一人物、同一连续行动能在上限内拍完时，优先合成一个完整长镜头，不要机械拆成两个 5 秒镜头。${budgetLine}
-${directives ? `\n全片约束（只用于保真）：\n${directives}\n` : ''}
-${batch.previousHint ? `上一工作包末尾（只用于承接，不要重复拍）：\n${batch.previousHint}\n` : ''}
-本工作包剧本原文：
-${batch.excerpt}
-${batch.nextHint ? `\n下一工作包开头（只用于留下末态，不要提前拍）：\n${batch.nextHint}` : ''}`
-        }
-      ],
-      model,
-      temperature: retry ? 0.1 : 0.35,
-      // 不强制 response_format：部分兼容接口在并发 JSON 约束下会一直推理到超时。
-      // 提示仍优先要 JSON，同时下方解析器接受普通分镜文本。
-      jsonMode: false,
-      maxTokens: 3200,
-      signal: input.signal,
-      timeoutMs: retry ? FILM_SHOT_OUTLINE_TIMEOUT_MS : 90_000
-    })
-  try {
-    const response = await ask()
-    const rows = parseBatch(response.content)
-    const shots = rows.map((item: Record<string, unknown>) => {
-      const text = `${item.title || ''}\n${item.visualPrompt || ''}\n${item.videoPrompt || ''}\n${item.voiceover || ''}`
-      const inferredSubjects = subjectNames.filter((name) => name && text.includes(name))
-      const inferredScene = sceneNames.find((name) => name && text.includes(name))
-      return {
-        ...item,
-        subjectNames:
-          Array.isArray(item.subjectNames) && item.subjectNames.length
-            ? item.subjectNames
-            : inferredSubjects,
-        sceneName: String(item.sceneName || inferredScene || '').trim() || undefined
-      }
-    })
-    if (!shots.length) throw new Error('模型回复中没有可解析的分镜')
-    return { shots, model: response.model }
-  } catch (error) {
-    if (isAbortError(error) && !isTimeoutAbort(error)) throw error
-    log(`⚠ 分镜工作包 ${batch.index + 1}${retry ? '单路重试' : '并发首轮'}失败：${(error as Error).message.split('\n')[0]}`)
-    throw error
-  }
 }
 
 function asShotOutlineList(raw: unknown): ShotOutline[] {
@@ -1219,7 +991,7 @@ async function realStoryboard(
     ...(input.keywords ?? [])
   )
   const hasUserStyle = Boolean(mediumPhrase)
-  const directorPlaybook = getSkillBody('storyboard-director')
+  const directorPlaybook = [getSkillBody('storyboard-director'), input.skillPrompt].filter(Boolean).join('\n\n')
   const extractMode = input.mode === 'extract'
 
   if (extractMode) {
@@ -1247,7 +1019,7 @@ async function realStoryboard(
       const ask = async (extraUser?: string) =>
         callLLM({
           messages: [
-            { role: 'system', content: `${system}\n禁止输出思考过程或自然语言。第一个字符必须是 {，最后一个字符必须是 }。` },
+            { role: 'system', content: `${system}${input.skillPrompt ? `\n\n${input.skillPrompt}\n` : ''}\n禁止输出思考过程或自然语言。第一个字符必须是 {，最后一个字符必须是 }。` },
             { role: 'user', content: extraUser ? `${baseUser}\n\n${extraUser}` : baseUser }
           ],
           model: parallelModel,
@@ -1294,10 +1066,22 @@ async function realStoryboard(
       }
     }
 
-    const subjectSystem = `你是人物设定提炼子智能体。只从完整剧本「## 人物」提炼每一个独立小节，以及会实际入镜、入遗物/画像、或形成可见压力的人物、动物、产品或关键主体，不写场景，不拆分镜，不提炼资产图或道具清单。已故父亲、未到场的对手只要人物章有 ### 就必须建档，不要因为本集没站在镜头正中而删掉。忠实保留剧本称呼；有名字又有身份称呼时，name 用最常在对白和场记里出现的短名，role 写全身份和别称，便于另一智能体用名字或身份绑定。人物外貌必须具体到年龄、脸型、发型、体型、服装、鞋、配饰和稳定辨识点，不允许只写“主角”。description 只锁身份外貌，不要写他所在的地点或天气：后续角色设计图一律画在无缝纯白背景的四视图上。stateVariants 写清本章内会变的东西：衣服干湿、污渍、饥饿、跛行、手里的食物；没有变化就写单一状态。${productNote}
-voicePrompt 是这个角色开口说话时的音色与表达，必须自动写、不许空着：kind 为 person 的角色都要写，按「年龄性别 + 音色质地（沙哑/清亮/温吞/鼻音重等）+ 语速与力度 + 情绪基调 + 身份口音或口头习惯」写成一句中文，25–60 字，能直接当配音导演给演员的指令。同一个角色全片只写一条，不要每场换声线；动物和产品（kind 为 animal/other）写空字符串。\n只输出 JSON：{"subjects":[{"name":"短名","kind":"person|animal|other","description":"具体外貌锁定，不含场景","role":"身份、剧情作用和别称","stateVariants":"本集内状态变化，没有写单一状态","voicePrompt":"说话时的音色与表达，非人物写空","fromReference":false}]}。输出前自行检查：人物章每一个 ### 都单独建档；有台词、有动作或被镜头看见的人不能并成路人；每个 person 角色都有 voicePrompt。`
+    const subjectSystem = `你是剧本资产分类与角色设定提炼助手。通读完整剧本，在同一轮里分别返回 subjects（角色）和 props（道具），先判断类别，再写设定。
+【分类边界】
+- subjects 只放人、动物、以及有独立意志和行为的拟人角色。人物用 kind=person，动物/坐骑用 kind=animal。
+- 武器、双剑、法杖、车辆、产品和普通物品放 props。被使用、飞行、变形、反复特写或推动剧情，不代表它是角色；无自主意志的魔法武器仍是道具。
+- 只有会自主说话、思考或决定行动的机器人/器灵等才可用 kind=other、entityType=character；characterEvidence 必须引用证明其人格或自主行为的剧本原句。不能拿被投掷、被挥舞等被动动作作证。
+- 例如：王昭君/干将/莫邪是 person，战熊/马是 animal，双剑/法杖是 props。普通产品即使出现在参考图里也归 props。
+- 不要把人或动物遗漏，也不要因候选名单里写了某个物件就照抄成角色。同一角色的别称合并到 role；同名人物与武器用明确称呼区分。
+【角色设定】
+逐一提取有名字、有台词、有动作或明确列在人物章的角色；人物章里未到场或已故角色也保留。description 只记录剧本或参考分析明确的年龄、外貌、服装、配饰，不填原文没有的疤痕、年龄、颜色或材质；未指定的外观留给下一步美术设计。不写地点天气，不编造剧本以外的关系。role 写身份、剧情作用与别称。stateVariants 写本章内状态变化，没有则写单一状态。人物 voicePrompt 写成25–60字中文音色与表达指令；动物和其他角色留空。不要因人数超过8个而截断。
+【道具设定】
+只保留反复出现、被寻找、交接或反复特写的独立物件，不把常规服装、发型、地点和特效当道具。name 用剧本短名，description 只记录原文明示的形状、材质、颜色、新旧和辨识点，未写明的不要编造。没有道具也必须返回 props:[]。
+【参考信息，只用于外观核对，分类必须遵循以上边界】
+${productNote.replace('列为 kind=other', '放入 props')}
+只输出 JSON：{"subjects":[{"name":"短名","entityType":"character","kind":"person|animal|other","characterEvidence":"other角色的人格或自主行为原句，其他可空","description":"具体外貌","role":"身份和别称","stateVariants":"单一状态","voicePrompt":"人物音色，非人物留空","fromReference":false}],"props":[{"name":"物件短名","description":"形状、材质、颜色和辨识点"}]}。subjects 与 props 必须都是数组，类别不能混放，不写场景或分镜。`
 
-    const sceneSystem = `你是场景与视觉设定提炼子智能体。只提炼本集会拍到的**地点**，不写人物，不拆分镜。
+    const sceneSystem = `你是场景事实提炼助手。只提炼本集会拍到的**地点**和剧本明确的环境事实，不写人物，不拆分镜；未明确的空间、尺寸、材质、光照留给下一轮美术设计，不自行补造。
 地点来源优先：剧本「## 环境与场景」下的地点；其次场记行「内景｜地点｜天气」或「外景｜地点｜」。同一地点只建一条，不要按「场景一、场景二」每场复制一条。
 scene.name 用地点短名（如旧仓房、公益饭堂院子），不要用「场景一」。
 每个地点写无人时的空间：地面、建筑、天气、光、年代物件。
@@ -1307,6 +1091,7 @@ ${stylePriority}
 顶层必须是对象，scenes 必须是非空数组。不要套 data/result，不要把 scenes 写成对象。`
 
 
+    let extractionDirection = input.existingAssetArtDirection
     let subjectPart: { raw: any; model?: string } = {
       raw: { subjects: input.existingSubjects || [] }
     }
@@ -1315,27 +1100,46 @@ ${stylePriority}
     }
 
     if (stageOrder[startAt] <= stageOrder.subjects) {
-      onProgress?.('第 1/3 步：只提炼人物角色…')
-      const playPeople = extractSubjectsFromPlay(play)
-      if (playPeople.length) {
-        log(`✓ 从剧本文字抽出 ${playPeople.length} 个角色，不走模型`)
-        onProgress?.(`剧本里已有人物设定，直接落下 ${playPeople.length} 个角色`)
-        subjectPart = { raw: { subjects: playPeople }, model: parallelModel }
-      } else {
-        subjectPart = await runPart('人物', subjectSystem, 4000, PLAY_LLM_TIMEOUT_MS)
-      }
-      const rows = Array.isArray(subjectPart.raw?.subjects) ? subjectPart.raw.subjects : playPeople
-      if (!rows.length) throw new Error('提炼人物失败：剧本里没有人物节或对白名，模型也没给出名单')
-      const normalized = normalizeStoryboard(
-        { subjects: rows, scenes: [], shots: [] },
-        { style: input.style, topic: input.topic, content: input.content, keywords: input.keywords, maxShotDuration: input.maxShotDuration }
+      onProgress?.('第 1/3 步：提炼人物和反复出现的道具…')
+      const candidates = extractSubjectsFromPlay(play).map(({ name, description, role }) => ({ name, description, role }))
+      onProgress?.('正在统一分类人物、动物和道具，并补全角色设定…')
+      subjectPart = await runPart(
+        '人物与道具', subjectSystem, 8000, PLAY_LLM_TIMEOUT_MS,
+        hasExtractedAssetLists,
+        '上一轮资产 JSON 不完整。请重新输出 subjects 和 props 两个数组。每个角色必须有 name 和 kind（person/animal/other）；道具不能放入 subjects，没有道具也要输出 props:[]。',
+        `${common}\n\n本地解析的候选线索（不是已确认的分类，请核对全文、补齐遗漏）：\n${JSON.stringify(candidates)}`
       )
-      await input.onExtractStage?.('subjects', { subjects: normalized.subjects, scenes: [], shots: [] })
+      const classified = partitionExtractedAssets(subjectPart.raw, play)
+      if (!classified.subjects.length) throw new Error('提炼人物失败：没有确认到人物或动物；此前节点保持不变，请检查剧本或重试')
+      if (classified.movedToProps.length) {
+        onProgress?.(`已纠正物件分类：${classified.movedToProps.join('、')}，按道具规则处理`)
+      }
+      const normalized = normalizeStoryboard(
+        { subjects: classified.subjects, scenes: [], shots: [] },
+        { style: input.style, topic: input.topic, content: input.content, keywords: input.keywords, maxShotDuration: input.maxShotDuration, subjectLimit: classified.subjects.length }
+      )
+      let props = classified.props
+      const assets = designAssets(normalized.subjects || [], props)
+      onProgress?.('名单已确认，正在统一美术方向并设计人物、动物与道具…')
+      const designPart = await runPart(
+        '资产美术设计', assetDesignSystem, Math.min(24000, Math.max(8000, assets.length * 1100)), PLAY_LLM_TIMEOUT_MS,
+        raw => { try { normalizeAssetDesign(raw, assets, play); return true } catch { return false } },
+        '请重新输出完整的 direction 与 designs。每个输入 assetKey 恰好一次，所有结构/配色/材料字段须非空，sourceFacts 必须逐字引用剧本真实片段，additions 单独列出美术补全。',
+        JSON.stringify({script:play,style:assetStyleBrief({content:play,style:input.style,topic:input.topic}) || styleCn,
+          existingDirection:input.existingAssetArtDirection,assets,existingSubjects:input.existingSubjects,existingProps:input.existingProps,referenceAnalysis:productNote})
+      )
+      const designed = normalizeAssetDesign(designPart.raw, assets, play)
+      extractionDirection = designed.direction
+      normalized.subjects = (normalized.subjects || []).map(asset => applyAssetDesign(asset, designed.designs.get(`subject:${asset.id}`)!))
+      props = props.map(asset => applyAssetDesign(asset, designed.designs.get(`prop:${asset.id}`)!))
+      subjectPart.raw = { subjects: normalized.subjects, props }
+      await input.onExtractStage?.('subjects', { subjects: normalized.subjects, props, assetArtDirection:designed.direction, scenes: [], shots: [] })
+      if (props.length) onProgress?.(`✓ 已提炼 ${props.length} 个反复出现的道具`)
       onProgress?.(`✓ 已保存 ${normalized.subjects?.length || 0} 个角色`)
       if (stopAfter === 'subjects') {
         onProgress?.('人物阶段完成。下一步由你确认后再提炼场景。')
         return {
-          result: { subjects: normalized.subjects, scenes: [], shots: [] },
+          result: { subjects: normalized.subjects, props, assetArtDirection:designed.direction, scenes: [], shots: [] },
           model: subjectPart.model || parallelModel
         }
       }
@@ -1344,11 +1148,11 @@ ${stylePriority}
     }
 
     if (stageOrder[startAt] <= stageOrder.scenes) {
-      onProgress?.('第 2/3 步：只提炼场景锚点…')
+      onProgress?.('第 2/3 步：确认地点并设计场景空间…')
       const playScenes = extractLocationsFromPlay(play)
       if (playScenes.length) {
-        log(`✓ 从剧本文字抽出 ${playScenes.length} 个地点，不走模型`)
-        onProgress?.(`剧本里已有地点，直接落下 ${playScenes.length} 个场景`)
+        log(`✓ 从剧本文字抽出 ${playScenes.length} 个地点，继续统一空间美术设计`)
+        onProgress?.(`剧本里已有地点，先确认 ${playScenes.length} 个场景，再补齐空间设计`)
         scenePart = { raw: { scenes: playScenes }, model: parallelModel }
       } else {
         const sceneUser = `主题：${input.topic || '（未填）'}
@@ -1376,8 +1180,22 @@ ${extractPlayForSceneStage(play)}`
       if (!rows.length) throw new Error('提炼场景失败：剧本里没有「环境与场景」或「内景｜地点」，模型也没给出地点。人物节点已经保留。')
       const normalized = normalizeStoryboard(
         { ...scenePart.raw, subjects: subjectPart.raw.subjects || [], scenes: rows, shots: [] },
-        { style: input.style, topic: input.topic, content: input.content, keywords: input.keywords, maxShotDuration: input.maxShotDuration }
+        { style: input.style, topic: input.topic, content: input.content, keywords: input.keywords, maxShotDuration: input.maxShotDuration, sceneLimit: rows.length }
       )
+      const sceneAssets = designScenes(normalized.scenes || [])
+      onProgress?.('地点已确认，正在补齐空间布局、尺度、建筑材质、地标与光源…')
+      const designPart = await runPart(
+        '场景美术设计', sceneDesignSystem, Math.min(30000, Math.max(9000, sceneAssets.length * 1500)), PLAY_LLM_TIMEOUT_MS,
+        raw => { try { normalizeSceneDesign(raw, sceneAssets, play, extractionDirection); return true } catch { return false } },
+        '请重新输出完整 direction 和 designs。已有 existingDirection 时各字段原样沿用；每个 sceneKey 恰好一次，所有空间设计字段非空；sourceFacts 逐字引用剧本，additions 单独列出补全。',
+        JSON.stringify({script:play,style:assetStyleBrief({content:play,style:input.style,topic:input.topic}) || styleCn,
+          existingDirection:extractionDirection,scenes:sceneAssets,existingScenes:input.existingScenes,referenceAnalysis:productNote})
+      )
+      const designed = normalizeSceneDesign(designPart.raw, sceneAssets, play, extractionDirection)
+      extractionDirection = designed.direction
+      normalized.scenes = (normalized.scenes || []).map(scene => applySceneDesign(scene, designed.designs.get(`scene:${scene.id}`)!))
+      normalized.assetArtDirection = designed.direction
+      scenePart = {raw:{...normalized,shots:[]},model:designPart.model || scenePart.model}
       await input.onExtractStage?.('scenes', { ...normalized, shots: [] })
       onProgress?.(`✓ 已保存 ${normalized.scenes?.length || 0} 个场景`)
       if (stopAfter === 'scenes') {
@@ -1391,234 +1209,17 @@ ${extractPlayForSceneStage(play)}`
       onProgress?.(`✓ 已有 ${input.existingScenes?.length || 0} 个场景，从已保存结果继续`)
     }
 
-    onProgress?.('第 3/3 步：按场次拆成小组并发写分镜…')
-    const subjectNames = (Array.isArray(subjectPart.raw?.subjects) ? subjectPart.raw.subjects : [])
-      .map((item: { name?: unknown }) => String(item?.name || '').trim())
-      .filter(Boolean)
-    const sceneNames = extractSceneRows(scenePart.raw)
-      .map((item: { name?: unknown }) => String(item?.name || '').trim())
-      .filter(Boolean)
-    // 目标总时长 → 全片镜数预算 → 工作包数。没有目标时长时退回按字数切。
-    const targetDurationSec =
-      Number(input.targetDurationSec) || extractTargetDurationSec(input.topic, input.content)
-    const totalShotBudget = shotBudgetFromDuration(targetDurationSec, shotDurationLimit(input))
-    const targetBatches = totalShotBudget ? Math.max(1, Math.ceil(totalShotBudget / SHOTS_PER_BATCH)) : 0
-    const workBatches = buildShotWorkBatches(play, targetBatches)
-    if (!workBatches.length) throw new Error('剧本正文为空，无法拆分镜')
-    onProgress?.(
-      totalShotBudget
-        ? `目标成片 ${targetDurationSec} 秒 → 预算 ${totalShotBudget} 镜 → 拆成 ${workBatches.length} 个工作包，同时运行 ${Math.min(SHOT_BATCH_CONCURRENCY, workBatches.length)} 个小组…`
-        : `已拆成 ${workBatches.length} 个剧情工作包；每包最多 ${SHOTS_PER_BATCH} 镜，同时运行 ${Math.min(SHOT_BATCH_CONCURRENCY, workBatches.length)} 个小组…`
-    )
-    const directives = extractPlayDirectives(play)
-    const batchShots: Array<Record<string, unknown>[] | undefined> = new Array(workBatches.length)
-    const batchModels: Array<string | undefined> = new Array(workBatches.length)
-    // 按「剩余预算 / 剩余包数」给每个工作包配额，保证全片不超总镜数。
-    const perBatchBudget = (index: number) => {
-      if (!totalShotBudget) return undefined
-      const rest = workBatches.length - index
-      if (rest <= 0) return 1
-      const used = batchShots.slice(0, index).reduce((sum, rows) => sum + (rows?.length || 0), 0)
-      const remaining = Math.max(1, totalShotBudget - used)
-      return Math.max(1, Math.min(SHOTS_PER_BATCH, Math.ceil(remaining / rest)))
-    }
-    const failed: Array<{ index: number; label: string; error: string }> = []
-    let completed = 0
-    let persistedPrefix = 0
-    let persistQueue = Promise.resolve()
-    const subjectRows = Array.isArray(subjectPart.raw?.subjects) ? subjectPart.raw.subjects : []
-    const sceneRows = extractSceneRows(scenePart.raw)
-    const normalizedFromFinishedBatches = (onlyContiguousPrefix = false) => {
-      const rows = onlyContiguousPrefix
-        ? batchShots.slice(0, persistedPrefix)
-        : batchShots
-      const shots = rows.flatMap((batch) => batch || [])
-      return normalizeStoryboard(
-        { ...scenePart.raw, subjects: subjectRows, scenes: sceneRows, shots },
-        { style: input.style, topic: input.topic, content: input.content, keywords: input.keywords, maxShotDuration: input.maxShotDuration }
-      )
-    }
-    const landFinishedBatch = async (
-      index: number,
-      result: { shots: Record<string, unknown>[]; model?: string }
-    ) => {
-      batchShots[index] = result.shots
-      batchModels[index] = result.model
-      completed++
-      input.onBatchDone?.(index, result.shots, result.model)
-      while (batchShots[persistedPrefix]) persistedPrefix++
-      if (persistedPrefix > 0 && index < persistedPrefix) {
-        const partial = normalizedFromFinishedBatches(true)
-        const completedSnapshot = completed
-        onProgress?.(`✓ 小组 ${completed}/${workBatches.length} 完成，按剧本顺序累计 ${partial.shots.length} 镜，正在写入画布…`)
-        persistQueue = persistQueue.then(() =>
-          input.onExtractStage?.('shots', partial, {
-            partial: true,
-            completed: completedSnapshot,
-            total: workBatches.length
-          })
-        )
-        await persistQueue
-      } else {
-        onProgress?.(`✓ 小组 ${completed}/${workBatches.length} 完成；等待前一段后按镜号写入`)
-      }
-    }
-
-    await mapLimit(
-      workBatches,
-      SHOT_BATCH_CONCURRENCY,
-      async (batch, index) => {
-        // 断点续跑：这个工作包上次已经完成，直接复用结果，不重复消耗 token。
-        const resumed = input.resumeBatchShots?.[index]
-        if (resumed?.length) {
-          onProgress?.(`↩ ${batch.label} 已有断点结果，直接续用（${resumed.length} 镜）`)
-          await landFinishedBatch(index, { shots: resumed })
-          return
-        }
-        try {
-          const result = await generateShotWorkBatch(
-            input,
-            parallelModel,
-            batch,
-            subjectNames,
-            sceneNames,
-            directives,
-            false,
-            perBatchBudget(index),
-            totalShotBudget || undefined,
-            targetDurationSec || undefined
-          )
-          await landFinishedBatch(index, result)
-        } catch (error) {
-          if (isAbortError(error) && !isTimeoutAbort(error)) throw error
-          failed.push({
-            index,
-            label: batch.label,
-            error: (error as Error).message.split('\n')[0]
-          })
-          onProgress?.(`⚠ ${batch.label} 并发首轮未完成；其他小组继续`)
-        }
-      },
-      input.signal
-    )
-    await persistQueue
-
-    if (failed.length) {
-      const retryRows = [...failed].sort((a, b) => a.index - b.index)
-      failed.length = 0
-      onProgress?.(`有 ${retryRows.length} 个小组未完成，已自动降为单路逐个重试，避免接口并发限流…`)
-      for (const item of retryRows) {
-        throwIfAborted(input.signal)
-        const batch = workBatches[item.index]
-        try {
-        const result = await generateShotWorkBatch(
-          input,
-          parallelModel,
-          batch,
-          subjectNames,
-          sceneNames,
-          directives,
-          true,
-          perBatchBudget(item.index),
-          totalShotBudget || undefined,
-          targetDurationSec || undefined
-        )
-        await landFinishedBatch(item.index, result)
-        } catch (error) {
-          if (isAbortError(error) && !isTimeoutAbort(error)) throw error
-          failed.push({
-            index: item.index,
-            label: item.label,
-            error: (error as Error).message.split('\n')[0]
-          })
-          onProgress?.(`⚠ ${item.label} 单路重试仍失败；继续处理下一包`)
-        }
-      }
-      await persistQueue
-    }
-
-    let rawShots = batchShots.flatMap((rows) => rows || [])
-    // 兜底：模型超发时按预算截断，宁可少一镜也不让成片时长失控。
-    if (totalShotBudget && rawShots.length > totalShotBudget) {
-      onProgress?.(
-        `⚠ 模型给出 ${rawShots.length} 镜，超出 ${targetDurationSec} 秒的 ${totalShotBudget} 镜预算，按剧本顺序保留前 ${totalShotBudget} 镜`
-      )
-      rawShots = rawShots.slice(0, totalShotBudget)
-    }
-    if (!rawShots.length) {
-      throw new Error(`所有分镜小组均失败。人物和场景已保留；请重试拆分镜。${failed[0]?.error ? `首个错误：${failed[0].error}` : ''}`)
-    }
-    if (!subjectRows.length) {
-      const names = new Set<string>()
-      for (const shot of rawShots) {
-        for (const name of Array.isArray(shot?.subjectNames) ? shot.subjectNames : []) {
-          if (String(name || '').trim()) names.add(String(name).trim())
-        }
-        const speaker = String(shot?.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()
-        if (speaker) names.add(speaker)
-      }
-      subjectRows.push(
-        ...[...names].slice(0, 8).map((name) => ({
-          name,
-          kind: 'person',
-          description: `${name}，外貌与服装细节待在画布补充`,
-          role: '由分镜对白和动作识别出的出场人物',
-          stateVariants: '单一状态'
-        }))
-      )
-    }
-    if (!sceneRows.length) {
-      const names = [...new Set(rawShots.map((shot) => String(shot?.sceneName || '').trim()).filter(Boolean))]
-      sceneRows.push(
-        ...names.slice(0, 8).map((name) => ({
-          name,
-          description: `${name}，空间结构、地面材质、主锚与光线细节待在画布补充`,
-          mainAnchor: '场景中心视觉焦点',
-          anchors: '全景；主锚；地面站位区；光源',
-          lighting: '与本场剧情匹配的主光源'
-        }))
-      )
-    }
-
-    if (failed.length) {
-      const partial = normalizedFromFinishedBatches()
-      await input.onExtractStage?.('shots', partial, {
-        partial: true,
-        completed,
-        total: workBatches.length
-      })
-      throw new Error(
-        `${failed.length}/${workBatches.length} 个分镜小组失败；其余 ${rawShots.length} 镜已经保存。失败段：${failed.map((item) => item.label).join('、')}`
-      )
-    }
-    onProgress?.(`✓ ${workBatches.length} 个小组全部完成，共拆出 ${rawShots.length} 镜`)
-    const merged = {
-      ...scenePart.raw,
-      subjects: subjectRows,
-      scenes: sceneRows,
-      shots: rawShots
-    }
-    const parsed = normalizeStoryboard(merged, {
-      style: input.style,
-      topic: input.topic,
-      content: input.content,
-      keywords: input.keywords,
-      maxShotDuration: input.maxShotDuration
-    })
-    const warnings = storyboardQualityIssues(parsed, input)
-    if (warnings.length) {
-      log(`⚠ 并行提炼完成，保留可编辑稿并提示 ${warnings.length} 项：${warnings.join('；')}`)
-      onProgress?.(`分阶段提炼完成；有 ${warnings.length} 项可在画布继续调整`)
-    } else {
-      onProgress?.('人物、场景、分镜均已完成并绑定…')
-    }
-    await input.onExtractStage?.('shots', parsed, {
-      partial: false,
-      completed: workBatches.length,
-      total: workBatches.length
-    })
-    const usedModel = batchModels.find(Boolean) || subjectPart.model || scenePart.model || parallelModel
-    return { result: parsed, model: usedModel }
+    const targetDurationSec = Number(input.targetDurationSec) || extractTargetDurationSec(input.topic, input.content)
+    const planned = await generatePlannedStoryboard({
+      ...input,
+      existingSubjects: subjectPart.raw.subjects || [],
+      existingScenes: extractSceneRows(scenePart.raw),
+      existingProps: subjectPart.raw.props || input.existingProps || [],
+      existingAssetArtDirection: extractionDirection,
+      referenceAnalysis: productNote
+    }, parallelModel, targetDurationSec, shotDurationLimit(input), onProgress)
+    bindShotVoiceHints(planned.shots, planned.subjects || [])
+    return {result:planned,model:parallelModel}
   }
 
   const budgetSec =
@@ -2151,6 +1752,9 @@ export function normalizeStoryboard(
     content?: string
     keywords?: string[]
     maxShotDuration?: number
+    /** 完整剧本提炼保留全体角色，其他生成入口沿用默认上限。 */
+    subjectLimit?: number
+    sceneLimit?: number
   } | VisualStyle = 'cinematic'
 ): StoryboardResult {
   const options =
@@ -2194,7 +1798,7 @@ export function normalizeStoryboard(
     const n = String(s?.name || '').trim()
     return n && !isFieldLabelName(n)
   })
-  const subjects: Subject[] = subjectRows.slice(0, 8).map((s: any, i: number) => ({
+  const subjects: Subject[] = subjectRows.slice(0, options.subjectLimit ?? 8).map((s: any, i: number) => ({
     id: `sub_${i + 1}`,
     name: String(s?.name || `角色${i + 1}`).trim() || `角色${i + 1}`,
     kind: asKind(s?.kind),
@@ -2205,7 +1809,7 @@ export function normalizeStoryboard(
     fromReference: Boolean(s?.fromReference)
   }))
 
-  const scenes: Scene[] = rawScenes.slice(0, 8).map((s: any, i: number) => ({
+  const scenes: Scene[] = rawScenes.slice(0, options.sceneLimit ?? 8).map((s: any, i: number) => ({
     id: `scn_${i + 1}`,
     name: String(s?.name || `场景${i + 1}`).trim() || `场景${i + 1}`,
     description: String(s?.description || '').trim(),
@@ -2525,6 +2129,15 @@ export function storyboardToShots(
 ): Shot[] {
   return result.shots.map((s, i) => ({
     id: `${prefix}_${Date.now()}_${i}`,
+    sourceKey: s.sourceKey,
+    sourceBeatIds: s.sourceBeatIds,
+    sourceExcerpt: s.sourceExcerpt,
+    propIds: s.propIds,
+    cutReason: s.cutReason,
+    startState: s.startState,
+    endState: s.endState,
+    extractionSignature: s.extractionSignature,
+    storyboardValidation: s.storyboardValidation,
     index: i,
     title: s.title,
     visualPrompt: s.visualPrompt,
@@ -2575,89 +2188,6 @@ export interface PlayRunResult {
   result: PlayDraftResult
   source: StoryboardSource
   model?: string
-}
-
-function playBibleGaps(md: string): string[] {
-  const t = md || ''
-  const gaps: string[] = []
-  if (!/##\s*(故事背景|本章承接)/.test(t)) gaps.push('故事背景（一句话故事、对抗引擎、完整梗概；禁止高潮切片）')
-  else {
-    if (!/一句话故事/.test(t)) gaps.push('故事背景必须写明「一句话故事」')
-    if (!/对抗引擎/.test(t)) gaps.push('故事背景必须写明「对抗引擎」（对手是谁、要什么、如何抬高代价）')
-    if (/本片从|本段从哪一帧|从.*瞬间开始/.test(t) && !/完整梗概/.test(t)) {
-      gaps.push('故事背景被写成高潮切片，必须补完整梗概：开端、对手、递进阻力、高潮选择、结局')
-    }
-  }
-  if (!/##\s*人物/.test(t)) {
-    gaps.push('人物（主角、对手、关键亲人；每人含欲望/恐惧/弧光/视觉锚点）')
-  } else {
-    if (!/欲望/.test(t) || !/恐惧/.test(t) || !/弧光/.test(t)) {
-      gaps.push('人物小传缺少欲望、恐惧或弧光，按编剧手册补全每人字段')
-    }
-    const people = t.split(/##\s*人物/)[1]?.split(/##\s+/)[0] || ''
-    const charCount = (people.match(/^###\s+/gm) || []).length
-    const looksLikeAd = /口播|带货|产品演示/.test(t)
-    if (!looksLikeAd && charCount > 0 && charCount < 3) {
-      gaps.push('人物表过薄：除路人外必须有主角、对手、关键亲人/导师；已故父亲和活人对手也要建档，不能只留两人高潮对手戏')
-    }
-  }
-  if (!/##\s*环境与场景/.test(t) && !/##\s*场景\s*$/m.test(t)) {
-    gaps.push('环境与场景（无人时的空间、天气、年代肌理）')
-  }
-  const sceneCount = (t.match(/##\s*场景[一二三四五六七八九十百0-9]/g) || []).length
-  if (sceneCount > 0 && !/场次任务/.test(t)) {
-    gaps.push('每场必须有场次任务（目标 / 阻力 / 结果）')
-  }
-  const tableHits = t.match(/\*\*口播\*\*/g)?.length || 0
-  if (tableHits >= 3) gaps.push('把口播/画面/时长四格改写成连续动作和对白，不要再填表')
-  const looksLikeAd = /口播|带货|产品演示/.test(t)
-  const quotes = t.match(/「[^」]{2,}」/g)?.length || 0
-  const namedLines = t.match(/\*\*[^*：\n]{1,16}：\*\*/g)?.length || 0
-  if (!looksLikeAd && sceneCount >= 3 && quotes + namedLines < Math.max(6, sceneCount)) {
-    gaps.push('对白过少：这是影视剧不是默片。相认、唤名、对峙、劝阻、问答必须写出可念的对白往来，禁止把前情塞进一句成年旁白、其余场次全哑巴')
-  }
-  if (/成年[^「\n]{0,8}：/.test(t) && quotes < 4) {
-    gaps.push('禁止用「成年某某」旁白代替出镜对白；让本场人物自己开口')
-  }
-  return gaps
-}
-
-async function fillPlayBibleIfThin(
-  draft: PlayDraftResult,
-  input: StoryboardInput,
-  model: string
-): Promise<PlayDraftResult> {
-  if (input.playMode === 'continue') return draft
-  const gaps = playBibleGaps(draft.playMarkdown)
-  if (!gaps.length) return draft
-  try {
-    log(`⚠ 剧本缺少设定节，补写一次：${gaps.join('；')}`)
-    const repair = await callLLM({
-      messages: [
-        {
-          role: 'system',
-          content: `你是影视编剧。用户已经有一稿，但缺故事引擎、设定或对白。补全下列缺失。允许增补人物小传、对抗引擎、对手/亲人入镜场次，并补出可念的出镜对白（**人物名：**「原词」）；已有好场次尽量保留原文，但高潮切片必须补回被抽掉的对抗与关键人物，默片必须补回相认/对峙/问答的对白往来，不能只在背景里加一句名字，也不能改成成年旁白。${PLAY_MARKDOWN_SPEC}\n只输出 JSON：{"playMarkdown":"..."}。`
-        },
-        {
-          role: 'user',
-          content: `必须补上：\n- ${gaps.join('\n- ')}\n\n用户要求：\n${input.topic}\n${input.content}\n\n待补剧本：\n${draft.playMarkdown}`
-        }
-      ],
-      model,
-      temperature: 0.3,
-      jsonMode: true,
-      maxTokens: 24576,
-      signal: input.signal,
-      timeoutMs: PLAY_LLM_TIMEOUT_MS
-    })
-    const repaired = await parseJsonWithModelRepair(repair.content, input, '剧本设定补全')
-    const playMarkdown = String(repaired?.playMarkdown || '').trim()
-    if (playMarkdown.length < draft.playMarkdown.length * 0.8) return draft
-    return { ...draft, playMarkdown }
-  } catch (error) {
-    log(`⚠ 剧本设定补全失败，保留首稿：${(error as Error).message}`)
-    return draft
-  }
 }
 
 function mockPlayFromBrief(input: StoryboardInput): PlayDraftResult {
@@ -2883,7 +2413,7 @@ function playScaleBrief(targetSec: number | undefined): string {
 }
 
 async function realGeneratePlay(input: StoryboardInput): Promise<{ result: PlayDraftResult; model?: string }> {
-  const directorPlaybook = getSkillBody('storyboard-director')
+  const directorPlaybook = [getSkillBody('storyboard-director'), input.skillPrompt].filter(Boolean).join('\n\n')
   const screenwriterPlaybook = getSkillBody('ai-short-film-screenwriter')
   const look = lookFromTexts(input.style, input.topic, input.content, input.keywords)
   const styleCn = styleLabel(look.style)
@@ -2898,6 +2428,7 @@ async function realGeneratePlay(input: StoryboardInput): Promise<{ result: PlayD
   const targetSec =
     Number(input.targetDurationSec) || extractTargetDurationSec(input.topic, input.content, hint)
   const scaleBrief = playScaleBrief(targetSec)
+  const confirmedScope = `【本次优先约束】用户确认的原文、人物、台词、时长、结尾与交付范围优先于手册默认模板。不得为满足默认模板新增亲人、导师、场次或对白；原文只有两人、无对白或只需一场时照原文执行。背景与小传从简。${targetSec > 0 ? `全稿含背景和小传控制在 ${Math.max(1200, Math.round(targetSec * 28))} 字以内。` : ''}直接交付完整成稿，不输出推演、自检过程或下一阶段产物。`
 
   const messages: LLMMessage[] = continueMode
     ? [
@@ -2922,17 +2453,9 @@ ${PLAY_MARKDOWN_SPEC}
 - 说话镜头先看动作、空间关系、环境信息和情绪节奏，再决定景别。表情是重点时可以收近；关系、动作或环境更重要时保留中景、双人或多人同框。禁止把所有说话镜头模板化为特写，并明确谁在说、其他人怎么反应。
 - 不要输出 subjects/scenes/shots JSON。
 
-【输出 JSON】
-{
-  "topic": "<沿用或微调短标题>",
-  "playMarkdown": "<完整 Markdown 剧本：旧内容 + 新场，结构不变>",
-  "aesthetic": "<一两句人话，全片味道>",
-  "styleBrief": "<这片图啥、凭什么不划走>",
-  "colorPalette": "<能看见的颜色>",
-  "lightingNote": "<时辰和光从哪来>"
-}
+直接输出完整 Markdown 剧本，不要 JSON，不要解释或代码围栏。
 
-画风「${mediumPhrase || styleCn}」融进新场画面。只输出合法 JSON。`
+画风「${mediumPhrase || styleCn}」融进新场画面。只输出 Markdown 剧本正文。`
         },
         {
           role: 'user',
@@ -2971,21 +2494,12 @@ ${SPEAKER_STAGING_RULES}
 目标：一份能直接给人读的 Markdown 剧本，方便用户改字；下一轮才会从剧本提炼画布节点。
 传说/IP/完整短片必须写全对抗引擎与关键人物，禁止压成两人高潮切片。有人物交流的场必须有出镜对白，禁止默片，禁止用成年旁白复述前情。
 
-【输出 JSON】
-{
-  "topic": "<短标题>",
-  "playMarkdown": "<完整 Markdown 剧本，见下方结构>",
-  "aesthetic": "<一两句人话，全片味道>",
-  "styleBrief": "<这片图啥、凭什么不划走>",
-  "colorPalette": "<能看见的颜色>",
-  "lightingNote": "<时辰和光从哪来>"
-}
-
-playMarkdown 必须用简体中文。
+直接输出完整 Markdown 剧本，不要 JSON，不要解释或代码围栏。
+剧本必须用简体中文。
 ${PLAY_MARKDOWN_SPEC}
 说话构图：按画面感、动作、空间关系和情绪节奏选择景别。需要强调细微表情时可以中近景、近景或特写；需要保留人物关系、动作路径或环境信息时应继续使用中景、双人或多人同框。不要因为人物开口就机械切特写，但要明确当前谁说话、其他人如何反应，不能所有人一起张嘴。
 事实保真：带货/口播不新增原文没有的价格、功效。改编传说或完整短片时，母题里构成因果的人物（父母、对手、导师、执法者）必须建档并进入剧情，不算「新增人物关系」。对白像人在场上说话，不要旁白腔，不要默片。画风「${mediumPhrase || styleCn}」融进画面描述，不要单独堆技法套话。
-只输出合法 JSON。`
+只输出 Markdown 剧本正文。`
         },
         {
           role: 'user',
@@ -3006,6 +2520,7 @@ ${input.keywords?.length ? `关键词：${input.keywords.join('、')}` : ''}
         }
       ]
 
+  for (const message of messages) if (message.role === 'system') message.content += '\n\n' + confirmedScope
   const { model: cfgModel } = getLlmConfig()
   const model = resolvePlayModel(input) || cfgModel
   log(`→ ${continueMode ? '续写剧本' : '写剧本'} LLM: ${model}`)
@@ -3013,29 +2528,20 @@ ${input.keywords?.length ? `关键词：${input.keywords.join('、')}` : ''}
     messages,
     model,
     temperature: continueMode ? 0.5 : 0.45,
-    jsonMode: true,
-    maxTokens: 24576,
+    maxTokens: targetSec > 0 && targetSec <= 120 ? 8192 : 24576,
     signal: input.signal,
     timeoutMs: PLAY_LLM_TIMEOUT_MS
   })
 
-  const raw = await parseJsonWithModelRepair(resp.content, input, continueMode ? '续写剧本' : '剧本草稿')
-  let playMarkdown = String(raw?.playMarkdown || raw?.play || raw?.markdown || '').trim()
+  let playMarkdown = resp.content.trim().replace(/^```(?:markdown|md)?\s*\n/i, '').replace(/\n```\s*$/, '').trim()
   if (continueMode) {
     playMarkdown = mergeContinuedPlay(existingPlay, playMarkdown)
   }
-  if (playMarkdown.length < 80) {
-    throw new Error('剧本过短或未返回 playMarkdown，请重试')
+  if (playMarkdown.length < 80 || !/(?:^#{1,4}\s+.*(?:场景|场次|第.+场)|^\d+-\d+\s|^(?:内景|外景|内[／/]外景))/m.test(playMarkdown)) {
+    throw new ModelRequestError('模型没有返回完整分场剧本，未覆盖原稿', 'provider')
   }
-  const result: PlayDraftResult = {
-    topic: String(raw?.topic || input.topic || '短视频剧本').trim() || '短视频剧本',
-    playMarkdown,
-    aesthetic: raw?.aesthetic ? String(raw.aesthetic) : undefined,
-    styleBrief: raw?.styleBrief ? String(raw.styleBrief) : undefined,
-    colorPalette: raw?.colorPalette ? String(raw.colorPalette) : undefined,
-    lightingNote: raw?.lightingNote ? String(raw.lightingNote) : undefined
-  }
-  return { result: await fillPlayBibleIfThin(result, input, model), model: resp.model ?? model }
+  const result: PlayDraftResult = { topic: playMarkdown.match(/^#\s+(.+)$/m)?.[1]?.trim() || input.topic || '短视频剧本', playMarkdown }
+  return { result, model: resp.model ?? model }
 }
 
 /** 第一步：只生成完整剧本 Markdown，不拆节点 */
@@ -3063,7 +2569,9 @@ export async function generatePlay(
       const msg = e?.message ?? String(e)
       log(`✗ 写剧本失败：${msg}`)
       if (isAbortError(e) && !isTimeoutAbort(e)) throw e
-      throw new Error(msg.startsWith('写剧本') || msg.startsWith('模型超过') ? msg : `写剧本失败：${msg}`)
+      const message = msg.startsWith('写剧本') || msg.startsWith('模型超过') ? msg : `写剧本失败：${msg}`
+      if (e instanceof ModelRequestError) throw new ModelRequestError(message, e.code)
+      throw new Error(message)
     }
   }
 

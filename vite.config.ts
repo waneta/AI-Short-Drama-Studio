@@ -3,6 +3,8 @@ import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, URL } from 'node:url'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
+import { workspaceBridge } from './scripts/workspaces/web'
+import { piAgentBridge } from './scripts/pi-agent/web'
 import { codexBridge } from './scripts/codex-bridge'
 import { tokenPlanWebProxy } from './scripts/token-plan-proxy'
 import { autodlWebProxy } from './scripts/autodl-web-proxy'
@@ -82,14 +84,14 @@ export default defineConfig(async ({ command, mode }) => {
     plugins: [
       stripMachineEnvOnPack(),
       vue(),
-      ...(web ? [tokenPlanWebProxy(), autodlWebProxy(), volcTtsWebProxy(), codexBridge()] : []),
+      ...(web ? [tokenPlanWebProxy(), autodlWebProxy(), volcTtsWebProxy(), codexBridge(), workspaceBridge(), piAgentBridge()] : []),
       ...(web ? [] : [(await import('vite-plugin-electron/simple')).default({
         main: {
           entry: 'electron/main.ts',
           vite: {
             build: {
               rollupOptions: {
-                external: ['node:sqlite']
+                external: ['node:sqlite', '@earendil-works/pi-ai', '@earendil-works/pi-coding-agent']
               }
             }
           }
@@ -126,7 +128,7 @@ export default defineConfig(async ({ command, mode }) => {
         'Cross-Origin-Embedder-Policy': 'require-corp'
       },
       fs: {
-        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/juliu-codex-private/**'],
+        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/juliu-codex-private/**', '**/juliu-agent-private/**', '**/data/workspaces/**', path.resolve(process.env.JULIU_WORKSPACE_DIR || 'data/workspaces').replace(/\\/g,'/')+'/**', ...(process.env.JULIU_AGENT_DATA_DIR ? [path.resolve(process.env.JULIU_AGENT_DATA_DIR).replace(/\\/g,'/')+'/**'] : [])],
         // Deny rules only apply with strict enabled. Keep private bridge files off HTTP.
         strict: web,
         allow: [__dirname]

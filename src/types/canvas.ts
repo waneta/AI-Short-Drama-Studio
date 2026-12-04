@@ -4,6 +4,7 @@ import type { TaskStatus } from './pipeline'
 export type CanvasNodeType =
   | 'script'
   | 'subject'
+  | 'prop'
   | 'subjectProps'
   | 'scene'
   | 'sceneProps'
@@ -12,6 +13,7 @@ export type CanvasNodeType =
   | 'shotFrames'
   | 'shotVideo'
   | 'audio'
+  | 'audioGen'
   | 'export'
   | 'final'
   | 'groupFrame'
@@ -115,6 +117,7 @@ export interface CanvasNode {
   position: { x: number; y: number }
   data: {
     subjectId?: string
+    propId?: string
     sceneId?: string
     shotId?: string
     /** User rating, 0 clears the rating. */
@@ -129,6 +132,9 @@ export interface CanvasNode {
     referenceImageOrder?: string[]
     /** Optional standalone sound conditioning, independent of image slots and output audio. */
     referenceAudioAssetId?: string
+    ttsModel?: string
+    clonedVoiceId?: string
+    clonedVoiceModel?: string
     referenceAudioAssetIds?: string[]
     /** Stable display order across image and audio references. */
     videoReferenceOrder?: string[]

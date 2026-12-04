@@ -1,3 +1,5 @@
+import { ensureOpaqueWhiteBackground } from './imageBackground'
+import { ensureAssetSheetWhiteBackground } from '@/utils/assetSheetBackground'
 import { isSeedream5ImageModel, seedream5OutputSize } from './seedream5ImageSize'
 import { imageModelCapabilities, imageFixedSize, seedreamRequestSize } from './imageModelCapabilities'
 import { gptImageOutputSize } from './gptImageSize'
@@ -51,6 +53,8 @@ export interface ImageGenInput {
   h3CustomWidth?: number
   h3CustomHeight?: number
   quality?: string
+  /** Asset-sheet contract; other image generation keeps the provider's original background. */
+  outputBackground?: 'white'
   n?: number
   /** 原生Comfy图片默认随机；显式提供可复现同一结果。 */
   seed?: number
@@ -65,6 +69,7 @@ export interface ImageGenInput {
 
 export interface ImageGenOutput {
   generation?: GenerationRecord
+  submittedPrompt?: string
   blob: Blob
   mimeType: string
   prompt: string
@@ -77,6 +82,22 @@ const resolvedImageConfigs = new WeakMap<ImageGenInput, ReturnType<typeof getIma
 function imageConfig(input: ImageGenInput) {
   const cfg = resolvedImageConfigs.get(input) || getImageConfig(input.imageProfileId)
   return { ...cfg, model: input.model?.trim() || cfg.model }
+}
+
+/** Keep submission and result-download failures distinguishable; never resubmit a paid request here. */
+async function imageHttp(url: string, init: Parameters<typeof providerHttp>[1], phase: 'submit' | 'download') {
+  try {
+    return await providerHttp(url, init)
+  } catch (error) {
+    if (init?.signal?.aborted) throw error
+    const message = error instanceof Error ? error.message : String(error)
+    if (!/Failed to fetch|fetch failed|NetworkError|Load failed|ERR_CONNECTION|ECONNRESET|ENOTFOUND|ETIMEDOUT|socket hang up/i.test(message)) throw error
+    let host = '当前接入地址'
+    try { host = new URL(url).host } catch { /* Do not display credentials or signed URLs. */ }
+    throw new Error(phase === 'download'
+      ? `图片接口已返回结果，但下载失败（${host}）。请检查结果地址的网络连接或跨域设置。`
+      : `图片生成请求连接失败（${host}）。请检查接口地址和网络；Web 版还需要接口允许跨域访问。尚未获得响应，无法确认上游是否已受理。`)
+  }
 }
 
 async function realCustomOrComfy(input: ImageGenInput, onProgress?: (msg: string) => void): Promise<ImageGenOutput> {
@@ -102,7 +123,7 @@ async function realCustomOrComfy(input: ImageGenInput, onProgress?: (msg: string
       },
       signal: input.signal
     })
-    return { blob, mimeType, prompt: input.prompt }
+    return { blob, mimeType, prompt: input.prompt, submittedPrompt: prompt }
   }
   if (adapterType === 'comfyui-prompt' || adapterType === 'comfyui-workflow') {
     log(`→ ComfyUI 生图 · ${adapterType}`)
@@ -146,7 +167,7 @@ async function realCustomOrComfy(input: ImageGenInput, onProgress?: (msg: string
       generationTimeoutMs: actual === 'MiniMax H3 Image' ? 20 * 60_000 : undefined,
       onProgress
     })
-    return { blob, mimeType, prompt: input.prompt, generation: generation as GenerationRecord }
+    return { blob, mimeType, prompt: input.prompt, submittedPrompt: prompt, generation: generation as GenerationRecord }
   }
   throw new Error(`[image] 未知适配器 ${adapterType}`)
 }
@@ -173,7 +194,8 @@ function withGptImageQuality(prompt: string, model: string): string {
 async function imageResponseToBlob(
   data: any,
   apiKey?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  baseUrl?: string
 ): Promise<{ blob: Blob; mimeType: string }> {
   const item = data.data?.[0]
   if (!item) {
@@ -198,10 +220,13 @@ async function imageResponseToBlob(
 
   // 情况 2：url
   if (item.url) {
-    const r = await fetch(item.url, {
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
-      signal
-    })
+    const url = new URL(item.url, baseUrl)
+    // Signed CDN links need no API key; only the API's own origin may receive it.
+    const authenticated = apiKey && baseUrl && url.origin === new URL(baseUrl).origin
+    const r = await imageHttp(url.href, {
+      headers: authenticated ? { Authorization: `Bearer ${apiKey}` } : undefined,
+      signal, timeoutMs: 120_000
+    }, 'download')
     if (!r.ok) throw new Error(`下载图片失败：${r.status}`)
     const blob = await r.blob()
     return { blob, mimeType: blob.type || 'image/jpeg' }
@@ -302,7 +327,7 @@ function pickLegacySize(ar?: AspectRatio, w?: number, h?: number): string {
 }
 
 /** GPT Image always returns base64 and uses different sizes from the legacy Images API. */
-function imageApiParameters(model: string, input: ImageGenInput): { size: string; response_format?: 'b64_json'; quality?: string } {
+function imageApiParameters(model: string, input: ImageGenInput): { size: string; response_format?: 'b64_json'; quality?: string; background?: 'opaque' } {
   const gptImage = /^(gpt[-_]image(?:[-_]|$)|chatgpt-image-latest$)/i.test(model.trim())
   if (!gptImage) {
     return { size: pickLegacySize(input.aspectRatio, input.width, input.height), response_format: 'b64_json' }
@@ -311,6 +336,7 @@ function imageApiParameters(model: string, input: ImageGenInput): { size: string
   // generateImage resolves and validates the model's exact dimensions before recording or sending.
   const capability = imageModelCapabilities(imageConfig(input), model)
   return { size: `${input.width}x${input.height}`,
+    ...(input.outputBackground === 'white' ? { background: 'opaque' as const } : {}),
     ...(input.quality && capability.qualities.includes(input.quality) ? { quality: input.quality } : {}) }
 }
 
@@ -359,7 +385,7 @@ function buildPrompt(input: ImageGenInput, _withRefs: boolean): string {
       ? comfyImageWorkflowModel(JSON.parse(cfg.adapter?.workflowTemplate || '')) : undefined
     nativeFormat = actual === 'MiniMax H3 Image' ? 'h3' : actual === 'FLUX 3 Image Klein' ? 'flux3' : actual === 'Qwen-Image 2.1'
   } catch { /* Non-Comfy providers use plain image numbers. */ }
-  return withGptImageQuality(resolveImageReferenceMentions(input.prompt, input.referenceImages?.length || 0, nativeFormat), model)
+  return withGptImageQuality(resolveImageReferenceMentions(input.outputBackground === 'white' ? ensureAssetSheetWhiteBackground(input.prompt) : input.prompt, input.referenceImages?.length || 0, nativeFormat), model)
 }
 
 /** Seedream：统一走 /images/generations，优先返回 b64_json */
@@ -412,9 +438,9 @@ async function realSeedream(input: ImageGenInput): Promise<ImageGenOutput> {
   }
 
   const data = await resp.json()
-  const { blob, mimeType } = await imageResponseToBlob(data, apiKey, input.signal)
+  const { blob, mimeType } = await imageResponseToBlob(data, apiKey, input.signal, baseUrl)
   log(`✓ ${(blob.size / 1024).toFixed(1)} KB (${mimeType})`)
-  return { blob, mimeType, prompt: input.prompt }
+  return { blob, mimeType, prompt: input.prompt, submittedPrompt: fullPrompt }
 }
 
 /** OpenAI-compatible Images API: GPT Image and legacy model parameters differ. */
@@ -425,7 +451,7 @@ async function realLegacyGenerate(input: ImageGenInput): Promise<ImageGenOutput>
   }
 
   const fullPrompt = buildPrompt(input, false)
-  const resp = await fetch(`${baseUrl}/images/generations`, {
+  const resp = await imageHttp(`${baseUrl}/images/generations`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -437,16 +463,16 @@ async function realLegacyGenerate(input: ImageGenInput): Promise<ImageGenOutput>
       n: input.n ?? 1,
       ...imageApiParameters(model, input)
     }),
-    signal: input.signal
-  })
+    signal: input.signal, timeoutMs: 180_000
+  }, 'submit')
 
   if (!resp.ok) {
     throw new Error(`[image] 文生图失败 ${resp.status} ${await resp.text()}`)
   }
 
   const data = await resp.json()
-  const { blob, mimeType } = await imageResponseToBlob(data, apiKey, input.signal)
-  return { blob, mimeType, prompt: input.prompt }
+  const { blob, mimeType } = await imageResponseToBlob(data, apiKey, input.signal, baseUrl)
+  return { blob, mimeType, prompt: input.prompt, submittedPrompt: fullPrompt }
 }
 
 /** OpenAI-compatible reference image editing via /images/edits multipart. */
@@ -466,9 +492,10 @@ async function realLegacyEdit(input: ImageGenInput): Promise<ImageGenOutput> {
   const parameters = imageApiParameters(model, input)
   form.append('size', parameters.size)
   if (parameters.quality) form.append('quality', parameters.quality)
+  if (parameters.background) form.append('background', parameters.background)
   if (parameters.response_format) form.append('response_format', parameters.response_format)
 
-  const refs = input.referenceImages.slice(0, 4)
+  const refs = input.referenceImages
   for (let i = 0; i < refs.length; i++) {
     const blob = refs[i]
     const ext = blob.type.includes('png')
@@ -479,20 +506,20 @@ async function realLegacyEdit(input: ImageGenInput): Promise<ImageGenOutput> {
     form.append('image[]', blob, `ref_${i}.${ext}`)
   }
 
-  const resp = await fetch(`${baseUrl}/images/edits`, {
+  const resp = await imageHttp(`${baseUrl}/images/edits`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}` },
     body: form,
-    signal: input.signal
-  })
+    signal: input.signal, timeoutMs: 180_000
+  }, 'submit')
 
   if (!resp.ok) {
     throw new Error(`[image] 图编辑失败 ${resp.status} ${await resp.text()}`)
   }
 
   const data = await resp.json()
-  const { blob, mimeType } = await imageResponseToBlob(data, apiKey, input.signal)
-  return { blob, mimeType, prompt: input.prompt }
+  const { blob, mimeType } = await imageResponseToBlob(data, apiKey, input.signal, baseUrl)
+  return { blob, mimeType, prompt: input.prompt, submittedPrompt: fullPrompt }
 }
 
 /** Zealman 镜像文生图：POST {base}/api/workflow/generate，轮询 /api/workflow/result。地址完全以用户配置为准。 */
@@ -752,7 +779,12 @@ export async function generateImage(input: ImageGenInput, onProgress?: (msg: str
   record.model = actual || request.model || cfg.model
   try {
     const result = await runImageGeneration(request, onProgress)
-    return { ...result, generation: { ...record, ...result.generation,
+    throwIfAborted(input.signal)
+    const blob = request.outputBackground === 'white' ? await ensureOpaqueWhiteBackground(result.blob) : result.blob
+    throwIfAborted(input.signal)
+    if (blob !== result.blob) onProgress?.('已将透明背景合成为不透明纯白底')
+    return { ...result, blob, mimeType: blob.type || result.mimeType, generation: { ...record, ...result.generation,
+      ...(request.outputBackground === 'white' ? { outputBackground: 'white' as const, whiteBackgroundComposited: blob !== result.blob } : {}), prompt: result.generation?.prompt || result.submittedPrompt || result.prompt,
       elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)) } }
   } finally { resolvedImageConfigs.delete(request) }
 }

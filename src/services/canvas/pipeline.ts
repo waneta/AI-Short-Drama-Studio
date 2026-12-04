@@ -234,6 +234,8 @@ export function continueQuestion(next: PipelineStep | null, justDid: string) {
 }
 
 export const TOOL_LABEL: Record<string, string> = {
+  canvas_query: '查询画布', canvas_edit: '编辑画布',
+  save_play: '保存已确认剧本',
   generate_play: '写完整剧本',
   continue_play: '续写剧本',
   generate_storyboard: '写完整剧本',

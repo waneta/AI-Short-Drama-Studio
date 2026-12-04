@@ -1,12 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#7c3aed"/>
-      <stop offset="50%" stop-color="#ec4899"/>
-      <stop offset="100%" stop-color="#f59e0b"/>
+    <linearGradient id="tile" x1="8" y1="4" x2="58" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#262735"/><stop offset="1" stop-color="#161820"/>
+    </linearGradient>
+    <linearGradient id="portal" x1="20" y1="16" x2="46" y2="47" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D4CDFF"/><stop offset="0.5" stop-color="#A9A9F7"/><stop offset="1" stop-color="#7A8DDF"/>
+    </linearGradient>
+    <linearGradient id="floor" x1="20" y1="47" x2="44" y2="39" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#888CE3"/><stop offset="1" stop-color="#D5DBFF"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="14" fill="url(#g)"/>
-  <path d="M20 18 L20 46 L46 32 Z" fill="white" opacity="0.95"/>
-  <circle cx="48" cy="18" r="5" fill="#fef3c7"/>
+  <rect x="1" y="1" width="62" height="62" rx="17" fill="url(#tile)"/>
+  <path d="M17 46V29c0-10.5 5.7-17 15-17s15 6.5 15 17v14l-8 4V29c0-6.2-2.4-9.5-7-9.5s-7 3.3-7 9.5v21l-8-4Z" fill="url(#portal)"/>
+  <path d="m17 46 21-11 9 8-22 11-8-8Z" fill="url(#floor)"/>
+  <path d="m25 50 22-11v4L25 54v-4Z" fill="#7382CC"/>
 </svg>

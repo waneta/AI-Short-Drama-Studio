@@ -1,31 +1,42 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import AssistantQuestionCard from './AssistantQuestionCard.vue'
+import { decisionSummary, type DecisionRecord, type AssistantQuestion, type AssistantAnswer } from '@/services/assistant/decision'
 import { runAssistantTurn } from '@/services/assistant/codexEngine'
+import ContextUsageMeter from './ContextUsageMeter.vue'
+import { observeContextUsage, type ContextUsage } from '@/services/ai/contextUsage'
+import ConversationSteps from './ConversationSteps.vue'
+import ChatVoice from './ChatVoice.vue'
 import AssistantEngineSelect from './AssistantEngineSelect.vue'
 import CodexRunSelect from './CodexRunSelect.vue'
 import CodexChatHistory from './CodexChatHistory.vue'
+import AgentSkillPicker from './AgentSkillPicker.vue'
+import { maxTurnSkills, resolveSkillRequest, splitSkillRequest } from '@/skills/projectSkills'
 import { type AgentEvent, type AgentMessage } from '@/services/canvas/agent'
 import { friendlyAiError, isAbortError, isTimeoutAbort } from '@/services/ai/abort'
-import { agentConversations, appendAgentMessage, getAgentState, renameAgentConversation, setAgentAutonomy, startAgentConversation, switchAgentConversation } from '@/services/canvas/taskStore'
+import { agentConversations, appendAgentMessage, patchAgentTask, getAgentState, renameAgentConversation, replaceAgentMessages, setAgentAutonomy, startAgentConversation, switchAgentConversation } from '@/services/canvas/taskStore'
 import { estimateRequestText, estimateToolActions } from '@/services/canvas/toolRegistry'
-import { onCanvasActivity, type CanvasActivity } from '@/services/canvas/canvasBridge'
+import type { CanvasReceipt } from '@/services/canvas/canvasOperations'
+import { revealCanvas, onCanvasActivity, type CanvasActivity } from '@/services/canvas/canvasBridge'
 import { nextPipelineStep } from '@/services/canvas/pipeline'
+import { canvasNodeLabels } from '@/services/canvas/nodeLabels'
 import { useAssetsStore, useProjectStore, useSettingsStore, useToastStore } from '@/stores'
 import { desktop, isDesktop } from '@/services/desktop'
-import { autodlVideoProfileId } from '@/services/ai/runtime'
+import { autodlVideoProfileId, chatEndpoint, chatEndpointId } from '@/services/ai/runtime'
 import type { VideoGenModel } from '@/types'
+import { blobToChatImageUrl } from '@/services/ai/client'
 import type { AgentAttachment } from '@/services/canvas/attachments'
 import type { TraceRow, TraceStatus } from '@/services/canvas/agentTrace'
-import type { AgentAutonomy, AspectRatio, CanvasNode } from '@/types'
+import type { AgentAutonomy, AgentTaskRecord, AspectRatio, CanvasNode } from '@/types'
 import AgentMemoryPanel from './AgentMemoryPanel.vue'
 import AgentRichText from './AgentRichText.vue'
 import AgentTraceList from './AgentTraceList.vue'
-import AgentOrb from './AgentOrb.vue'
 import DirectorIcon from './DirectorIcon.vue'
 import { createReferencePickerScroll } from './referencePickerScroll'
 
 const props = withDefaults(
   defineProps<{
+    selectedNodeIds?: string[]
     selectedNode?: CanvasNode | null
     active?: boolean
     expanded?: boolean
@@ -39,7 +50,7 @@ const emit = defineEmits<{ close: []; expand: []; dock: []; activity: [busy: boo
 type StepStatus = TraceStatus
 
 type FeedItem =
-  | { id: string; type: 'msg'; role: 'user' | 'assistant'; content: string }
+  | { id: string; type: 'msg'; role: 'user' | 'assistant'; content: string; decision?:DecisionRecord; canvasResults?: CanvasReceipt[] }
   | { id: string; type: 'run'; rows: TraceRow[]; durationMs?: number }
 
 const feed = ref<FeedItem[]>([])
@@ -51,24 +62,50 @@ const messages = computed<AgentMessage[]>(() =>
 const input = ref('')
 const busy = ref(false)
 const approval = ref<{ text: string; resolve: (accepted: boolean) => void } | null>(null)
-function requestToolApproval(text: string): Promise<boolean> {
-  return new Promise(resolve => {
-    const signal = controller?.signal
-    const abort = () => { approval.value = null; resolve(false) }
-    const finish = (accepted: boolean) => { signal?.removeEventListener('abort', abort); approval.value = null; resolve(accepted) }
-    if (signal?.aborted) return resolve(false)
+function requestToolApproval(text: string, toolSignal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const signal = toolSignal || controller?.signal
+    let settled = false
+    const clear = () => {
+      signal?.removeEventListener('abort', abort)
+      if (approval.value?.resolve === finish) approval.value = null
+    }
+    const abort = () => {
+      if (settled) return
+      settled = true; clear()
+      reject(signal?.reason || new DOMException('确认等待已取消', 'AbortError'))
+    }
+    const finish = (accepted: boolean) => {
+      if (settled) return
+      settled = true; clear(); resolve(accepted)
+    }
+    if (signal?.aborted) { abort(); return }
     approval.value = { text, resolve: finish }
     signal?.addEventListener('abort', abort, { once: true })
   })
 }
+const pendingQuestion = ref<AssistantQuestion>()
+let submitAnswer: ((answer:AssistantAnswer) => void) | undefined
+function askUser(question: AssistantQuestion, signal: AbortSignal): Promise<AssistantAnswer> {
+  signal.throwIfAborted()
+  pendingQuestion.value = question
+  return new Promise((resolve, reject) => {
+    const clear = () => {
+      pendingQuestion.value = undefined
+      submitAnswer = undefined
+      signal.removeEventListener('abort', abort)
+    }
+    const abort = () => { clear(); reject(signal.reason) }
+    submitAnswer = answer => { clear(); resolve(answer) }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+const voice = ref<InstanceType<typeof ChatVoice>>()
+const effort = ref<'low'|'medium'|'high'>()
 const thinking = ref(false)
 const log = ref('')
 const trace = ref<TraceRow[]>([])
-const chips = ref<{ label: string; text: string }[]>([
-  { label: '拆剧本', text: '拆剧本' },
-  { label: '帮我画一张图', text: '帮我创建一个图片节点并生成：' },
-  { label: '看看进度', text: '现在画布什么情况' }
-])
+const chips = ref<{label:string; text:string}[]>([])
 const box = ref<HTMLElement | null>(null)
 const messageScroll = createReferencePickerScroll(() => box.value, 72)
 const messagesReady = ref(false), followLatest = ref(true)
@@ -89,9 +126,49 @@ const toast = useToastStore()
 const attachments = ref<AgentAttachment[]>([])
 const attachmentInput = ref<HTMLInputElement>()
 const composerInput = ref<HTMLTextAreaElement>()
+const skillPicker = ref<InstanceType<typeof AgentSkillPicker>>()
+const skillPickerOpen = ref(false)
+const skillQuery = ref<string>()
+const highlightedSkill = ref<string>()
+const composerError = ref('')
+let skillToken: { start: number; end: number } | undefined
+const skillDraft = computed(() => splitSkillRequest(input.value))
+watch(input, () => { composerError.value = '' })
 const TEXT_ATTACH_FILTERS = [
   { name: '文本文件', extensions: ['txt', 'md', 'markdown', 'fountain', 'srt', 'ass', 'lrc', 'json', 'csv'] }
 ]
+
+const readingImages = ref(0)
+const imageOnlyPrompt = '请看看我粘贴的图片。'
+
+async function pasteImages(event: ClipboardEvent) {
+  const clipboard = event.clipboardData
+  if (!clipboard) return
+  let images = Array.from(clipboard.files).filter(file => file.type.startsWith('image/'))
+  if (!images.length) {
+    images = Array.from(clipboard.items)
+      .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+      .map(item => item.getAsFile()).filter((file): file is File => file !== null)
+  }
+  if (!images.length) return
+  event.preventDefault()
+  event.stopPropagation()
+  const draft = attachments.value
+  const owner = project.current?.id
+  const stillEditing = () => draft === attachments.value && owner === project.current?.id
+  readingImages.value++
+  try {
+    for (const file of images) {
+      try {
+        const imageUrl = await blobToChatImageUrl(file)
+        if (!stillEditing()) return
+        draft.push({ name: file.name || '粘贴的图片', path: 'clipboard:' + crypto.randomUUID(), content: '', imageUrl })
+      } catch {
+        if (stillEditing()) toast.warn(`无法读取粘贴的图片「${file.name || '图片'}」`)
+      }
+    }
+  } finally { readingImages.value-- }
+}
 
 async function pickAttachments() {
   if (!isDesktop()) {
@@ -330,12 +407,13 @@ const MODES: { id: AgentAutonomy; label: string; desc: string }[] = [
 ]
 
 const estimate = computed(() => {
-  if (!batchPromptMode.value) return estimateRequestText(input.value)
+  if (!batchPromptMode.value) return estimateRequestText(skillDraft.value.text)
   const picked = references.value.filter(r => r.kind === 'node' && mediaNodes.value.some(n => n.id === r.id)).map(r => r.id)
   return estimateToolActions((picked.length ? picked : mediaNodes.value.map(n => n.id)).map(nodeId => ({ tool: 'optimize_node_prompt', nodeId })))
 })
 const statusText = computed(() => {
   if (busy.value) {
+    if (pendingQuestion.value) return '等待你的选择'
     if (thinking.value) return '思考中'
     return log.value || '执行中'
   }
@@ -352,7 +430,8 @@ watch(() => props.active, async active => {
     genModeOpen.value = false
     memoryOpen.value = false
     conversationOpen.value = false
-    referenceOpen.value = false
+    closeReferences()
+    closeSkillPicker()
     closePrefPanel()
   } else {
     await restoreMessagePosition()
@@ -361,7 +440,15 @@ watch(() => props.active, async active => {
 })
 
 /** 自由画布：当前选中节点卡片 */
+const multiSelection = computed(() => {
+  const ids = props.selectedNodeIds || []
+  if (ids.length < 2) return []
+  const nodes = project.current?.canvas?.nodes || []
+  const labels = new Map(nodes.map(node => [node.id, node.data.label || node.id]))
+  return ids.map(id => labels.get(id) || id)
+})
 const selectedGenNode = computed(() => {
+  if (multiSelection.value.length) return null
   const n = props.selectedNode
   if (!n || (n.type !== 'imageGen' && n.type !== 'videoGen')) return null
   return n
@@ -379,28 +466,85 @@ const welcome = computed(() => !feed.value.length && !statusLive.value)
 const conversationOpen = ref(false), changingConversation = ref(false)
 const conversations = computed(() => agentConversations(project.current?.agentState))
 const conversationId = computed(() => project.current?.agentState?.activeConversationId || 'legacy')
+watch([conversationId, chatEndpoint, () => settings.config.assistantEngine], () => {
+  if (pendingQuestion.value) controller?.abort()
+}, {flush:'sync'})
+const usageEndpoint = ref<string>()
+const liveUsage = ref<ContextUsage>()
+watch(chatEndpoint, async (_,__,onCleanup) => {
+  let active = true
+  onCleanup(() => { active = false })
+  usageEndpoint.value = undefined
+  liveUsage.value = undefined
+  const id = await chatEndpointId()
+  if (active) usageEndpoint.value = id
+}, {immediate:true,flush:'sync'})
+const tokenUsage = computed(() => {
+  if (liveUsage.value) return liveUsage.value
+  if (!usageEndpoint.value) return
+  const history = getAgentState().messages
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i]
+    if (m.engine === 'api' && m.chatEndpoint === usageEndpoint.value && m.tokenUsage) return m.tokenUsage
+  }
+})
 const conversationTitle = computed(() => conversations.value.find(c => c.id === conversationId.value)?.title || '新对话')
-const codexMode = computed(() => settings.config.assistantEngine === 'codex')
-function savedCodexPage(): 'home' | 'chat' {
-  try { return localStorage.getItem(`juliu:codex-page:${project.current?.id}`) === 'chat' && getAgentState().messages.length ? 'chat' : 'home' } catch { return 'home' }
+const effortKey = computed(() => 'juliu:chat-effort:' + settings.config.activeLlmId + ':' + settings.config.llm.model)
+watch(effortKey, key => {
+  try {
+    const value = localStorage.getItem(key)
+    effort.value = value === 'low' || value === 'medium' || value === 'high' ? value : undefined
+  } catch { effort.value = undefined }
+}, {immediate:true,flush:'sync'})
+function setEffort(value:typeof effort.value) {
+  effort.value = value
+  try {
+    if (value) localStorage.setItem(effortKey.value,value)
+    else localStorage.removeItem(effortKey.value)
+  } catch { /* The choice still applies for this session. */ }
 }
-const codexPage = ref<'home' | 'chat'>(savedCodexPage())
-const codexHome = computed(() => codexMode.value && codexPage.value === 'home')
+const usesCodex = computed(() => settings.config.assistantEngine === 'codex')
+type CodexPage = 'home' | 'chat' | 'canvas'
+function savedCodexPage(): CodexPage {
+  try {
+    const page = localStorage.getItem(`juliu:codex-page:${project.current?.id}`)
+    if (page === 'canvas') return page
+    return page === 'chat' && getAgentState().messages.length ? 'chat' : 'home'
+  } catch { return 'home' }
+}
+const codexPage = ref<CodexPage>(savedCodexPage())
+const classicCodex = computed(() => usesCodex.value && codexPage.value !== 'canvas')
+const codexHome = computed(() => classicCodex.value && codexPage.value === 'home')
 const historyPanel = ref<InstanceType<typeof CodexChatHistory>>()
 const codexMore = ref<HTMLDetailsElement>(), codexAddOpen = ref(false)
-watch([conversationId, codexHome], () => messageScroll.stop())
+watch([conversationId, codexHome], () => {
+  messageScroll.stop()
+  closeSkillPicker()
+  voice.value?.reset()
+  liveUsage.value = undefined
+})
 watch(codexPage, page => { try { localStorage.setItem(`juliu:codex-page:${project.current?.id}`, page) } catch {} })
-watch(codexMode, enabled => {
+watch(usesCodex, enabled => {
+  if (codexPage.value === 'canvas') return
   if (enabled) { saveSessionDraft(conversationId.value); codexPage.value = savedCodexPage(); if (codexHome.value) restoreSessionDraft('__new__') }
   else { if (codexPage.value === 'home') { saveSessionDraft('__new__'); restoreSessionDraft(conversationId.value) }; restoreFeed() }
   void restoreMessagePosition()
 })
+function useCanvasChat() {
+  if (statusLive.value || changingConversation.value) return
+  if (codexHome.value) {
+    saveSessionDraft('__new__')
+    restoreSessionDraft(conversationId.value)
+  }
+  codexPage.value = 'canvas'
+  void restoreMessagePosition()
+}
 async function showCodexHome(fresh = false) {
   if (statusLive.value || changingConversation.value) return
   rememberScrollPosition(); saveSessionDraft(); codexPage.value = 'home'; conversationOpen.value = false
   if (codexMore.value) codexMore.value.open = false
   if (fresh) sessionDrafts.delete('__new__')
-  restoreSessionDraft('__new__'); referenceOpen.value = false; codexAddOpen.value = false
+  restoreSessionDraft('__new__'); closeReferences(); codexAddOpen.value = false
   await nextTick(); composerInput.value?.focus()
 }
 async function renameCurrentCodexChat() {
@@ -445,23 +589,107 @@ watch([conversationOpen, () => project.current?.id, statusLive], ([open, project
   if (!open || live || projectId !== oldProjectId) void cancelConversationRename()
 })
 type DirectorReference = { key: string; id: string; kind: 'node' | 'asset'; label: string; detail: string }
-const references = ref<DirectorReference[]>([]), referenceOpen = ref(false), referenceSearch = ref(''), referenceIndex = ref(0)
+type ReferenceScope = 'all' | DirectorReference['kind']
+
+const referenceScopes: { id: ReferenceScope; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'node', label: '画布节点' },
+  { id: 'asset', label: '项目素材' }
+]
+const referenceAliases: Partial<Record<CanvasNode['type'], string>> = {
+  groupFrame: '组合',
+  subject: '人物 人设',
+  prop: '物件 道具参考 多角度',
+  audioGen: '配音 声音 音轨',
+  shotBoard: '故事板 分镜',
+  shotImage: '分镜 关键帧',
+  shotFrames: '首帧 尾帧 关键帧',
+  audio: '音频 配音',
+  imageGen: '生图 图像 图片节点',
+  videoGen: '图生视频 视频节点'
+}
+const references = ref<DirectorReference[]>([])
+const referenceOpen = ref(false)
+const referenceSearch = ref('')
+const referenceScope = ref<ReferenceScope>('all')
+const referenceIndex = ref(0)
+const referenceSearchInput = ref<HTMLInputElement>()
+const referencePickerHeight = ref<number>()
 const referenceList = ref<HTMLElement | null>(null)
 const referenceScroll = createReferencePickerScroll(() => referenceList.value)
-watch([referenceOpen, referenceSearch], async () => {
+watch([referenceOpen, referenceSearch, referenceScope], async () => {
+  referenceIndex.value = 0
   referenceScroll.stop()
   await nextTick()
   if (referenceList.value) referenceList.value.scrollTop = 0
 })
 const batchPromptMode = ref(false)
 let mentionRange: { start: number; end: number } | undefined
-const availableReferences = computed<DirectorReference[]>(() => [
-  ...(project.current?.canvas?.nodes || []).map(n => ({ key: `node:${n.id}`, id: n.id, kind: 'node' as const, label: n.data.label || n.id, detail: n.type === 'groupFrame' ? '组合' : n.type === 'imageGen' ? '图片节点' : n.type === 'videoGen' ? '视频节点' : '流程节点' })),
-  ...assets.all.filter(a => a.projectId === project.current?.id).map(a => ({ key: `asset:${a.id}`, id: a.id, kind: 'asset' as const, label: a.filename || a.id, detail: a.kind === 'image' ? '图片资源' : a.kind === 'video' ? '视频资源' : '声音资源' }))
-])
-const filteredReferences = computed(() => availableReferences.value.filter(r => !references.value.some(p => p.key === r.key) && `${r.label} ${r.id} ${r.detail}`.toLowerCase().includes(referenceSearch.value.toLowerCase())).slice(0, 60))
+
+function normalizeReferenceText(text: string): string {
+  return text.normalize('NFKC').toLocaleLowerCase()
+}
+
+const availableReferences = computed(() => {
+  const current = project.current
+  if (!current) return []
+  const graph = current.canvas
+  const nodes = graph?.nodes || []
+  const groupLabels = new Map(nodes.filter(node => node.type === 'groupFrame').map(node => [node.id, node.data.label]))
+  const groups = new Map<string, string>()
+  for (const group of graph?.groups ?? []) {
+    for (const id of group.nodeIds) groups.set(id, group.label)
+  }
+  const folderLabels = new Map(current.assetOrganization?.folders?.map(folder => [folder.id, folder.name]))
+  const rows: Array<DirectorReference & { context?: string; keywords: string[] }> = [
+    ...nodes.map(node => {
+      const detail = canvasNodeLabels[node.type] || '画布节点'
+      const context = groupLabels.get(node.parentGroupId || '') || groups.get(node.id)
+      return {
+        key: `node:${node.id}`, id: node.id, kind: 'node' as const,
+        label: node.data.label || node.id, detail, context,
+        keywords: [node.type, referenceAliases[node.type] || '', node.data.prompt || '']
+      }
+    }),
+    ...assets.all.filter(asset => asset.projectId === current.id).map(asset => {
+      const entry = current.assetOrganization?.entries?.[asset.id]
+      const detail = asset.kind === 'image' ? '图片素材' : asset.kind === 'video' ? '视频素材' : '音频素材'
+      const context = folderLabels.get(entry?.folderId || asset.folderId || '')
+      return {
+        key: `asset:${asset.id}`, id: asset.id, kind: 'asset' as const,
+        label: asset.filename || asset.id, detail, context,
+        keywords: ['资源', asset.kind, asset.mimeType, ...(asset.tags ?? []), ...(entry?.tags ?? []), asset.prompt || '']
+      }
+    })
+  ]
+  return rows.map(({ keywords, ...row }) => ({
+    ...row,
+    name: normalizeReferenceText(row.label),
+    idText: normalizeReferenceText(row.id),
+    searchText: normalizeReferenceText([row.detail, row.context, ...keywords].filter(Boolean).join(' '))
+  }))
+})
+
+const referenceQuery = computed(() => normalizeReferenceText(referenceSearch.value).trim().replace(/\s+/g, ' '))
+const filteredReferences = computed(() => {
+  if (!referenceOpen.value) return []
+  const selected = new Set(references.value.map(item => item.key))
+  const query = referenceQuery.value
+  const words = query ? query.split(' ') : []
+  const matches = availableReferences.value.flatMap(item => {
+    if (selected.has(item.key) || (referenceScope.value !== 'all' && item.kind !== referenceScope.value)) return []
+    if (!words.every(word => item.name.includes(word) || item.idText.includes(word) || item.searchText.includes(word))) return []
+    let rank = 0
+    if (query) {
+      if (item.name === query || item.idText === query) rank = 3
+      else if (item.name.startsWith(query) || item.idText.startsWith(query)) rank = 2
+      else if (words.every(word => item.name.includes(word) || item.idText.includes(word))) rank = 1
+    }
+    return [{ item, rank }]
+  })
+  return matches.sort((a, b) => b.rank - a.rank).slice(0, 60).map(({ item }) => item)
+})
 const mediaNodes = computed(() => (project.current?.canvas?.nodes || []).filter(n => ['imageGen', 'videoGen'].includes(n.type)))
-watch(referenceSearch, () => { referenceIndex.value = 0 })
 const sessionDrafts = new Map<string, { text: string; attachments: AgentAttachment[]; references: DirectorReference[]; batch: boolean }>()
 function saveSessionDraft(key = codexHome.value ? '__new__' : conversationId.value) { sessionDrafts.set(key, { text: input.value, attachments: [...attachments.value], references: [...references.value], batch: batchPromptMode.value }) }
 function restoreSessionDraft(key: string) {
@@ -470,16 +698,16 @@ function restoreSessionDraft(key: string) {
 }
 async function changeConversation(id?: string) {
   if (statusLive.value || changingConversation.value) return
-  if (codexMode.value && !id) { await showCodexHome(true); return }
+  if (classicCodex.value && !id) { await showCodexHome(true); return }
   messageScroll.stop(); rememberScrollPosition(); messagesReady.value = false
   changingConversation.value = true; conversationOpen.value = false; saveSessionDraft()
   try {
     if (id) await switchAgentConversation(id)
     else await startAgentConversation()
-    if (codexMode.value) codexPage.value = 'chat'
+    if (classicCodex.value) codexPage.value = 'chat'
     restoreFeed()
     restoreSessionDraft(conversationId.value)
-    referenceOpen.value = false; chips.value = []; trace.value = []; canvasTrace.value = []
+    closeReferences(); chips.value = []; trace.value = []; canvasTrace.value = []
     await restoreMessagePosition(); composerInput.value?.focus({ preventScroll: true })
   } catch { toast.error('切换对话失败，请稍后重试'); await restoreMessagePosition() }
   finally { changingConversation.value = false }
@@ -487,10 +715,48 @@ async function changeConversation(id?: string) {
 function restoreFeed() {
   const saved = getAgentState()
   autonomy.value = saved.autonomy
-  feed.value = saved.messages.filter(m => m.role === 'user' || m.role === 'assistant').map(m => ({ id: m.id, type: 'msg' as const, role: m.role as 'user' | 'assistant', content: m.content }))
+  chips.value = []
+  const entries: FeedItem[] = []
+  for (const message of saved.messages) {
+    if (message.role === 'system') continue
+    if (message.trace?.length) entries.push({type:'run',id:message.id + '-trace',rows:message.trace})
+    entries.push({type:'msg',id:message.id,role:message.role,content:message.content,canvasResults:message.canvasResults,decision:message.decision})
+  }
+  feed.value = entries
+}
+async function actOnMessage(id:string, action:'branch'|'delete'|'edit') {
+  if (statusLive.value || changingConversation.value) return
+  const state = getAgentState()
+  const index = state.messages.findIndex(m => m.id === id)
+  if (index < 0) return
+  const message = state.messages[index], projectId = project.current?.id
+  changingConversation.value = true
+  try {
+    if (action === 'delete') {
+      await replaceAgentMessages(state.messages.filter(m => m.id !== id))
+    } else {
+      saveSessionDraft()
+      const sameEndpoint = action === 'edit' && !!message.chatEndpoint && message.chatEndpoint === await chatEndpointId()
+      if (project.current?.id !== projectId || state.activeConversationId !== getAgentState().activeConversationId) return
+      await startAgentConversation(state.messages.slice(0, index + (action === 'edit' ? 0 : 1)), conversationTitle.value + ' · 分支')
+      if (project.current?.id !== projectId) return
+      restoreSessionDraft(conversationId.value)
+      closeReferences()
+      chips.value = []
+      if (action === 'edit') {
+        input.value = message.content.split(/\n\n(?:📎 |引用：)/)[0]
+        attachments.value = sameEndpoint ? [...(message.sourceFiles || [])] : []
+        await nextTick()
+        composerInput.value?.focus()
+      }
+    }
+    restoreFeed()
+    await scrollToEnd(true)
+  } catch { toast.error('未能保存对话操作') }
+  finally {changingConversation.value = false}
 }
 function exportConversation() {
-  const content = `# ${conversationTitle.value}\n\n` + messages.value.map(m => `## ${m.role === 'user' ? '我' : '剧流 AI 导演'}\n\n${m.content}`).join('\n\n')
+  const content = `# ${conversationTitle.value}\n\n` + messages.value.map(m => `## ${m.role === 'user' ? '我' : 'Mesa AI 导演'}\n\n${m.content}`).join('\n\n')
   const url = URL.createObjectURL(new Blob([content], { type: 'text/markdown;charset=utf-8' })), a = document.createElement('a')
   a.href = url; a.download = `${conversationTitle.value.replace(/[\\/:*?"<>|]/g, '_')}.md`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
@@ -514,28 +780,171 @@ async function useCreativeIntent(intent: CreativeIntent) {
   input.value = prompts[intent]; await nextTick(); composerInput.value?.focus()
   if (intent === 'adapt') void pickAttachments()
 }
-function openReferences() { referenceOpen.value = !referenceOpen.value; referenceSearch.value = ''; referenceIndex.value = 0; mentionRange = undefined }
-function onComposerInput() {
-  const caret = composerInput.value?.selectionStart || 0, before = input.value.slice(0, caret), match = /(?:^|\s)@([^\s@]*)$/.exec(before)
-  if (match) { referenceOpen.value = true; referenceSearch.value = match[1]; mentionRange = { start: before.lastIndexOf('@'), end: caret } }
-  else { referenceOpen.value = false; mentionRange = undefined }
+function closeSkillPicker(focus = false) {
+  skillPickerOpen.value = false
+  skillQuery.value = undefined
+  highlightedSkill.value = undefined
+  skillToken = undefined
+  if (focus) composerInput.value?.focus({ preventScroll: true })
+}
+
+async function toggleSkillPicker() {
+  if (skillPickerOpen.value && skillQuery.value === undefined) {
+    closeSkillPicker(true)
+    return
+  }
+  closeSkillPicker()
+  closeReferences()
+  modeOpen.value = false
+  genModeOpen.value = false
+  codexAddOpen.value = false
+  skillPickerOpen.value = true
+  await nextTick()
+  skillPicker.value?.focusSearch()
+}
+
+async function selectSkill(id: string) {
+  if (busy.value || changingConversation.value) return
+  const range = skillToken
+  const rest = range ? input.value.slice(0, range.start) + input.value.slice(range.end) : input.value
+  const { commands, consumed } = splitSkillRequest(rest)
+  const chosen = new Set(commands)
+  if (!chosen.has(id) && chosen.size >= maxTurnSkills) {
+    composerError.value = `每条消息最多使用 ${maxTurnSkills} 个技能`
+    closeSkillPicker(true)
+    return
+  }
+  if (range) {
+    input.value = input.value.slice(0, range.start) + (chosen.has(id) ? '' : `/skill:${id} `) + input.value.slice(range.end).trimStart()
+  } else if (!chosen.has(id)) {
+    input.value = `${rest.slice(0, consumed).trimEnd()}${commands.length ? ' ' : ''}/skill:${id} ${rest.slice(consumed)}`
+  }
+  closeSkillPicker()
+  await nextTick()
+  const caret = range ? range.start + (chosen.has(id) ? 0 : id.length + 8) : input.value.length
+  composerInput.value?.focus({ preventScroll: true })
+  composerInput.value?.setSelectionRange(caret, caret)
+}
+
+function fitReferencePicker() {
+  if (!referenceOpen.value) return
+  const box = composerInput.value?.parentElement
+  const chat = box?.closest('.agent')
+  if (box && chat) {
+    referencePickerHeight.value = Math.max(110, box.getBoundingClientRect().top - chat.getBoundingClientRect().top - 16)
+  }
+}
+
+async function showReferences(query = '', range?: { start: number; end: number }) {
+  closeSkillPicker()
+  modeOpen.value = false
+  genModeOpen.value = false
+  codexAddOpen.value = false
+  mentionRange = range
+  referenceScope.value = 'all'
+  referenceSearch.value = query
+  referenceOpen.value = true
+  await nextTick()
+  if (!referenceOpen.value) return
+  fitReferencePicker()
+  referenceSearchInput.value?.focus({ preventScroll: true })
+}
+
+function closeReferences(restoreFocus = false) {
+  const caret = mentionRange?.end
+  referenceOpen.value = false
+  mentionRange = undefined
+  if (!restoreFocus) return
+  const editor = composerInput.value
+  if (caret !== undefined) editor?.setSelectionRange(caret, caret)
+  editor?.focus({ preventScroll: true })
+}
+
+function openReferences() {
+  if (referenceOpen.value) closeReferences(true)
+  else void showReferences()
+}
+
+function clearReferenceSearch() {
+  referenceSearch.value = ''
+  referenceSearchInput.value?.focus({ preventScroll: true })
+}
+
+function setReferenceScope(scope: ReferenceScope) {
+  referenceScope.value = scope
+  referenceSearchInput.value?.focus({ preventScroll: true })
+}
+
+function onComposerInput(event: Event) {
+  if (busy.value) return
+  if ((event as InputEvent).isComposing) return
+  const editor = composerInput.value
+  if (!editor) return
+  const caret = editor.selectionStart
+  const before = editor.value.slice(0, caret)
+  const slash = /(^|\s)\/([^\s/]*)$/.exec(before)
+  const start = slash ? before.length - slash[2].length - 1 : 0
+  if (slash && !splitSkillRequest(before.slice(0, start)).text.trim()) {
+    const tokenSuffix = /^[^\s/]*/.exec(editor.value.slice(caret))?.[0] || ''
+    skillToken = { start, end: caret + tokenSuffix.length }
+    modeOpen.value = false
+    genModeOpen.value = false
+    codexAddOpen.value = false
+    skillQuery.value = slash[2]
+    skillPickerOpen.value = true
+    closeReferences()
+    return
+  }
+  closeSkillPicker()
+  closeReferences()
+  if (event.type !== 'input' || editor.selectionEnd !== caret) return
+  const inputEvent = event as InputEvent
+  if (inputEvent.inputType?.startsWith('delete') || (inputEvent.data && !/[@＠]/.test(inputEvent.data))) return
+  const mention = /(?:^|[^\w@＠.+-])([@＠])([^\s@＠]*)$/.exec(before)
+  if (mention) void showReferences(mention[2], { start: caret - mention[2].length - 1, end: caret })
 }
 async function addReference(item: DirectorReference) {
-  if (!references.value.some(r => r.key === item.key)) references.value.push(item)
-  const caret = mentionRange?.start
-  if (mentionRange) input.value = input.value.slice(0, mentionRange.start) + input.value.slice(mentionRange.end)
-  referenceOpen.value = false; mentionRange = undefined; await nextTick(); composerInput.value?.focus()
-  if (caret !== undefined) composerInput.value?.setSelectionRange(caret, caret)
+  const { key, id, kind, label, detail } = item
+  if (!references.value.some(reference => reference.key === key)) references.value.push({ key, id, kind, label, detail })
+  const range = mentionRange
+  if (range) input.value = input.value.slice(0, range.start) + input.value.slice(range.end)
+  closeReferences()
+  await nextTick()
+  composerInput.value?.focus({ preventScroll: true })
+  if (range) composerInput.value?.setSelectionRange(range.start, range.start)
+}
+
+async function onReferenceKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229 || !['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key)) return
+  const target = event.target as HTMLElement
+  const activeOption = target.closest<HTMLButtonElement>('[data-reference-id]')
+  if (target !== referenceSearchInput.value && target !== composerInput.value && !activeOption) return
+  if (event.key !== 'Enter' && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) return
+  event.preventDefault()
+  event.stopPropagation()
+  const options = filteredReferences.value
+  if (!options.length || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (event.key === 'Enter') {
+    const item = options.find(option => option.key === activeOption?.dataset.referenceId) || options[referenceIndex.value]
+    if (item) await addReference(item)
+    return
+  }
+  referenceScroll.stop()
+  const offset = event.key === 'ArrowUp' ? -1 : 1
+  referenceIndex.value = (referenceIndex.value + offset + options.length) % options.length
+  await nextTick()
+  const next = referenceList.value?.querySelectorAll<HTMLButtonElement>('[role="option"]')[referenceIndex.value]
+  next?.scrollIntoView({ block: 'nearest' })
+  if (activeOption) next?.focus({ preventScroll: true })
 }
 function composerKeydown(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return
-  if (referenceOpen.value && ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key)) {
-    event.preventDefault(); event.stopPropagation()
-    if (event.key === 'Escape') referenceOpen.value = false
-    else if (event.key === 'Enter') { const item = filteredReferences.value[referenceIndex.value]; if (item) void addReference(item) }
-    else referenceIndex.value = (referenceIndex.value + (event.key === 'ArrowUp' ? -1 : 1) + Math.max(1, filteredReferences.value.length)) % Math.max(1, filteredReferences.value.length)
+  if (skillPickerOpen.value && skillPicker.value?.handleKeydown(event)) return
+  if (referenceOpen.value && ['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key)) {
+    void onReferenceKeydown(event)
     return
   }
+  if (busy.value && (event.ctrlKey || event.metaKey) && event.key === 'Enter' && !usesCodex.value) {event.preventDefault(); enqueue(true); return}
   if (event.key === 'Enter' && !event.shiftKey && !event.altKey) { event.preventDefault(); event.stopPropagation(); void send() }
 }
 function referenceMaterials(items: DirectorReference[]): AgentAttachment[] {
@@ -547,9 +956,11 @@ function referenceMaterials(items: DirectorReference[]): AgentAttachment[] {
 
 onMounted(() => {
   restoreFeed()
+  void nextTick().then(resumePendingChat)
   if (props.active) void restoreMessagePosition()
   window.addEventListener('pointerdown', onDocPointer, true)
   window.addEventListener('resize', placePrefPanel)
+  window.addEventListener('resize', fitReferencePicker)
   window.addEventListener('scroll', placePrefPanel, true)
   window.addEventListener('keydown', onGlobalKey, true)
   offActivity = onCanvasActivity(applyCanvasActivity)
@@ -562,20 +973,34 @@ onBeforeUnmount(() => {
   if (msgTimer) clearTimeout(msgTimer)
   window.removeEventListener('pointerdown', onDocPointer, true)
   window.removeEventListener('resize', placePrefPanel)
+  window.removeEventListener('resize', fitReferencePicker)
   window.removeEventListener('scroll', placePrefPanel, true)
   window.removeEventListener('keydown', onGlobalKey, true)
   offActivity?.()
 })
 
 function onGlobalKey(ev: KeyboardEvent) {
-  if (!props.active || ev.key !== 'Escape') return
+  if (!props.active || ev.key !== 'Escape' || ev.isComposing || ev.keyCode === 229) return
+  if (ev.target instanceof Element && ev.target.closest('dialog[open]')) return
+  if (skillPickerOpen.value) {
+    ev.preventDefault()
+    ev.stopImmediatePropagation()
+    closeSkillPicker(true)
+    return
+  }
+  if (referenceOpen.value) {
+    ev.preventDefault()
+    ev.stopImmediatePropagation()
+    closeReferences(true)
+    return
+  }
   const picker = document.querySelector<HTMLDetailsElement>('.assistant-engine[open], .codex-run-select[open]')
   if (picker) { ev.preventDefault(); ev.stopImmediatePropagation(); picker.open = false; picker.querySelector('summary')?.focus(); return }
   if ((ev.target as HTMLElement | null)?.closest('.codex-history')) return
   if (codexMore.value?.open) { ev.preventDefault(); ev.stopImmediatePropagation(); closeCodexMore(); return }
   if (codexAddOpen.value) { ev.preventDefault(); ev.stopImmediatePropagation(); codexAddOpen.value = false; return }
   if (renameId.value) { ev.preventDefault(); ev.stopImmediatePropagation(); if (!renameSaving.value) void cancelConversationRename(true); return }
-  if (conversationOpen.value || referenceOpen.value) { conversationOpen.value = false; referenceOpen.value = false; ev.preventDefault(); ev.stopImmediatePropagation() }
+  if (conversationOpen.value) { conversationOpen.value = false; ev.preventDefault(); ev.stopImmediatePropagation() }
   else if (prefOpen.value) closePrefPanel()
   else if (memoryOpen.value || modeOpen.value || genModeOpen.value) {
     memoryOpen.value = false
@@ -594,9 +1019,10 @@ function onDocPointer(ev: PointerEvent) {
     closePrefPanel()
   }
   if (!el?.closest('.mem-pop')) memoryOpen.value = false
-  if (!el?.closest('.conversation-pop')) conversationOpen.value = false
+  if (!el?.closest('.conversation-pop,.history-toggle')) conversationOpen.value = false
   if (!el?.closest('.codex-chat-more')) closeCodexMore()
-  if (!el?.closest('.reference-picker,.reference-trigger,textarea')) referenceOpen.value = false
+  if (!el?.closest('.reference-picker,.reference-trigger')) closeReferences()
+  if (!el?.closest('.skill-picker,.skill-trigger,.box > textarea')) closeSkillPicker()
 }
 
 async function chooseAutonomy(mode: AgentAutonomy) {
@@ -692,7 +1118,11 @@ function syncPlanSteps(stepKey: string, status: StepStatus) {
 
 function onProgress(ev: AgentEvent) {
   log.value = ev.label
-  if (ev.kind === 'intent') {
+  if (ev.kind === 'text') {
+    const pending = [...trace.value].reverse().find(row => row.kind === 'think')
+    if (pending) pending.status = 'done'
+    trace.value.push({key:'text-' + trace.value.length,kind:'text',label:ev.label})
+  } else if (ev.kind === 'intent') {
     trace.value = [
       { key: 'intent', kind: 'intent', label: ev.label },
       ...trace.value.filter((r) => r.kind !== 'intent')
@@ -704,10 +1134,9 @@ function onProgress(ev: AgentEvent) {
     else trace.value = [...trace.value.filter((r) => r.kind !== 'plan'), row]
   } else if (ev.kind === 'think') {
     thinking.value = true
-    const i = trace.value.findIndex((s) => s.kind === 'think')
-    const row: TraceRow = { key: 'think', kind: 'think', label: ev.label, status: 'running' }
-    if (i >= 0) trace.value[i] = row
-    else trace.value = [row, ...trace.value]
+    const last = trace.value.at(-1)
+    if (last?.kind === 'think' && last.status === 'running') last.label = ev.label
+    else trace.value.push({key:'think-' + trace.value.length,kind:'think',label:ev.label,status:'running'})
   } else if (ev.kind === 'step' && ev.step) {
     thinking.value = false
     const think = trace.value.find((s) => s.kind === 'think' && s.status === 'running')
@@ -715,7 +1144,9 @@ function onProgress(ev: AgentEvent) {
     upsertStep(ev.step, {
       kind: 'step',
       label: ev.label,
-      status: ev.status || 'running'
+      status: ev.status || 'running',
+      ...(ev.detail ? {detail:ev.detail} : {}),
+      ...(ev.nodeId ? {nodeId:ev.nodeId} : {})
     })
     syncPlanSteps(ev.step, ev.status || 'running')
   } else if (ev.kind === 'log') {
@@ -776,7 +1207,8 @@ async function finishCanvasRun(ev: CanvasActivity) {
           next ? `下一步是「${next.label}」。回「继续」只做这一步。` : '需要继续就直接说下一步。'
         }`
   feed.value.push({ id: `a-${Date.now()}`, type: 'msg', role: 'assistant', content })
-  await appendAgentMessage('assistant', content)
+  await appendAgentMessage('assistant', content, undefined, undefined, undefined, classicCodex.value ? undefined : {trace:JSON.parse(JSON.stringify(canvasTrace.value))})
+  if (!classicCodex.value) restoreFeed()
   if (!busy.value) {
     chips.value = next
       ? [
@@ -791,9 +1223,49 @@ async function finishCanvasRun(ev: CanvasActivity) {
   await scrollToEnd()
 }
 
-async function sendText(text: string) {
+type QueuedText = {id:number; text:string; attachments:AgentAttachment[]; selection:string[]; projectId:string; conversation:string; endpoint:string; steer:boolean}
+const queue = ref<QueuedText[]>([])
+let nextQueuedId = 0
+function enqueue(steer = false) {
+  if (readingImages.value) return
+  const text = input.value.trim() || (attachments.value.some(file => file.imageUrl) ? imageOnlyPrompt : '')
+  if (usesCodex.value || !busy.value || !text || !project.current) return
+  const item = {id:++nextQueuedId,text,attachments:[...attachments.value],selection:[...(props.selectedNodeIds || [])],projectId:project.current.id,conversation:conversationId.value,endpoint:chatEndpoint(),steer}
+  if (steer) queue.value.unshift(item)
+  else queue.value.push(item)
+  attachments.value = []
+  input.value = ''
+}
+function prioritize(item:QueuedText) {
+  queue.value = [{...item,steer:true}, ...queue.value.filter(row => row.id !== item.id)]
+}
+function takeBack(item:QueuedText) {
+  if (input.value.trim() || attachments.value.length || readingImages.value) return
+  queue.value = queue.value.filter(row => row.id !== item.id)
+  input.value = item.text
+  attachments.value = item.attachments
+  composerInput.value?.focus()
+}
+async function runQueued() {
+  const item = queue.value[0]
+  if (!item || busy.value || usesCodex.value || changingConversation.value) return
+  if (item.projectId !== project.current?.id || item.conversation !== conversationId.value || item.endpoint !== chatEndpoint()) {
+    composerError.value = '会话或模型已切换，请取回排队消息，核对后重新发送。'
+    return
+  }
+  queue.value.shift()
+  await sendText(item.text,item)
+}
+async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRecord) {
+  const restored = recovery?.resume
   const t = text.trim(), projectId = project.current?.id
-  if (!t || busy.value || changingConversation.value || !projectId) return
+  if (!t || busy.value || changingConversation.value || !projectId || (!queued && readingImages.value)) return
+  const request = resolveSkillRequest(t, project.current?.agentState?.skills)
+  if (request.error || !request.text) {
+    composerError.value = request.error || '请在技能指令后输入消息内容'
+    return
+  }
+  const selection = restored?.selectedNodeIds || queued?.selection || [...(props.selectedNodeIds || [])]
   if (codexHome.value) {
     if (statusLive.value) return
     changingConversation.value = true
@@ -805,36 +1277,70 @@ async function sendText(text: string) {
     finally { changingConversation.value = false }
   }
   const turnStarted = Date.now()
-  const savedAttachments = [...attachments.value], savedReferences = [...references.value]
-  const isBatch = batchPromptMode.value && text === input.value
+  const savedAttachments = restored?.attachments ?? queued?.attachments ?? [...attachments.value], savedReferences = queued || restored ? [] : [...references.value]
+  const isBatch = !queued && batchPromptMode.value && text === input.value
   const explicitNodes = savedReferences.filter(r => r.kind === 'node' && mediaNodes.value.some(n => n.id === r.id)).map(r => r.id)
   const promptNodeIds = isBatch ? (explicitNodes.length ? explicitNodes : mediaNodes.value.map(n => n.id)) : undefined
-  const selectedNodeId = isBatch ? undefined : explicitNodes.length === 1 ? explicitNodes[0] : savedReferences.length ? undefined : selectedGenNode.value?.id
-  input.value = ''; referenceOpen.value = false; references.value = []; batchPromptMode.value = false
+  const selectedNodeId = restored?.selectedNodeId || (isBatch ? undefined : explicitNodes.length === 1 ? explicitNodes[0] : savedReferences.length ? undefined : queued ? (selection.length === 1 ? selection[0] : undefined) : selectedGenNode.value?.id)
+  if (!queued && !restored) {
+    input.value = ''; closeReferences(); references.value = []; batchPromptMode.value = false
+    attachments.value = []
+    closeSkillPicker()
+  }
   const attachedNames = savedAttachments.map(a => a.name)
   const display = t + (attachedNames.length ? `\n\n📎 ${attachedNames.join('、')}` : '') + (savedReferences.length ? `\n\n引用：${savedReferences.map(r => r.label).join('、')}` : '')
   const attachOptions = [...savedAttachments, ...referenceMaterials(savedReferences)]
-  feed.value.push({ id: `u-${Date.now()}`, type: 'msg', role: 'user', content: display })
-  attachments.value = []
+  const pendingId = `u-${Date.now()}`
+  if (!restored) feed.value.push({ id: pendingId, type: 'msg', role: 'user', content: display })
+  let runNext = false
   busy.value = true
   thinking.value = true
-  log.value = attachedNames.length ? `读取附件 ${attachedNames.join('、')}…` : '开始…'
+  log.value = restored ? '正在重新连接刷新前的任务…' : attachedNames.length ? `读取附件 ${attachedNames.join('、')}…` : '开始…'
   trace.value = [{ key: 'think', kind: 'think', label: '在想怎么做…', status: 'running' }]
   chips.value = []
   const turnController = new AbortController()
   controller = turnController
+  const activeConversation = getAgentState().activeConversationId
+  const inConversation = () => project.current?.id === projectId && getAgentState().activeConversationId === activeConversation
+  const endpoint = chatEndpoint()
+  const stopMeter = usesCodex.value ? undefined : observeContextUsage(turnController.signal, usage => {
+    if (inConversation() && endpoint === chatEndpoint() && !usesCodex.value) liveUsage.value = usage
+  })
+  let origin: Pick<Awaited<ReturnType<typeof appendAgentMessage>>, 'engine' | 'model' | 'chatEndpoint'> | undefined
   await scrollToEnd(true)
   try {
-    await appendAgentMessage('user', display)
-    const result = await runAssistantTurn(messages.value, t, event => { if (project.current?.id === projectId) onProgress(event) }, {
+    const message = restored ? getAgentState().messages.find(m => m.id === restored.currentMessageId) : await appendAgentMessage('user', display, undefined, savedAttachments.filter(file => !file.imageUrl))
+    if (!message) throw Error('原任务的用户消息已不存在，未重新提交请求')
+    if (!inConversation()) return
+    const userRow = feed.value.find(row => row.id === pendingId)
+    if (userRow) userRow.id = message.id
+    origin = {engine:message.engine, model:message.model, chatEndpoint:message.chatEndpoint}
+    const result = await runAssistantTurn(messages.value, t, event => { if (inConversation()) onProgress(event) }, {
+      canvasChat:!classicCodex.value,
+      currentMessageId:message.id,
+      resumeTaskId:recovery?.id,
+      reasoningEffort:restored?.reasoningEffort ?? effort.value,
+      followSteering:() => !!queue.value[0]?.steer,
       signal: turnController.signal,
       autonomy: autonomy.value,
-      selectedNodeId,
+      selectedNodeIds: savedReferences.some(r => r.kind === 'node') ? savedReferences.filter(r => r.kind === 'node').map(r => r.id) : selection, selectedNodeId,
       promptNodeIds,
       attachments: attachOptions,
+      askUser: async (question, toolSignal) => {
+        const questionSignal = toolSignal ? AbortSignal.any([turnController.signal,toolSignal]) : turnController.signal
+        const answer = await askUser(question, questionSignal)
+        questionSignal.throwIfAborted()
+        if (!inConversation() || endpoint !== chatEndpoint()) throw Error('对话或接入已切换')
+        const decision = {question,answer}
+        const content = answer.skipped ? decisionSummary(question,answer)
+          : '关于「' + (question.title || question.question) + '」\n' + decisionSummary(question,answer)
+        const saved = await appendAgentMessage('user', content, undefined, undefined, origin, {decision})
+        if (inConversation()) feed.value.push({ id:saved.id, type:'msg', role:'user', content, decision })
+        return answer
+      },
       approve: requestToolApproval
     })
-    if (project.current?.id !== projectId) return
+    if (!inConversation()) return
     thinking.value = false
     const think = trace.value.find((s) => s.kind === 'think' && s.status === 'running')
     if (think) think.status = 'done'
@@ -848,29 +1354,60 @@ async function sendText(text: string) {
     if (trace.value.length) {
       feed.value.push({ id: `run-${Date.now()}`, type: 'run', durationMs: Date.now() - turnStarted, rows: trace.value.map((row) => ({ ...row, plan: row.plan ? { ...row.plan, steps: row.plan.steps.map((s) => ({ ...s })) } : undefined })) })
     }
-    feed.value.push({ id: `a-${Date.now()}`, type: 'msg', role: 'assistant', content: result.reply })
-    await appendAgentMessage('assistant', result.reply)
+    const canvasResults: CanvasReceipt[] = result.results.flatMap(step => {
+      if (!step.ok || step.tool !== 'canvas_edit') return []
+      const receipt = JSON.parse(step.detail)
+      return receipt.projectId === projectId ? receipt.receipts || [] : []
+    })
+    feed.value.push({ id: `a-${Date.now()}`, type: 'msg', role: 'assistant', content: result.reply, canvasResults })
+    await appendAgentMessage('assistant', result.reply, canvasResults, undefined, origin, classicCodex.value ? undefined : {taskId:result.taskId,trace:JSON.parse(JSON.stringify(trace.value)),tokenUsage:liveUsage.value ?? result.tokenUsage})
+    if (result.taskId) await patchAgentTask(result.taskId,{resume:undefined})
+    if (!classicCodex.value && inConversation()) restoreFeed()
     chips.value = result.chips
+    runNext = true
   } catch (e: any) {
-    if (project.current?.id !== projectId) return
+    if (!inConversation()) return
     thinking.value = false
-    attachments.value = savedAttachments
-    references.value = savedReferences
-    batchPromptMode.value = isBatch
+    if (queued) queue.value.unshift(queued)
+    if (!queued) {
+      attachments.value.unshift(...savedAttachments)
+      references.value = savedReferences
+      batchPromptMode.value = isBatch
+    }
     const cancelled = turnController.signal.aborted || (isAbortError(e) && !isTimeoutAbort(e))
     const content = cancelled
       ? '已停止。已完成的产物会保留，未开始的步骤不会继续。'
       : '失败：' + friendlyAiError(e)
     feed.value.push({ id: `a-${Date.now()}`, type: 'msg', role: 'assistant', content })
-    await appendAgentMessage('assistant', content)
+    const stopped = trace.value.map(row => row.status === 'running' ? {...row,status:'fail' as const} : row)
+    await appendAgentMessage('assistant', content, undefined, undefined, origin, classicCodex.value ? undefined : {trace:JSON.parse(JSON.stringify(stopped)),tokenUsage:liveUsage.value})
+    if (!classicCodex.value && inConversation()) restoreFeed()
   } finally {
     busy.value = false
     thinking.value = false
     trace.value = []
     controller = null
-    await scrollToEnd()
+    stopMeter?.()
+    liveUsage.value = undefined
+    if (runNext && inConversation() && queue.value.length) void runQueued()
+    else await scrollToEnd()
   }
 }
+
+async function resumePendingChat() {
+  if (busy.value || usesCodex.value || isDesktop()) return
+  const state = getAgentState(), conversation = state.activeConversationId || 'legacy'
+  const task = [...state.tasks].reverse().find(t => t.engine === 'api' && t.resume?.conversationId === conversation && ['running','success'].includes(t.status))
+  if (!task?.resume) return
+  if (state.messages.some(m => m.taskId === task.id)) { await patchAgentTask(task.id,{resume:undefined}); return }
+  if (task.status === 'success' && task.resume.reply) {
+    const original = state.messages.find(m => m.id === task.resume!.currentMessageId)
+    await appendAgentMessage('assistant',task.resume.reply,undefined,undefined,original && {engine:original.engine,model:original.model,chatEndpoint:original.chatEndpoint},{taskId:task.id})
+    await patchAgentTask(task.id,{resume:undefined}); restoreFeed(); return
+  }
+  await sendText(task.resume.text,undefined,task)
+}
+watch([conversationId, () => project.current?.id], () => { void nextTick().then(resumePendingChat) })
 
 function cancel() {
   controller?.abort()
@@ -903,7 +1440,8 @@ async function copyMsg(id: string, text: string) {
 }
 
 async function send() {
-  await sendText(input.value)
+  if (busy.value) { enqueue(); return }
+  await sendText(input.value.trim() ? input.value : (attachments.value.some(file => file.imageUrl) ? imageOnlyPrompt : ''))
 }
 
 function visibleRows(rows: TraceRow[]) {
@@ -912,9 +1450,9 @@ function visibleRows(rows: TraceRow[]) {
 </script>
 
 <template>
-  <aside class="agent director" :class="{ 'is-welcome': welcome, 'codex-layout': codexMode, 'codex-home': codexHome }" :data-codex-view="codexMode ? codexPage : undefined">
+  <aside class="agent director" :class="{ 'api-layout': !classicCodex, 'is-welcome': welcome, 'codex-layout': classicCodex, 'codex-home': codexHome }" :data-codex-view="classicCodex ? codexPage : undefined">
     <header class="head">
-      <div v-if="codexMode" class="codex-nav">
+      <div v-if="classicCodex" class="codex-nav">
         <button v-if="!codexHome" type="button" class="head-btn codex-back" aria-label="返回会话列表" :disabled="statusLive || changingConversation" @click="showCodexHome()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6-6 6 6 6M4 12h16" /></svg></button>
         <h2 :title="codexHome ? '当前项目的会话' : conversationTitle">{{ codexHome ? '会话' : conversationTitle }}</h2>
       </div>
@@ -926,6 +1464,8 @@ function visibleRows(rows: TraceRow[]) {
         <span v-else-if="settings.config.assistantEngine === 'codex'" class="context-note" title="重新打开本项目后可接着聊，需要时助手会检索更早的记录。">项目对话持续保存</span>
         <div v-if="conversationOpen" class="conversation-menu" role="menu" aria-label="项目对话记录">
           <button type="button" class="new-conversation-row" role="menuitem" :disabled="statusLive || changingConversation || renameSaving" @click="changeConversation()"><DirectorIcon name="add" />新对话</button>
+          <button type="button" :disabled="busy || !messages.length" @click="exportConversation(); conversationOpen = false">导出当前对话</button>
+          <button v-if="usesCodex" type="button" role="menuitem" @click="showCodexHome()">打开 Codex 会话列表</button>
           <p>当前项目的对话</p>
           <div v-for="conversation in conversations" :key="conversation.id" class="conversation-entry" :data-conversation-id="conversation.id" :class="{ current: conversation.id === conversationId }">
             <form v-if="renameId === conversation.id" class="conversation-rename-form" @submit.prevent="saveConversationName">
@@ -940,14 +1480,14 @@ function visibleRows(rows: TraceRow[]) {
         </div>
       </div>
       <div class="head-actions">
-        <AssistantEngineSelect :active="active" :disabled="busy || statusLive || changingConversation" />
-        <details v-if="codexMode && !codexHome" ref="codexMore" class="codex-chat-more">
+        <AssistantEngineSelect @canvas="useCanvasChat" v-if="classicCodex" :active="active" :disabled="busy || statusLive || changingConversation" />
+        <details v-if="classicCodex && !codexHome" ref="codexMore" class="codex-chat-more">
           <summary class="head-btn" aria-label="会话操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
           <div class="codex-more-menu"><button type="button" :disabled="statusLive" @click="renameCurrentCodexChat">重命名</button><button type="button" :disabled="busy || !messages.length" @click="exportConversation(); closeCodexMore()">导出对话</button><button type="button" @click="memoryOpen = true; closeCodexMore()">本地记忆</button></div>
         </details>
-        <button v-if="codexMode && !codexHome" class="head-btn" type="button" aria-label="查看会话历史" :disabled="statusLive || changingConversation" @click="showCodexHome()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8a8 8 0 1 1-1 7M4 3v5h5M12 7v5l3 2" /></svg></button>
-        <button class="head-btn new-conversation" type="button" :disabled="statusLive || changingConversation" title="新对话" aria-label="新对话" @click="changeConversation()"><svg v-if="codexMode" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M14 5l4 4M10 16l1-5L19 3l3 3-8 9z" /></svg><DirectorIcon v-else name="add" /></button>
-        <button v-if="!codexMode" class="head-btn" type="button" :disabled="!messages.length || busy" title="导出当前对话" aria-label="导出当前对话" @click="exportConversation"><DirectorIcon name="export" /></button>
+        <button v-if="classicCodex && !codexHome" class="head-btn" type="button" aria-label="查看会话历史" :disabled="statusLive || changingConversation" @click="showCodexHome()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8a8 8 0 1 1-1 7M4 3v5h5M12 7v5l3 2" /></svg></button>
+        <button class="head-btn new-conversation" type="button" :disabled="statusLive || changingConversation" title="新对话" aria-label="新对话" @click="changeConversation()"><svg v-if="classicCodex" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M14 5l4 4M10 16l1-5L19 3l3 3-8 9z" /></svg><DirectorIcon v-else name="add" /></button>
+        <button v-if="!classicCodex" class="head-btn history-toggle" type="button" :disabled="busy || changingConversation" title="会话历史" aria-label="会话历史" @click="conversationOpen = !conversationOpen"><DirectorIcon name="history" /></button>
           <div class="head-pref pref-pop">
             <button
               ref="prefBtn"
@@ -988,6 +1528,12 @@ function visibleRows(rows: TraceRow[]) {
                 >
                   图片偏好
                 </button>
+              </div>
+              <div v-if="!classicCodex" class="api-settings">
+                <label>执行权限<select :value="autonomy" @change="chooseAutonomy(($event.target as HTMLSelectElement).value as AgentAutonomy)"><option v-for="m in MODES" :key="m.id" :value="m.id">{{ m.label }}</option></select></label>
+                <label>出片模式<select :value="shotChainMode" @change="chooseShotChainMode(($event.target as HTMLSelectElement).value as 'auto'|'fl2va')"><option value="auto">自动模式</option><option value="fl2va">首尾帧模式</option></select></label>
+                <button type="button" @click="closePrefPanel(); memoryOpen = true">本地记忆</button>
+                <button v-for="intent in creativeIntents" :key="intent.id" type="button" @click="closePrefPanel(); useCreativeIntent(intent.id)">{{ intent.label }}</button>
               </div>
               <div class="pref-body">
                 <div class="pref-models">
@@ -1071,7 +1617,7 @@ function visibleRows(rows: TraceRow[]) {
         <div class="mem-pop">
           <button
             type="button"
-            v-if="!codexMode" class="head-btn"
+            v-if="!classicCodex" class="head-btn"
             :class="{ on: memoryOpen }"
             title="本地记忆" aria-label="本地记忆"
             @click.stop="memoryOpen = !memoryOpen"
@@ -1084,11 +1630,15 @@ function visibleRows(rows: TraceRow[]) {
           <AgentMemoryPanel v-if="memoryOpen" @close="memoryOpen = false" />
         </div>
         <button class="head-btn dock-agent" type="button" :title="docked ? '切回浮动窗口' : '停靠到右侧'" :aria-label="docked ? '切回浮动窗口' : '停靠到右侧'" :aria-pressed="!!docked" @click="emit('dock')"><DirectorIcon :name="docked ? 'undock' : 'dock'" /></button>
-        <button type="button" class="head-btn minimize-btn" title="收起 AI 助手" aria-label="收起 AI 助手" @click="emit('close')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg></button>
+        <button type="button" class="head-btn minimize-btn" title="收起 AI 助手" aria-label="收起 AI 助手" @click="emit('close')"><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="classicCodex ? 'M5 12h14' : 'm6 6 12 12M18 6 6 18'" /></svg></button>
       </div>
     </header>
 
-    <section v-if="selectedGenNode && !codexHome" class="target">
+    <section v-if="multiSelection.length && !codexHome" class="target">
+      <p class="k">当前选中 {{ multiSelection.length }} 个节点</p>
+      <p class="name" :title="multiSelection.join('、')">{{ multiSelection.join('、') }}</p>
+    </section>
+    <section v-else-if="selectedGenNode && !codexHome" class="target">
       <p class="k">当前选中</p>
       <p v-if="selectedGenNode" class="name">
         {{ selectedGenNode.data.label || selectedGenNode.id }}
@@ -1110,17 +1660,27 @@ function visibleRows(rows: TraceRow[]) {
     </div>
     <CodexChatHistory v-if="codexHome" ref="historyPanel" :key="project.current?.id" :conversations="conversations" :active-id="conversationId" :disabled="statusLive || changingConversation" @open="changeConversation" />
     <div v-show="!codexHome" ref="box" class="msgs" :class="{ 'welcome-scroll': welcome, positioning: !messagesReady }" aria-live="polite" :aria-busy="busy || !messagesReady" @scroll="onMessagesScroll" @wheel="onMessagesWheel" @pointerdown="messageScroll.stop" @keydown="messageScroll.stop">
-      <section v-if="welcome && !codexMode" class="director-welcome" aria-label="AI 创作起点">
-        <div class="welcome-identity"><AgentOrb :size="50" :paused="!active" /><h2>让 <strong>剧流 AI 导演</strong><br />接住你的每一个灵感</h2><p>从故事到画面，一起把创意变成作品</p></div>
+      <section v-if="welcome && !classicCodex" class="director-welcome" aria-label="AI 创作起点">
+        <div class="welcome-identity"><h2>想在画布上做什么？</h2></div>
         <div class="welcome-actions"><button v-for="intent in creativeIntents" :key="intent.id" type="button" :data-creative-intent="intent.id" @click="useCreativeIntent(intent.id)"><DirectorIcon :name="intent.icon" :size="18" /><span><b>{{ intent.label }}</b><small>{{ intent.description }}</small></span><DirectorIcon name="arrow" :size="15" /></button></div>
       </section>
       <template v-for="item in feed" :key="item.id">
         <div v-if="item.type === 'msg'" class="msg" :class="item.role">
-          <AgentOrb v-if="item.role === 'assistant' && !codexMode" class="msg-orb" :size="22" :paused="true" />
+
           <div class="bubble">
-            <AgentRichText :content="item.content" />
+            <div v-if="item.decision" class="answered-question">
+              <header><strong>{{ item.decision.question.title || '助手提问' }}</strong><small>{{ item.decision.answer.skipped ? '已跳过' : '已回答' }}</small></header>
+              <p>{{ item.decision.question.question }}</p>
+              <p v-if="!item.decision.answer.skipped">{{ decisionSummary(item.decision.question,item.decision.answer) }}</p>
+            </div>
+            <AgentRichText v-else :content="item.content" />
+            <div v-if="item.canvasResults?.length" class="canvas-results" aria-label="画布操作结果">
+              <button v-for="(row, index) in item.canvasResults" :key="index" type="button"
+                :disabled="!project.current?.canvas?.nodes.some(n => n.id === row.nodeId)"
+                :title="'定位到' + row.label" @click="revealCanvas(row.nodeId)">{{ row.detail }} · {{ row.label }}</button>
+            </div>
             <button
-              v-if="item.role === 'assistant'"
+              v-if="classicCodex && item.role === 'assistant'"
               type="button"
               class="bubble-copy"
               :class="{ ok: copiedMsg === item.id }"
@@ -1132,24 +1692,30 @@ function visibleRows(rows: TraceRow[]) {
                 <path d="M5 15V5a2 2 0 0 1 2-2h8" />
               </svg>
             </button>
+            <div v-if="!classicCodex" class="message-actions">
+              <button type="button" aria-label="复制消息" :title="copiedMsg === item.id ? '已复制' : '复制消息'" @click="copyMsg(item.id,item.content)"><DirectorIcon name="copy" :size="14" /></button>
+              <button v-if="item.role === 'user'" type="button" aria-label="编辑消息" title="在分支中编辑消息" :disabled="statusLive || changingConversation" @click="actOnMessage(item.id,'edit')"><DirectorIcon name="edit" :size="14" /></button>
+              <button type="button" aria-label="从此消息创建分支" title="从此消息创建分支" :disabled="statusLive || changingConversation" @click="actOnMessage(item.id,'branch')"><DirectorIcon name="branch" :size="14" /></button>
+              <button type="button" aria-label="删除消息" title="删除这条对话消息" :disabled="statusLive || changingConversation" @click="actOnMessage(item.id,'delete')"><DirectorIcon name="trash" :size="14" /></button>
+            </div>
           </div>
         </div>
         <div v-else class="turn">
-          <details v-if="codexMode" class="codex-work"><summary>{{ workLabel(item.rows, item.durationMs) }}<DirectorIcon name="chevron" :size="12" /></summary><AgentTraceList :rows="visibleRows(item.rows)" /></details>
-          <AgentTraceList v-else :rows="visibleRows(item.rows)" />
+          <details v-if="classicCodex" class="codex-work"><summary>{{ workLabel(item.rows, item.durationMs) }}<DirectorIcon name="chevron" :size="12" /></summary><AgentTraceList :rows="visibleRows(item.rows)" /></details>
+          <ConversationSteps v-else :rows="item.rows" />
         </div>
       </template>
 
       <div v-if="canvasLive && canvasTrace.length" class="turn">
-        <AgentTraceList :rows="canvasTrace" />
+        <component :is="classicCodex ? AgentTraceList : ConversationSteps" :rows="canvasTrace" />
       </div>
 
       <div v-if="busy" class="turn">
-        <div v-if="thinking" class="think">
+        <div v-if="thinking && classicCodex" class="think">
           <span class="dot-pulse"><i /><i /><i /></span>
           <span>思考中</span>
         </div>
-        <AgentTraceList :rows="visibleRows(trace)" />
+        <component :is="classicCodex ? AgentTraceList : ConversationSteps" :rows="classicCodex ? visibleRows(trace) : trace" />
       </div>
     </div>
 
@@ -1160,18 +1726,63 @@ function visibleRows(rows: TraceRow[]) {
       </button>
     </div>
 
-    <div v-if="!codexMode" class="creative-tabs" aria-label="创作快捷入口"><button v-for="intent in creativeIntents.filter(i => i.id !== 'canvas')" :key="intent.id" type="button" :disabled="busy || changingConversation" @click="useCreativeIntent(intent.id)"><DirectorIcon :name="intent.icon" :size="13" />{{ intent.id === 'original' ? '剧本原创' : intent.id === 'adapt' ? '剧本改编' : '提示词优化' }}</button></div>
-    <div v-if="codexMode" class="codex-workspace" :title="project.current?.name"><DirectorIcon name="canvas" :size="13" /><span>{{ selectedGenNode ? `当前选中 · ${selectedGenNode.data.label || selectedGenNode.id}` : project.current?.name || '当前项目画布' }}</span><span v-if="statusLive" class="codex-live" role="status">{{ statusText }}</span><span v-else class="context-note">项目对话持续保存</span></div>
+    <div v-if="classicCodex" class="codex-workspace" :title="project.current?.name"><DirectorIcon name="canvas" :size="13" /><span>{{ selectedGenNode ? `当前选中 · ${selectedGenNode.data.label || selectedGenNode.id}` : project.current?.name || '当前项目画布' }}</span><span v-if="statusLive" class="codex-live" role="status">{{ statusText }}</span><span v-else class="context-note">项目对话持续保存</span></div>
     <input ref="attachmentInput" type="file" hidden multiple accept=".txt,.md,.markdown,.fountain,.srt,.ass,.lrc,.json,.csv" aria-label="上传故事文本" @change="onAttachmentFiles" />
-    <form class="composer" @submit.prevent="send" @dragover.prevent @drop.prevent="addTextFiles(Array.from($event.dataTransfer?.files || []))">
+    <section v-if="!usesCodex && queue.length" class="queued" aria-label="排队消息">
+      <div v-for="item in queue" :key="item.id">
+        <span :title="item.text">{{ item.text }}</span>
+        <button v-if="busy" type="button" :disabled="item.steer" @click="prioritize(item)">{{ item.steer ? '引导中' : '优先引导' }}</button>
+        <button v-else-if="item === queue[0]" type="button" @click="runQueued">发送</button>
+        <button type="button" aria-label="取回排队消息" :disabled="!!input.trim() || !!attachments.length || !!readingImages" @click="takeBack(item)"><DirectorIcon name="edit" :size="13" /></button>
+        <button type="button" aria-label="删除排队消息" @click="queue = queue.filter(row => row.id !== item.id)"><DirectorIcon name="trash" :size="13" /></button>
+      </div>
+    </section>
+    <AssistantQuestionCard v-if="pendingQuestion" :question="pendingQuestion" @answer="submitAnswer?.($event)" @stop="cancel" />
+    <form v-else class="composer" @submit.prevent="send" @dragover.prevent @drop.prevent="addTextFiles(Array.from($event.dataTransfer?.files || []))">
       <p v-if="input.trim() && estimate.calls" class="estimate">
         预计 {{ estimate.calls }} 次调用 · 约 {{ Math.max(1, Math.ceil(estimate.seconds / 60)) }} 分钟
       </p>
       <div class="box" :class="{ busy }">
-        <div v-if="referenceOpen" class="reference-picker nodrag nowheel" role="dialog" aria-label="引用画布内容" @wheel.stop @pointerdown.stop>
-          <div class="reference-picker-head"><strong>引用节点或资源</strong><button type="button" aria-label="关闭引用选择" @click="referenceOpen = false"><DirectorIcon name="close" :size="14" /></button></div>
-          <input v-model="referenceSearch" aria-label="搜索节点或资源" placeholder="搜索当前项目…" @keydown.esc.stop="referenceOpen = false" />
-          <div ref="referenceList" role="listbox" aria-label="可引用内容" @wheel="referenceScroll.onWheel" @pointerdown="referenceScroll.stop" @keydown="referenceScroll.stop"><button v-for="(item, index) in filteredReferences" :key="item.key" type="button" role="option" :aria-selected="index === referenceIndex" :class="{ highlighted: index === referenceIndex }" :data-reference-id="item.key" @pointerdown.prevent @click="addReference(item)"><DirectorIcon :name="item.kind === 'node' ? 'canvas' : 'reference'" :size="15" /><span>{{ item.label }}</span><small>{{ item.detail }}</small></button><p v-if="!filteredReferences.length" class="reference-empty">没有可引用的内容，试试其他名称</p></div>
+        <AgentSkillPicker
+          v-if="skillPickerOpen"
+          ref="skillPicker"
+          :query="skillQuery"
+          :selected-ids="skillDraft.commands"
+          @select="selectSkill"
+          @close="closeSkillPicker(true)"
+          @browse="skillQuery = undefined"
+          @highlighted="highlightedSkill = $event"
+        />
+        <div v-if="referenceOpen" class="reference-picker nodrag nowheel" role="dialog" aria-label="引用画布内容"
+          :style="{ '--reference-picker-height': referencePickerHeight ? `${referencePickerHeight}px` : undefined }"
+          @wheel.stop @pointerdown.stop @keydown="onReferenceKeydown">
+          <div class="reference-picker-head">
+            <div class="reference-scopes" aria-label="引用来源">
+              <button v-for="scope in referenceScopes" :key="scope.id" type="button" :aria-pressed="referenceScope === scope.id"
+                @click="setReferenceScope(scope.id)">{{ scope.label }}</button>
+            </div>
+            <button type="button" aria-label="关闭引用选择" @click="closeReferences(true)"><DirectorIcon name="close" :size="15" /></button>
+          </div>
+          <div class="reference-search">
+            <DirectorIcon name="search" :size="15" />
+            <input ref="referenceSearchInput" v-model="referenceSearch" type="text" role="combobox"
+              aria-label="搜索节点或资源" aria-expanded="true" aria-autocomplete="list" aria-controls="agent-reference-options"
+              :aria-activedescendant="filteredReferences.length ? `agent-reference-option-${referenceIndex}` : undefined"
+              autocomplete="off" placeholder="搜索名称、ID、类型或标签" />
+            <button v-if="referenceSearch" type="button" aria-label="清空引用搜索" @click="clearReferenceSearch"><DirectorIcon name="close" :size="14" /></button>
+          </div>
+          <div id="agent-reference-options" ref="referenceList" role="listbox" aria-label="可引用内容"
+            @wheel="referenceScroll.onWheel" @pointerdown="referenceScroll.stop" @keydown="referenceScroll.stop">
+            <button v-for="(item, index) in filteredReferences" :id="`agent-reference-option-${index}`" :key="item.key"
+              type="button" role="option" :aria-selected="index === referenceIndex" :class="{ highlighted: index === referenceIndex }"
+              :data-reference-id="item.key" :title="item.label" @mouseenter="referenceIndex = index" @focus="referenceIndex = index"
+              @pointerdown.prevent @click="addReference(item)">
+              <DirectorIcon :name="item.kind === 'node' ? 'canvas' : 'reference'" :size="16" />
+              <span class="reference-label"><b>{{ item.label }}</b><small v-if="item.context && item.context !== item.label">{{ item.context }}</small></span>
+              <small>{{ item.detail }}</small>
+            </button>
+            <p v-if="!filteredReferences.length" class="reference-empty" role="status">{{ referenceQuery ? '没有匹配的结果，试试更短的关键词。' : '这里暂无可引用的内容。' }}</p>
+          </div>
         </div>
         <div v-if="batchPromptMode || references.length" class="context-chips">
           <span v-if="batchPromptMode" class="context-chip batch-context">批量优化 · {{ references.filter(r => r.kind === 'node' && mediaNodes.some(n => n.id === r.id)).length || mediaNodes.length }} 个节点<button type="button" aria-label="取消批量优化" @click="batchPromptMode = false">×</button></span>
@@ -1179,74 +1790,56 @@ function visibleRows(rows: TraceRow[]) {
         </div>
         <div v-if="attachments.length" class="attach-chips">
           <span v-for="(a, i) in attachments" :key="a.path || a.name" class="attach-chip">
-            📎 {{ a.name }}
-            <button type="button" :disabled="busy || changingConversation" title="移除附件" @click="removeAttachment(i)">×</button>
+            <img v-if="a.imageUrl" :src="a.imageUrl" :alt="a.name" class="pasted-preview" /><span v-else>📎</span> {{ a.name }}
+            <button type="button" :disabled="changingConversation" title="移除附件" @click="removeAttachment(i)">×</button>
           </span>
         </div>
         <textarea
           ref="composerInput"
           v-model="input"
-          rows="3"
-          :disabled="busy || changingConversation"
-          :placeholder="codexMode ? codexHome ? '描述你想做的事…' : '继续对话，或者 @ 引用画布内容…' : '开始你的创作，或者 @ 引用节点 / 资源…'"
+          rows="2"
+          :disabled="(busy && usesCodex) || changingConversation"
+          :placeholder="codexHome ? '描述你想在项目中完成的任务…' : busy && !usesCodex ? '输入文字，Enter 排队，Ctrl/Cmd + Enter 引导…' : !classicCodex && voice?.supported ? '输入消息，长按语音输入，@ 提及节点输出或项目素材…' : '输入消息，@ 提及节点输出或项目素材…'"
+          @pointerdown="!classicCodex && voice?.arm()" @pointerup="voice?.release()" @pointercancel="voice?.release()" @pointerleave="voice?.release()"
           aria-label="和 AI 导演对话"
+          :aria-controls="skillPickerOpen && highlightedSkill ? 'agent-skill-options' : undefined"
+          :aria-activedescendant="highlightedSkill"
+          @paste="pasteImages"
           @input="onComposerInput"
+          @click="onComposerInput"
           @keydown="composerKeydown"
         />
+        <p v-if="composerError" class="composer-error" role="alert">{{ composerError }}</p>
         <div class="bar">
+          <AssistantEngineSelect @canvas="useCanvasChat" v-if="!classicCodex" composer :effort="effort" :active="active" :disabled="busy || statusLive || changingConversation" @effort="setEffort" />
+          <CodexRunSelect v-if="usesCodex && !classicCodex" class="canvas-codex-model" :disabled="statusLive || changingConversation" />
           <div class="bar-pop">
             <button
               type="button"
               class="bar-btn attach-btn"
               :disabled="busy || changingConversation"
-              :title="codexMode ? '附件与创作' : '上传故事或剧本文本'" :aria-label="codexMode ? '附件与创作' : '上传文本附件'"
-              @click.stop="codexMode ? codexAddOpen = !codexAddOpen : pickAttachments()"
+              :title="classicCodex ? '附件与创作' : '上传故事或剧本文本'" :aria-label="classicCodex ? '附件与创作' : '上传文本附件'"
+              @click.stop="classicCodex ? codexAddOpen = !codexAddOpen : pickAttachments()"
             >
-              <svg v-if="codexMode" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+              <svg v-if="classicCodex" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
               <svg v-else viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M21 12.5l-8.2 8.2a5.6 5.6 0 0 1-7.9-7.9L13 4.7a3.8 3.8 0 0 1 5.4 5.4l-8.1 8.1a1.9 1.9 0 0 1-2.7-2.7l7.5-7.5" />
               </svg>
               <span class="sr-only">附件与创作</span>
             </button>
-            <div v-if="codexMode && codexAddOpen" class="menu codex-add-menu"><button type="button" @click="codexAddOpen = false; pickAttachments()">上传文本附件</button><button v-for="intent in creativeIntents" :key="intent.id" type="button" @click="codexAddOpen = false; useCreativeIntent(intent.id)">{{ intent.label }}</button><p class="menu-g">出片模式</p><button type="button" :class="{ on: shotChainMode === 'auto' }" @click="chooseShotChainMode('auto'); codexAddOpen = false">自动出片</button><button type="button" :class="{ on: shotChainMode === 'fl2va' }" @click="chooseShotChainMode('fl2va'); codexAddOpen = false">首尾帧链</button><button type="button" @click="memoryOpen = true; codexAddOpen = false">本地记忆</button></div>
+            <div v-if="classicCodex && codexAddOpen" class="menu codex-add-menu"><button type="button" @click="codexAddOpen = false; pickAttachments()">上传文本附件</button><button v-for="intent in creativeIntents" :key="intent.id" type="button" @click="codexAddOpen = false; useCreativeIntent(intent.id)">{{ intent.label }}</button><p class="menu-g">出片模式</p><button type="button" :class="{ on: shotChainMode === 'auto' }" @click="chooseShotChainMode('auto'); codexAddOpen = false">自动出片</button><button type="button" :class="{ on: shotChainMode === 'fl2va' }" @click="chooseShotChainMode('fl2va'); codexAddOpen = false">首尾帧链</button><button type="button" @click="memoryOpen = true; codexAddOpen = false">本地记忆</button></div>
           </div>
           <button type="button" class="bar-btn reference-trigger" :disabled="busy || changingConversation" :aria-expanded="referenceOpen" title="引用画布节点或项目资源" aria-label="引用节点或资源" @click="openReferences">@</button>
-          <div v-if="!codexMode" class="bar-pop">
-            <button
-              type="button"
-              class="bar-btn"
-              :disabled="busy || changingConversation"
-              title="出片生成模式：自动按参考图；首尾帧链取上一镜末帧保证镜头连续"
-              @click.stop="genModeOpen = !genModeOpen; modeOpen = false"
-            >
-              {{ shotChainMode === 'fl2va' ? '首尾帧链' : '自动出片' }}
-              <i />
-            </button>
-            <div v-if="genModeOpen" class="menu" @click.stop>
-              <button
-                type="button"
-                :class="{ on: shotChainMode === 'auto' }"
-                @click="chooseShotChainMode('auto')"
-              >
-                自动模式
-              </button>
-              <button
-                type="button"
-                :class="{ on: shotChainMode === 'fl2va' }"
-                @click="chooseShotChainMode('fl2va')"
-              >
-                首尾帧模式
-              </button>
-              <p class="tip">
-                {{
-                  shotChainMode === 'fl2va'
-                    ? '首尾帧链：第 1 镜用本镜配图起手；第 2 镜起自动截取上一镜视频的最后一帧作首帧，下一镜的配图作尾帧，镜头间画面连续。因为下一镜要等上一镜出片，批量出片会自动改成按镜号串行（一次一镜）。凑不齐首尾帧的镜头会自动退回常规出片，不会卡住生成。'
-                    : '每镜按自己的参考图 / 关键帧出片（默认）。想要镜头之间画面连续就选首尾帧模式。'
-                }}
-              </p>
-            </div>
-          </div>
-          <div class="bar-pop">
+          <button
+            type="button"
+            class="bar-btn skill-trigger"
+            :disabled="busy || changingConversation"
+            :aria-expanded="skillPickerOpen"
+            aria-label="选择技能"
+            title="选择技能 · /"
+            @click="toggleSkillPicker"
+          ><DirectorIcon name="book" :size="17" /><span>技能</span></button>
+          <div v-if="classicCodex" class="bar-pop">
             <button
               type="button"
               class="bar-btn"
@@ -1273,12 +1866,15 @@ function visibleRows(rows: TraceRow[]) {
             </div>
           </div>
 
-          <CodexRunSelect v-if="settings.config.assistantEngine === 'codex'" :disabled="busy || statusLive || changingConversation" />
+          <ChatVoice v-if="!classicCodex" ref="voice" :disabled="busy || changingConversation || !active" @insert="input += $event" @error="composerError = $event" />
+          <span v-if="!usesCodex" class="api-history-note" title="同一对话会沿用已保存的 API 消息、原文附件和确认记录；切换模型或重启后继续保留。新对话独立。">沿用本对话历史</span>
+          <ContextUsageMeter v-if="!usesCodex" :key="conversationId + ':' + (usageEndpoint || '')" :usage="tokenUsage" :model="settings.config.llm.model" :endpoint-id="usageEndpoint" />
+          <CodexRunSelect v-if="classicCodex" :disabled="busy || statusLive || changingConversation" />
           <button
             v-if="busy"
             type="button"
             class="icon-act stop"
-            title="停止"
+            title="停止生成" aria-label="停止生成"
             @click="cancel"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1286,11 +1882,11 @@ function visibleRows(rows: TraceRow[]) {
             </svg>
           </button>
           <button
-            v-else
+            v-if="!busy || !usesCodex"
             type="submit"
             class="icon-act send"
-            title="发送 · Enter（Shift+Enter 换行）" aria-label="发送消息"
-            :disabled="!input.trim() || changingConversation"
+            :title="busy ? '将消息排队' : '发送 · Enter（Shift+Enter 换行）'" :aria-label="busy ? '将消息排队' : '发送消息'"
+            :disabled="!!readingImages || (!skillDraft.text.trim() && (input.trim().length > 0 || !attachments.some(file => file.imageUrl))) || changingConversation || (skillPickerOpen && skillQuery !== undefined)"
           >
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 19V5m-6 6 6-6 6 6" />
@@ -1303,6 +1899,9 @@ function visibleRows(rows: TraceRow[]) {
 </template>
 
 <style scoped>
+.answered-question header { display:flex; justify-content:space-between; gap:12px }
+.answered-question small { color:var(--color-text-3) }
+.answered-question p { white-space:pre-wrap; margin:6px 0; overflow-wrap:anywhere }
 .tool-approval{padding:10px 14px;border-bottom:1px solid #69613c;background:#493e242e;font-size:12px;white-space:pre-wrap}.tool-approval p{margin:0 0 8px}.tool-approval button{margin-right:8px;padding:5px 12px;border:1px solid #777;border-radius:6px;background:#303036;color:#eee}
 .agent {
   position: relative;
@@ -1733,6 +2332,7 @@ textarea {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.pasted-preview { width:48px; height:48px; object-fit:contain; border-radius:4px; }
 .attach-chip button {
   border: none;
   background: transparent;
@@ -2160,39 +2760,114 @@ textarea {
 .creative-tabs button:hover:not(:disabled) { color:var(--color-text-1); background:var(--color-fill-hover); }
 .creative-tabs button:disabled { opacity:.4; cursor:default; }
 .director .composer { padding:0 10px 10px; border-top:0; position:relative; }
-.director .composer .box { position:relative; padding:10px 10px 8px; border-radius:17px; background:color-mix(in srgb,var(--color-bg-1) 70%,var(--color-bg-2)); border-color:var(--color-border-strong); }
+.director .composer .box {
+  position: relative;
+  padding: 10px 10px 7px;
+  border-radius: 17px;
+  background: var(--color-bg-1);
+  border-color: var(--color-border-strong);
+  box-shadow: 0 4px 16px #0002;
+}
 .director .box:focus-within { border-color:color-mix(in srgb,#43d4d9 50%,var(--color-border)); box-shadow:0 0 0 2px #2cd8d808; }
-.director textarea { box-sizing:border-box; min-height:76px; max-height:180px; padding:2px 2px 10px; font-size:12px; line-height:1.7; }
-.director textarea::placeholder { color:var(--color-text-4); }
-.director .bar { gap:3px; flex-wrap:nowrap; position:relative; }
+.director .box > textarea { box-sizing:border-box; min-height:53px; max-height:180px; padding:2px 2px 8px; font-size:13px; line-height:1.6; field-sizing:content; }
+.director .box > textarea::placeholder { color:var(--color-text-4); }
+.director .bar { gap:4px; flex-wrap:nowrap; position:relative; }
 .director .bar-pop { position:static; }
 .director .bar-btn { padding:0 6px; font-size:10px; height:29px; }
-.director .attach-btn { width:27px; padding:5px; justify-content:center; }
+.director .attach-btn, .director .reference-trigger { width: 28px; padding: 4px; justify-content: center; border-radius: 50%; }
+.director .skill-trigger { gap: 4px; padding-inline: 6px; }
+.skill-trigger[aria-expanded="true"] { background: var(--color-fill-hover); color: var(--color-accent); }
+.director .bar-btn:focus-visible, .director .icon-act:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+.composer-error { margin: 0 2px 5px; overflow-wrap: anywhere; color: var(--color-error); font-size: 11px; }
 .director .attach-btn svg { width:16px; height:16px; }
 .reference-trigger { font-size:16px !important; width:27px; justify-content:center; }
 .director .menu { left:0; right:auto; bottom:calc(100% + 10px); width:100%; max-height:270px; overflow:auto; box-sizing:border-box; }
-.director .icon-act { width:30px; height:30px; border-radius:10px; margin-left:auto; }
-.director .send { background:var(--color-text-1); color:var(--color-bg-1); }
+.director .icon-act { width:30px; height:30px; border-radius:50%; margin-left:auto; }
+.director .send { background:var(--color-accent); color:var(--color-bg-1); }
 .director .send:disabled { background:var(--color-fill-strong); color:var(--color-text-4); opacity:1; }
 .director .estimate { font-size:10px; padding-inline:5px; }
 .context-chips { display:flex; flex-wrap:wrap; gap:5px; padding:0 0 8px; }
 .context-chip { display:inline-flex; align-items:center; max-width:100%; gap:5px; padding:4px 6px; border:1px solid var(--color-border); border-radius:6px; font-size:10px; color:var(--color-text-2); background:var(--color-fill); overflow-wrap:anywhere; }
 .context-chip button { display:grid; place-items:center; padding:0 1px; border:0; background:transparent; color:var(--color-text-4); cursor:pointer; font-size:13px; }
 .batch-context { color:#5bd9d1; border-color:#47d3cf30; }
-.reference-picker { display:flex; flex-direction:column; position:absolute; bottom:calc(100% + 8px); left:0; width:100%; max-height:min(300px,36vh); padding:7px; box-sizing:border-box; border:1px solid var(--color-border-strong); border-radius:12px; background:var(--color-bg-2); box-shadow:0 8px 30px #0006; z-index:20; }
-.reference-picker-head { flex-shrink:0; display:flex; align-items:center; justify-content:space-between; padding:3px 3px 8px; color:var(--color-text-2); font-size:11px; }
-.reference-picker-head strong { font-weight:500; }
-.reference-picker-head button { border:0; padding:2px; background:transparent; color:var(--color-text-3); cursor:pointer; }
-.reference-picker > input { flex-shrink:0; width:100%; padding:7px; box-sizing:border-box; border:1px solid var(--color-border); border-radius:6px; color:var(--color-text-1); background:var(--color-bg-1); font:inherit; font-size:11px; outline:none; }
+.reference-picker {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 100%;
+  max-height: min(340px, 46dvh, var(--reference-picker-height, 340px));
+  padding: 7px;
+  box-sizing: border-box;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 12px;
+  background: var(--color-bg-1);
+  box-shadow: 0 8px 30px #0006;
+  z-index: 20;
+}
+.reference-picker-head, .reference-scopes, .reference-search {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+}
+.reference-picker-head { justify-content: space-between; margin-bottom: 6px; }
+.reference-picker-head button, .reference-search button {
+  display: grid;
+  place-items: center;
+  min-height: 26px;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.reference-picker-head button[aria-pressed=true], .reference-picker-head button:hover, .reference-search button:hover {
+  background: var(--color-fill-hover);
+  color: var(--color-text-1);
+}
+.reference-picker button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.reference-search {
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  color: var(--color-text-3);
+  background: var(--color-bg-2);
+}
+.reference-search:focus-within { border-color: var(--color-accent); }
+.reference-search > svg { flex-shrink: 0; }
+.reference-search > input {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 3px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--color-text-1);
+  font: inherit;
+  font-size: 12px;
+}
 .reference-picker > [role=listbox] { flex:1 1 auto; overflow-y:auto; overflow-x:hidden; min-height:0; padding-top:5px; overscroll-behavior:contain; overflow-anchor:none; scrollbar-gutter:stable; scroll-behavior:auto; }
-.reference-picker [role=option] { display:flex; align-items:center; gap:7px; width:100%; padding:8px 6px; background:transparent; color:var(--color-text-2); font:inherit; font-size:11px; border:0; border-radius:6px; text-align:left; cursor:pointer; }
-.reference-picker [role=option].highlighted,.reference-picker [role=option]:hover { background:var(--color-fill-hover); }
-.reference-picker [role=option] span { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.reference-picker [role=option] small { font-size:9px; color:var(--color-text-4); white-space:nowrap; }
-.reference-empty { padding:8px; margin:0; color:var(--color-text-4); font-size:11px; }
-@media (max-height:740px) { .welcome-identity { padding:14px 0 12px; } .welcome-identity h2 { font-size:16px; margin-top:12px; } .welcome-actions > button { min-height:44px; padding-block:7px; } .welcome-actions small { display:none; } .director textarea { min-height:64px; height:64px; } }
+.reference-picker [role=option] { display:flex; align-items:center; gap:8px; width:100%; min-height:32px; padding:6px; background:transparent; color:var(--color-text-2); font:inherit; font-size:12px; border:0; border-radius:6px; text-align:left; cursor:pointer; }
+.reference-picker [role=option].highlighted, .reference-picker [role=option]:hover { background:var(--color-fill-hover); }
+.reference-picker [role=option] svg { flex-shrink:0; color:var(--color-accent); }
+.reference-label { flex:1; min-width:0; }
+.reference-label b, .reference-label small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.reference-label b { font-weight:500; }
+.reference-picker [role=option] small { font-size:10px; color:var(--color-text-3); white-space:nowrap; }
+.reference-empty { padding:8px; margin:0; color:var(--color-text-3); font-size:11px; }
+@media (max-height:740px) { .welcome-identity { padding:14px 0 12px; } .welcome-identity h2 { font-size:16px; margin-top:12px; } .welcome-actions > button { min-height:44px; padding-block:7px; } .welcome-actions small { display:none; } }
 @media (max-width:480px) { .director .head { padding-inline:11px; } .director .head-btn { width:25px; padding:4px; } .director .head-actions { gap:0; } .director .creative-tabs { gap:4px; padding-inline:11px; } .creative-tabs button { padding-inline:6px; } .director .bar-btn { padding-inline:4px; } }
 @media (prefers-reduced-motion:reduce) { .director *, .director *::before,.director *::after { animation:none !important; transition:none !important; scroll-behavior:auto !important; } }
+.canvas-results { display:grid; gap:4px; margin-top:8px; }
+.canvas-results button { text-align:left; font:inherit; color:inherit; padding:5px 8px; border:1px solid currentColor; border-radius:6px; background:transparent; cursor:pointer; }
+.api-history-note { font-size:10px; color:var(--color-text-4); white-space:nowrap; }
+@media (max-width:640px) { .api-history-note { display:none; } }
 </style>
 
 <style scoped>
@@ -2204,11 +2879,56 @@ textarea {
 .codex-layout .think{padding:3px 0;font-size:11px}.codex-layout :deep(.trace-list){gap:6px}.codex-layout :deep(.trace-list .row){background:transparent;border:0;padding:3px 0}.codex-workspace{display:flex;align-items:center;gap:6px;padding:6px 14px 8px;flex-shrink:0;color:var(--color-text-3);font-size:10px;min-width:0}.codex-workspace>span:first-of-type{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.codex-workspace>.context-note{font-size:9px;white-space:nowrap}.codex-live{max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--color-accent)}
 /* Let the model picker consume the free space; keep Send/Stop beside it. */
 .codex-layout .bar > .icon-act { margin-left:3px; }
-.codex-layout .composer{padding:0 9px 9px}.codex-layout .composer .box{border-radius:18px;padding:10px 10px 7px;background:var(--color-bg-1);box-shadow:0 2px 8px #00000008}.codex-layout .composer textarea{min-height:56px;height:56px;padding:2px 2px 9px;line-height:1.7}.codex-layout .bar{gap:3px}.codex-layout .send{background:var(--color-accent);color:#fff;border-radius:50%;width:28px;height:28px}.codex-layout .send:disabled{background:var(--color-fill-strong);color:var(--color-text-4)}.codex-layout .stop{border-radius:50%;width:28px;height:28px}.codex-layout .chips{padding:0 14px 8px}.codex-layout .target{margin-top:4px;padding:6px 9px;flex-shrink:0}.codex-layout .target .preview,.codex-layout .target .target-chips{display:none}.codex-layout .target .k{display:none}.codex-layout .target .name{margin:0;font-size:10px;color:var(--color-text-3)}
+.codex-layout .chips{padding:0 14px 8px}.codex-layout .target{margin-top:4px;padding:6px 9px;flex-shrink:0}.codex-layout .target .preview,.codex-layout .target .target-chips{display:none}.codex-layout .target .k{display:none}.codex-layout .target .name{margin:0;font-size:10px;color:var(--color-text-3)}
 @media(max-width:500px){.codex-layout .head{padding-inline:8px}.codex-layout .head-btn{width:22px}.codex-layout :deep(.assistant-engine>summary){max-width:68px;font-size:9px}.codex-layout .codex-workspace>.context-note{display:none}.codex-layout .msgs{padding-inline:12px}}
+.canvas-results { display:grid; gap:4px; margin-top:8px; }
+.canvas-results button { text-align:left; font:inherit; color:inherit; padding:5px 8px; border:1px solid currentColor; border-radius:6px; background:transparent; cursor:pointer; }
 </style>
 
 <style scoped>
 .msgs{scroll-behavior:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.msgs.positioning{visibility:hidden}.msgs .msg{animation:none}
 .latest-shortcut{position:relative;height:0;flex-shrink:0;z-index:4}.latest-shortcut button{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);padding:6px 12px;border:1px solid var(--color-border-strong);border-radius:18px;background:var(--color-bg-2);color:var(--color-text-2);box-shadow:0 2px 10px #0002;font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}.latest-shortcut button:hover{color:var(--color-text-1);background:var(--color-fill-hover)}.latest-shortcut button:focus-visible{outline:2px solid var(--color-accent);outline-offset:2px}
+.canvas-results { display:grid; gap:4px; margin-top:8px; }
+.canvas-results button { text-align:left; font:inherit; color:inherit; padding:5px 8px; border:1px solid currentColor; border-radius:6px; background:transparent; cursor:pointer; }
+</style>
+
+<style scoped>
+.queued {max-height:100px;overflow:auto;margin:3px 8px;padding:4px;border:1px solid var(--color-border);border-radius:8px}
+.queued div {display:flex;align-items:center;gap:4px;font-size:12px}
+.queued span {flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.queued button {background:none;border:0;color:var(--color-text-3);font:inherit;cursor:pointer;padding:4px}
+.api-layout { background:var(--color-bg-1); }
+.api-layout .head { min-height:40px; padding:5px 8px; border-bottom:0; }
+.api-layout .conversation-toggle { font-size:13px; color:var(--color-text-1); }
+.api-layout .msgs { padding:6px 8px 10px; gap:9px; }
+.api-layout .turn { padding:0; border:0; }
+.api-layout .msg.assistant .bubble { padding:0; width:100%; }
+.api-layout :deep(.rich) { font-size:14px; line-height:1.65; }
+.api-layout :deep(.rich table) { font-size:13px; }
+.api-layout :deep(.tb-wrap) { background:var(--color-fill); border:0; border-radius:7px; }
+.api-layout .message-actions { display:flex; gap:2px; margin-top:5px; }
+.api-layout .user .message-actions { justify-content:flex-end; }
+.api-layout .message-actions button { display:grid; place-items:center; width:25px; height:23px; padding:0; color:var(--color-text-3); background:transparent; border:0; border-radius:5px; cursor:pointer; }
+.api-layout .message-actions button:hover { background:var(--color-fill-hover); color:var(--color-text-1); }
+.api-layout .message-actions button:disabled { opacity:.45; }
+.api-layout .composer { padding:0 8px 8px; }
+.api-layout .box { border-radius:20px; box-shadow:none; padding:9px 8px 6px; }
+.api-layout .box:focus-within { border-color:#458dd3; }
+.api-layout .box > textarea { resize:vertical; min-height:38px; max-height:min(28dvh,220px); }
+.api-layout .bar { gap:2px; }
+.api-layout .bar:has(.canvas-codex-model) :deep(.assistant-engine) { flex:0 0 auto; }
+.api-layout .canvas-codex-model { flex:1; margin-left:0; position:static; }
+.api-layout .canvas-codex-model :deep(.run-summary) { width:fit-content; max-width:100%; box-sizing:border-box; }
+.api-layout .canvas-codex-model :deep(.run-panel) { left:0; right:auto; max-width:100%; box-sizing:border-box; }
+.api-layout .icon-act { margin-left:3px; width:32px; height:32px; }
+.api-layout .send { background:#409eff; color:#fff; }
+.api-layout .send:disabled { background:var(--color-fill-strong); color:var(--color-text-4); }
+.api-layout .bar-btn { width:26px; padding:3px; justify-content:center; }
+.api-layout .skill-trigger span,.api-layout .mem-pop > button { display:none; }
+.api-settings { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:8px; border-bottom:1px solid var(--color-border); }
+.api-settings label,.api-settings button,.api-settings select { font:inherit; font-size:12px; }
+.api-settings select,.api-settings button { border:1px solid var(--color-border); background:var(--color-bg-2); color:var(--color-text-2); border-radius:5px; padding:3px; }
+.api-layout .target { margin:0 8px 4px; padding:4px 8px; }
+.api-layout .target .k,.api-layout .target .name { display:inline; margin-right:7px; }
+.api-layout .director-welcome .welcome-identity { padding:12px; }
 </style>

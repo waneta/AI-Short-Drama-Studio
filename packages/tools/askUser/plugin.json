@@ -1,0 +1,8 @@
+{
+  "name": "askUser",
+  "displayName": "向用户提问",
+  "version": "1.0.0",
+  "author": "Mesa Studio",
+  "description": "向用户提问",
+  "config": {}
+}

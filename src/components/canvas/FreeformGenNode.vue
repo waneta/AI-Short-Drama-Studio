@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResourceHistoryControl from './ResourceHistoryControl.vue'
 import { stopNodeDragFromControls } from '@/utils/nodeDrag'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useVueFlow } from '@vue-flow/core'
@@ -9,6 +10,7 @@ import { grabVideoLastFrameNode, runCanvasNode } from '@/services/canvas/runner'
 import { applyShotVideoModel, applyShotVideoProfile } from '@/services/canvas/videoModel'
 import { isNodeRunning, nodeJobStartedAt, canCancelNodeJob, cancelNodeJob, isNodeCancelling } from '@/services/canvas/jobs'
 import { friendlyAiError, shouldToastAiError } from '@/services/ai/abort'
+import { confirmDeletion } from '@/services/confirmation'
 import { bindLegacyVideoReferences, compileVideoReferenceTokens, displayVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
 import { imageReferenceMentionAt, insertImageReferenceMention } from '@/services/ai/imageReferenceMentions'
 import { comfyImageModelOption } from '@/services/ai/comfyImageWorkflow'
@@ -360,7 +362,7 @@ watch(() => imageResults.value.join(','), async () => {
   for (const id of ids) urls[id] = isVideo.value ? (await assets.ensureThumb(id).catch(() => '')) || '' : (await assets.getUrl(id)) || (await library.getUrl(id)) || ''
   if (ids.join(',') === imageResults.value.join(',')) resultUrls.value = urls
 }, { immediate: true })
-function chooseImageResult(id: string) { if (!generating.value) project.patchCanvasNode(props.id, { outputAssetId: id }) }
+function chooseImageResult(id: string) { if (!generating.value) { project.assignCanvasNodeAsset(props.id, id); void project.save() } }
 async function toggleExpanded() {
   expanded.value = !expanded.value
   uploadOpen.value = false
@@ -644,10 +646,13 @@ async function grabLastFrame() {
   }
 }
 
-function removeSelf() {
+async function removeSelf() {
   moreOpen.value = false
-  if (!confirm('删除这个节点？')) return
-  project.removeCanvasNode(props.id)
+  const current = project.current, id = props.id
+  if (!current || isNodeRunning(id)) return
+  if (!await confirmDeletion('删除这个节点？')) return
+  if (project.current !== current || isNodeRunning(id)) return
+  project.removeCanvasNode(id)
 }
 function onPanelPointerStart(event: Event) {
   stopNodeDragFromControls(event, expanded.value)
@@ -714,6 +719,7 @@ const imageReferenceSort = useReferenceReorder({
       </span>
       <span>{{ outputDimensions }}</span>
     </div>
+    <ResourceHistoryControl :node-id="props.id" />
     <div class="media" :style="{ aspectRatio: cssAspectRatio(aspectRatio) }">
       <template v-if="isVideo && mediaUrl">
         <img

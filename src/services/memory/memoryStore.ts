@@ -7,10 +7,11 @@
  *
  * 持久化：
  * - 桌面端：SQLite KV（<存储根>/app.db 的 kv 表），随存储根迁移
- * - 浏览器端：localStorage 兜底
+ * - Web 端：本机工作区的 .agent/memory.json 与共享 memory/global.json
  *
  * 所有读写都走异步函数，UI 与 agent 共用同一份数据。
  */
+import { memoryRead, memoryWrite } from '@/services/storage/web'
 import { desktop, isDesktop } from '@/services/desktop'
 import { useProjectStore } from '@/stores'
 
@@ -49,19 +50,20 @@ function currentProjectId(): string | null {
 async function kvRead(key: string): Promise<string | null> {
   try {
     if (isDesktop()) return await desktop().kvGet(key)
-    return window.localStorage.getItem(key)
+    return memoryRead(key)
   } catch {
     return null
   }
 }
 
 async function kvWrite(key: string, value: string): Promise<void> {
+  if (!isDesktop()) { await memoryWrite(key, value); return }
   try {
     if (isDesktop()) {
       await desktop().kvSet(key, value)
       return
     }
-    window.localStorage.setItem(key, value)
+    await memoryWrite(key, value)
   } catch {
     /* 存储失败不阻断对话 */
   }

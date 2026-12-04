@@ -11,7 +11,7 @@ import { comfyImageWorkflowModel } from '@/services/ai/comfyImageWorkflow'
 import { H3_IMAGE_RESOLUTIONS } from '@/services/ai/comfyH3Image'
 import { isNativeH3VideoProfile, normalizeNativeH3Resolution } from '@/services/ai/nativeH3VideoSettings'
 
-export const IMAGE_NODE_TYPES = ['imageGen', 'subject', 'scene', 'sceneProps', 'shotBoard', 'shotImage', 'shotFrames']
+export const IMAGE_NODE_TYPES = ['imageGen', 'subject', 'prop', 'scene', 'sceneProps', 'shotBoard', 'shotImage', 'shotFrames']
 export function nativeH3Image(profile?: { adapter?: { workflowTemplate?: string } }) {
   try { return comfyImageWorkflowModel(JSON.parse(profile?.adapter?.workflowTemplate || '{}')) === 'MiniMax H3 Image' }
   catch { return false }

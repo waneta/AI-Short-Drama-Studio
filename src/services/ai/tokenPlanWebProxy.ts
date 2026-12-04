@@ -1,9 +1,21 @@
 /** Known cloud API endpoints use fixed local Web transport; other destinations stay unchanged. */
+export const OPENAI_IMAGE_ORIGIN = 'https://api.openai.com'
+
+export function isOpenAIImageApiUrl(url: URL): boolean {
+  return url.origin === OPENAI_IMAGE_ORIGIN && !url.username && !url.password && !url.search && !url.hash &&
+    /^\/v1\/images\/(?:generations|edits)$/.test(url.pathname)
+}
+
 export const ARK_IMAGE_ORIGIN = 'https://ark.cn-beijing.volces.com'
 
 export function isArkImageApiUrl(url: URL): boolean {
   return url.origin === ARK_IMAGE_ORIGIN && !url.username && !url.password && !url.search && !url.hash &&
     /^\/api\/(?:plan\/)?v3\/images\/generations$/.test(url.pathname)
+}
+
+export function isArkChatApiUrl(url: URL): boolean {
+  return url.origin === ARK_IMAGE_ORIGIN && !url.username && !url.password && !url.search && !url.hash &&
+    /^\/api\/(?:plan\/)?v3\/chat\/completions$/.test(url.pathname)
 }
 
 export const TOKEN_PLAN_ORIGIN = 'https://token-plan.cn-beijing.maas.aliyuncs.com'
@@ -22,6 +34,8 @@ export function tokenPlanWebProxyUrl(raw: string, enabled: boolean, desktop = fa
   if (!enabled || desktop) return raw
   try {
     const url = new URL(raw)
+    if (isOpenAIImageApiUrl(url)) return `/openai-image-api${url.pathname}`
+    if (isArkChatApiUrl(url)) return `/ark-chat-api${url.pathname}`
     if (isArkImageApiUrl(url)) return `/ark-image-api${url.pathname}`
     if (isTokenPlanApiUrl(url)) return `/token-plan-api${url.pathname}${url.search}`
     if (isAlibabaResultUrl(url)) return `/token-plan-media?url=${encodeURIComponent(url.href)}`

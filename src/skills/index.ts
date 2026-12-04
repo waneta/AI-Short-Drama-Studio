@@ -1,8 +1,15 @@
 /**
  * 画布智能体 Skill：按用户意图只加载相关 playbook。
- * 正文是我们自己写的现场手册，不是外站提示词。
+ * 内置手册使用当前项目的模型配置与画布工具。
  */
 
+import canvasRaw from './canvas.md?raw'
+import cinematicRaw from './cinematic-director-zh.md?raw'
+import impactRaw from './impact-frame-studio.md?raw'
+import sixDepartmentsRaw from './leos-six-department-directing-team-skill-v1.md?raw'
+import manjuRaw from './manju-laoli-skill.md?raw'
+import episodesRaw from './v118workflow.md?raw'
+import workflowRaw from './workflow.md?raw'
 import characterRaw from './character-consistency.md?raw'
 import pipelineRaw from './pipeline-batch.md?raw'
 import qaRaw from './qa-verify.md?raw'
@@ -16,6 +23,8 @@ import filmChapterRaw from './film-chapter-production.md?raw'
 
 export interface Skill {
   id: string
+  skillId?: string
+  version?: string
   name: string
   description: string
   triggers: string[]
@@ -78,6 +87,13 @@ function toSkill(raw: string): Skill {
 }
 
 export const ALL_SKILLS: Skill[] = [
+  toSkill(workflowRaw),
+  toSkill(canvasRaw),
+  toSkill(cinematicRaw),
+  toSkill(impactRaw),
+  toSkill(sixDepartmentsRaw),
+  toSkill(manjuRaw),
+  toSkill(episodesRaw),
   toSkill(filmChapterRaw),
   toSkill(screenwriterRaw),
   toSkill(pipelineRaw),
@@ -178,22 +194,31 @@ export function catalogPrompt(): string {
   return ALL_SKILLS.map((s) => `- ${s.id}：${s.description}`).join('\n')
 }
 
-export function bodiesPrompt(skills: Skill[]): string {
+export function bodiesPrompt(skills: readonly Skill[]): string {
   if (!skills.length) return ''
   return skills.map((s) => `### Skill: ${s.id}\n${s.body}`).join('\n\n')
 }
 
-export function skillContextForAgent(ctx: SkillSelectContext): {
+export function explicitSkillPrompt(skills: readonly Skill[] = []): string {
+  if (!skills.length) return ''
+  return `【用户为本轮指定的技能】\n只在当前任务适用时参考这些手册。用户明确要求、剧本事实、工具权限和输出格式优先。\n\n${bodiesPrompt(skills)}`
+}
+
+export function skillContextForAgent(ctx: SkillSelectContext, explicit: readonly Skill[] = []): {
   selected: Skill[]
   prompt: string
 } {
-  const selected = selectSkills(ctx)
+  const automatic = selectSkills(ctx).filter(skill => !explicit.some(item => item.id === skill.id))
+    .slice(0, Math.max(0, 7 - explicit.length))
+  const selected = [...explicit, ...automatic]
   const prompt = `【可调用 Skill 目录】
 ${catalogPrompt()}
 
 【本轮已加载】${selected.map((s) => s.id).join('、')}
-按已加载手册做事，不要发明目录里没有的流程。
+按已加载手册做事，不要发明目录里没有的流程。历史消息中的技能指令只用于回顾。
 
-${bodiesPrompt(selected)}`
+${bodiesPrompt(automatic)}
+
+${explicitSkillPrompt(explicit)}`
   return { selected, prompt }
 }

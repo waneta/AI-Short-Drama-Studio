@@ -1,4 +1,5 @@
-import { shotVideoNode } from '@/utils/videoStill'
+import { compileAssetSheetPrompt } from './assetSheetPrompt'
+import { shotUsesFrames, shotVideoNode } from '@/utils/videoStill'
 /**
  * 节点上展示的提示词 = 真正发给出图/出视频接口的全文。
  * 框里有字就原样发送，不再背后拼接。
@@ -13,8 +14,8 @@ import {
   shotKeyframePrompt
 } from '@/services/ai/consistency'
 import { spokenTextOnly } from '@/services/ai/dialogue'
-import { buildH3ImageSlots, pictureIdentityBlock } from '@/services/ai/h3Prompt'
-import type { Project, Scene, Shot, Subject } from '@/types'
+import { buildH3ImageSlots, pictureIdentityBlock, composeH3VideoPrompt, type H3PromptInput } from '@/services/ai/h3Prompt'
+import type { Project, Scene, StoryProp, Shot, Subject } from '@/types'
 import {
   collectShotRefIds,
   collectShotVideoEntries,
@@ -25,17 +26,62 @@ import {
   subjectsForShot
 } from '@/utils/consistency'
 import { resolveShotPlace } from '@/utils/shotPlace'
-import { lookFromScript } from '@/utils/visualStyle'
+import { lookFromScript, mediumLockText } from '@/utils/visualStyle'
 import { videoRequiresStoryboard } from '@/utils/storyboardGate'
+
+import { getVideoConfig, autodlVideoProfileId } from '@/services/ai/runtime'
+import { VIDEO_H3_V5_10S_WORKFLOW_ID } from '@/services/ai/env'
+import { videoNodeCapabilities, videoNodeDuration } from '@/services/ai/videoNodeCapabilities'
+import { isH3WritingProfile } from '@/services/ai/nativeH3VideoSettings'
+import { referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
+import { compileVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
+import { shotSpeechPolicy, videoPromptWithSpeechPolicy } from '@/services/ai/videoSpeechPolicy'
+import { useSettingsStore } from '@/stores'
+
+/** Resolve the same picture roles and clip length for editing and optimization. */
+export function shotH3PromptInput(shot: Shot, project: Project, prompt: string): H3PromptInput | undefined {
+  const data = shotVideoNode(project, shot.id)?.data
+  const videoModel = data?.videoModel || useSettingsStore().config.defaultVideoModel
+  if (videoModel === 'wan-prime') return
+  const id = data?.videoProfileId || shot.videoProfileId ||
+    (videoModel === 'h3-v5' ? autodlVideoProfileId(VIDEO_H3_V5_10S_WORKFLOW_ID) : undefined)
+  const profile = getVideoConfig(id)
+  if (!isH3WritingProfile(profile)) return
+  const caps = videoNodeCapabilities({ ...data, videoModel, label: data?.label || '' }, profile)
+  if (caps.audioSync) return
+  const frames = caps.modes.length === 1 ? caps.modes[0] === 'first-last' : shotUsesFrames(shot, project)
+  const entries = frames ? [] : packVideoRefEntries(collectShotVideoEntries(shot, project), 9, data?.videoReferenceOrder)
+  const images = frames ? [shot.firstFrameAssetId, shot.lastFrameAssetId].filter((id): id is string => !!id) : entries.map(item => item.id)
+  const audios = frames ? [] : referenceAudioIds(data)
+  const bindings = videoReferenceBindings(images, audios, frames ? [] : data?.videoReferenceOrder)
+  const policy = shotSpeechPolicy(shot, project)
+  return {
+    prompt: compileVideoReferenceTokens(prompt, bindings, true),
+    duration: videoNodeDuration(shot.duration, caps),
+    mode: frames ? 'FL2VA' : 'R2VA',
+    imageSlots: buildH3ImageSlots(entries),
+    audioReferenceCount: audios.length,
+    voiceMode: policy?.mode === 'h3-dialogue' ? 'dialogue' : policy?.mode === 'h3-voiceover' ? 'voiceover' : 'none',
+    voiceover: policy?.speech, audioDescription: shot.audioDescription
+  }
+}
+
+export function previewShotVideoPrompt(shot: Shot, project: Project, policy = shotSpeechPolicy(shot, project)): string {
+  const source = shot.compiledVideoPrompt || ''
+  if (!source.trim()) return ''
+  const input = shotH3PromptInput(shot, project, source)
+  if (!input) return videoPromptWithSpeechPolicy(source, policy)
+  return composeH3VideoPrompt(input)
+}
 
 export function defaultSubjectSheetPrompt(subject: Subject, project: Project): string {
   const look = lookFromScript(project.script)
-  return ensureCharacterSheetWhiteBackground(characterSheetPrompt(subject, look.style, false, look))
+  return ensureCharacterSheetWhiteBackground(characterSheetPrompt(subject, look.style, Boolean(subject.referenceAssetIds?.length || subject.fromReference), look, project.script))
 }
 
 export function defaultScenePlatePrompt(scene: Scene, project: Project): string {
   const look = lookFromScript(project.script)
-  return scenePlatePrompt(scene, look.style, look)
+  return scenePlatePrompt(scene, look.style, look, project.script)
 }
 
 export function defaultScenePropPrompt(scene: Scene, project: Project): string {
@@ -128,6 +174,9 @@ export function shotVoiceBlock(shot: Shot, project: Project): string {
 }
 
 export function defaultVideoSendPrompt(shot: Shot, project: Project): string {
+  const h3 = shotH3PromptInput(shot, project, [shot.visualPrompt, shot.videoPrompt, shot.blocking,
+    shot.eyeline, shot.continuity, shot.propFocus === '无' ? '' : shot.propFocus].filter(Boolean).join('\n') || shot.title)
+  if (h3) return composeH3VideoPrompt(h3)
   const packed = packVideoRefEntries(collectShotVideoEntries(shot, project), 9, shotVideoNode(project, shot.id)?.data.videoReferenceOrder)
   const imageSlots = buildH3ImageSlots(packed)
   const spoken = spokenTextOnly(shot.voiceover || '')
@@ -159,6 +208,15 @@ export function defaultVideoSendPrompt(shot: Shot, project: Project): string {
   ]
     .filter(Boolean)
     .join('\n\n')
+}
+
+export function defaultPropSheetPrompt(prop: StoryProp, project: Project): string {
+  return compileAssetSheetPrompt(prop, 'prop', project.script, Boolean(prop.referenceAssetIds?.length))
+}
+
+export function propSendPrompt(prop: StoryProp, project: Project): string {
+  const raw = prop.sheetPrompt?.trim() || defaultPropSheetPrompt(prop, project)
+  return ensureCharacterSheetWhiteBackground(raw)
 }
 
 export function subjectSendPrompt(subject: Subject, project: Project): string {
@@ -301,12 +359,16 @@ export function videoSendPrompt(shot: Shot, project: Project): string {
 }
 
 export function rebuildGeneratePrompt(
-  kind: 'subject' | 'scene' | 'sceneProps' | 'shotBoard' | 'shotImage' | 'shotVideo',
+  kind: 'subject' | 'prop' | 'scene' | 'sceneProps' | 'shotBoard' | 'shotImage' | 'shotVideo',
   project: Project,
-  target: Subject | Scene | Shot
+  target: Subject | StoryProp | Scene | Shot
 ): Record<string, string> {
   if (kind === 'subject') {
     return { sheetPrompt: defaultSubjectSheetPrompt(target as Subject, project) }
+  }
+  if (kind === 'prop') {
+    const prop = target as StoryProp
+    return { sheetPrompt: defaultPropSheetPrompt(prop, project) }
   }
   if (kind === 'scene') {
     return { platePrompt: defaultScenePlatePrompt(target as Scene, project) }
@@ -321,14 +383,19 @@ export function rebuildGeneratePrompt(
 }
 
 export function fillEmptyGeneratePrompt(
-  kind: 'subject' | 'scene' | 'sceneProps' | 'shotBoard' | 'shotImage' | 'shotVideo',
+  kind: 'subject' | 'prop' | 'scene' | 'sceneProps' | 'shotBoard' | 'shotImage' | 'shotVideo',
   project: Project,
-  target: Subject | Scene | Shot
+  target: Subject | StoryProp | Scene | Shot
 ): Record<string, string> | null {
   if (kind === 'subject') {
     const subject = target as Subject
     if (hasStoredPrompt(subject.sheetPrompt)) return null
     return { sheetPrompt: defaultSubjectSheetPrompt(subject, project) }
+  }
+  if (kind === 'prop') {
+    const prop = target as StoryProp
+    if (hasStoredPrompt(prop.sheetPrompt)) return null
+    return { sheetPrompt: defaultPropSheetPrompt(prop, project) }
   }
   if (kind === 'scene') {
     const scene = target as Scene

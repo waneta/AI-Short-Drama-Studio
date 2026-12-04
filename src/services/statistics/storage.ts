@@ -1,8 +1,8 @@
 import { listProjects, listLibraryAssets } from '@/services/storage'
-import { listAssetMetadata } from '@/services/storage/idb'
+import { listAssetMetadata } from '@/services/storage/web'
 import { listAssetMetadataInDir } from '@/services/storage/fs'
 import { isDesktop, desktop, blobFromPath } from '@/services/desktop'
-import { loadAssetBlob } from '@/services/storage/idb'
+import { loadAssetBlob } from '@/services/storage/web'
 import type { Asset, Project } from '@/types'
 import type { StatisticsAsset } from './generationStats'
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { BRAND } from '@/config/brand'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { desktop, isDesktop } from '@/services/desktop'
 
@@ -33,8 +34,8 @@ function run(fn: () => void) {
 <template>
   <header v-if="show" class="titlebar win-titlebar">
     <div class="brand">
-      <img class="mark" src="/logo.png" alt="" />
-      <span class="name">剧流 Studio</span>
+      <img class="mark" :src="BRAND.mark" alt="" />
+      <span class="name">{{ BRAND.name }}</span>
     </div>
     <div class="controls">
       <button type="button" class="ctrl" title="最小化" @click="run(() => desktop().minimize())">

@@ -3,13 +3,14 @@ import RecoverShotVideos from '@/components/common/RecoverShotVideos.vue'
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useAssetsStore, useToastStore } from '@/stores'
-import { exportVideo, parseSRT, buildCuesFromClips, probeMedia, trimTimelineBySpeech } from '@/services/ffmpeg'
+import { generateFinalCut } from '@/services/canvas/exportFinal'
+import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
 import GlassCard from '@/components/common/GlassCard.vue'
 import GradientButton from '@/components/common/GradientButton.vue'
 import Tag from '@/components/common/Tag.vue'
 import ProgressRing from '@/components/common/ProgressRing.vue'
-import { canBuildExport, ensureTimelineFromShots, timelineClipAssetId } from '@/utils/timeline'
-import { keepShotSourceAudio, isDigitalHumanSpeechProject, needsExternalTts } from '@/utils/shot'
+import { canBuildExport, ensureTimelineFromShots } from '@/utils/timeline'
+import { isDigitalHumanSpeechProject } from '@/utils/shot'
 
 const router = useRouter()
 const project = useProjectStore()
@@ -89,172 +90,12 @@ async function doExport() {
   resultUrl.value = null
 
   try {
-    const mediaMap = new Map<string, { blob: Blob; kind: 'video' | 'image' }>()
-    for (const clip of timeline.value) {
-      if (mediaMap.has(clip.shotId)) continue
-      const shot = shots.value.find((s) => s.id === clip.shotId)
-      const assetId = project.current ? timelineClipAssetId(project.current, clip) : undefined
-      if (!assetId) continue
-      const blob = await assets.getBlob(assetId)
-      if (!blob) continue
-      mediaMap.set(clip.shotId, {
-        blob,
-        kind: (assets.getMeta(assetId)?.kind || (shot?.videoAssetId ? 'video' : 'image')) as 'video' | 'image'
-      })
-    }
-
-    if (mediaMap.size === 0) {
-      toast.error('没有可用的素材')
-      exporting.value = false
-      return
-    }
-
-    let workingTimeline = timeline.value.filter((c) => c.enabled)
-    if (isDigitalHuman.value && project.current.speechWorkflow?.options.removePauses !== false) {
-      progressMsg.value = '正在切掉句首句尾气口...'
-      workingTimeline = await trimTimelineBySpeech(
-        workingTimeline,
-        async (shotId) => mediaMap.get(shotId)?.blob
-      )
-      project.setTimeline(workingTimeline)
-      for (const clip of workingTimeline) {
-        const shot = shots.value.find((s) => s.id === clip.shotId)
-        if (shot && Math.abs((shot.duration || 0) - clip.duration) > 0.05) {
-          project.updateShot(shot.id, { duration: clip.duration })
-        }
-      }
-    }
-
-    const voiceoverMap = new Map<string, string>()
-    for (const clip of workingTimeline) {
-      const shot = shots.value.find((s) => s.id === clip.shotId)
-      voiceoverMap.set(clip.shotId, shot?.voiceover ?? '')
-    }
-
-    const baseCaptionCues = (() => {
-      if (isDigitalHuman.value) {
-        return buildCuesFromClips(
-          workingTimeline.map((c) => ({
-            startTime: c.startTime,
-            duration: c.duration,
-            text: shots.value.find((s) => s.id === c.shotId)?.voiceover ?? ''
-          }))
-        ).filter((c) => c.text.trim())
-      }
-      const srt = project.current!.captionSrt?.trim()
-      if (srt) return parseSRT(srt).filter((c) => c.text.trim())
-      return buildCuesFromClips(
-        workingTimeline.map((c) => ({
-          startTime: c.startTime,
-          duration: c.duration,
-          text: shots.value.find((s) => s.id === c.shotId)?.voiceover ?? ''
-        }))
-      ).filter((c) => c.text.trim())
-    })()
-    const captionCues = [
-      ...baseCaptionCues,
-      ...(project.current.textOverlays || []).map((item, index) => ({
-        id: baseCaptionCues.length + index + 1,
-        start: item.startTime,
-        end: item.startTime + item.duration,
-        text: item.text,
-        style: {
-          fontFamily: item.fontFamily,
-          fontSizeRatio: item.fontSizeRatio,
-          color: item.color,
-          position: item.position,
-          xRatio: item.xRatio,
-          yRatio: item.yRatio,
-          bold: item.bold
-        }
-      }))
-    ].sort((a, b) => a.start - b.start)
-
-    if (burnCaptions.value && captionCues.length === 0) {
-      toast.warn('没有字幕文本：请到「字幕」页填写，或在分镜里写口播。将导出无字幕视频。')
-    }
-
-    let bgmBlob: Blob | undefined
-    if (!isSpeech.value && project.current.bgmAssetId) {
-      bgmBlob = await assets.getBlob(project.current.bgmAssetId)
-    }
-
-    const digitalHuman = isDigitalHuman.value
-    const voiceoverAudioMap = new Map<string, Blob>()
-    const sourceAudioMap = new Map<string, boolean>()
-    let missingVo = 0
-    for (const clip of workingTimeline) {
-      if (!clip.enabled || voiceoverAudioMap.has(clip.shotId)) continue
-      const shot = shots.value.find((s) => s.id === clip.shotId)
-      if (!shot) continue
-      sourceAudioMap.set(
-        clip.shotId,
-        keepShotSourceAudio(shot, project.current, keepAmbientAudio.value)
-      )
-      if (digitalHuman || !needsExternalTts(shot, project.current)) continue
-      if (!shot.audioAssetId) {
-        missingVo++
-        continue
-      }
-      const blob = await assets.getBlob(shot.audioAssetId)
-      if (blob) voiceoverAudioMap.set(clip.shotId, blob)
-    }
-    if (missingVo > 0 && !digitalHuman) {
-      toast.warn(`${missingVo} 个分镜有口播文案但还没配音，视频这些段会没有人声。可回「字幕」页生成口播。`)
-    }
-
-    let width = project.current.settings.width
-    let height = project.current.settings.height
-    if (isSpeech.value) {
-      for (const media of mediaMap.values()) {
-        if (media.kind !== 'video') continue
-        const info = await probeMedia(media.blob).catch(() => ({ width: 0, height: 0 }))
-        if ((info.width || 0) >= 16 && (info.height || 0) >= 16) {
-          width = info.width % 2 === 0 ? info.width : info.width - 1
-          height = info.height % 2 === 0 ? info.height : info.height - 1
-          break
-        }
-      }
-    }
-    const exportTimeline = isSpeech.value
-      ? workingTimeline.map((clip) => ({
-          ...clip,
-          transitionIn: 'none' as const,
-          transitionDuration: 0
-        }))
-      : workingTimeline
-
-    const blob = await exportVideo({
-      timeline: exportTimeline,
-      mediaMap,
-      voiceoverMap,
-      width,
-      height,
-      fps: project.current.settings.fps,
-      captionStyle: project.current.settings.captionStyle,
-      burnCaptions: burnCaptions.value,
-      captionCues,
-      captionBg: project.current.settings.captionBg,
-      captionHighlight: project.current.settings.captionHighlight,
-      captionHighlightColor: project.current.settings.captionHighlightColor,
-      captionHighlightScale: project.current.settings.captionHighlightScale,
-      bgm: bgmBlob,
-      bgmVolume: project.current.settings.bgmVolume,
-      bgmStartTime: project.current.bgmClip?.startTime,
-      bgmSourceIn: project.current.bgmClip?.sourceIn,
-      bgmDuration: project.current.bgmClip?.duration,
-      originalVolume: isSpeech.value ? 1 : ambientVolume.value,
-      keepAmbientAudio: isSpeech.value ? true : keepAmbientAudio.value,
-      sourceAudioMap,
-      voiceoverAudioMap,
-      format: format.value,
-      onProgress: (msg) => {
-        progressMsg.value = msg
-        // 模拟进度（FFmpeg 不直接给百分比）
-        progress.value = Math.min(0.95, progress.value + 0.05)
-      }
-    })
-
+    const asset = await generateFinalCut(msg => {
+      progressMsg.value = msg
+      progress.value = Math.min(0.95, progress.value + 0.05)
+    }, format.value)
+    const blob = await assets.getBlob(asset.id)
+    if (!blob) throw new Error('导出的文件无法读取，请在结果版本中重试')
     resultUrl.value = URL.createObjectURL(blob)
     resultSize.value = blob.size
     progress.value = 1
@@ -304,6 +145,7 @@ const segmentSummary = computed(() => {
 
 <template>
   <div class="page">
+    <ResourceHistoryControl v-if="project.current" :target="{ type: 'final', id: project.current.id }" />
     <header class="page-head">
       <div>
         <h1>🚀 导出视频</h1>

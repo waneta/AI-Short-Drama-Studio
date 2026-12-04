@@ -1,6 +1,7 @@
 import { useProjectStore, useSettingsStore } from '@/stores'
 import { controlledSignal } from '@/services/ai/abort'
 import type { LLMRequest, LLMResponse } from '@/services/ai/client'
+import { AssistantTurnStopped } from './decision'
 import { shallowRef } from 'vue'
 
 export type ToolContent = { type: 'inputText'; text: string } | { type: 'inputImage'; imageUrl: string }
@@ -28,7 +29,7 @@ async function post(route: string, data: unknown, signal?: AbortSignal) {
 }
 export async function readCodexStatus(): Promise<CodexStatus> {
   const response = await fetch(prefix + '/status', { headers, signal: AbortSignal.timeout(40_000) })
-  if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || 'Codex 桥接未就绪，请重新启动剧流服务') }
+  if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || 'Codex 桥接未就绪，请重新启动Mesa Studio服务') }
   const value: CodexStatus = await response.json(); codexStatusState.value = value; return value
 }
 export async function readCodexConnection(): Promise<CodexConnection> {
@@ -57,7 +58,7 @@ export async function cancelCodexDeviceLogin(login: DeviceLogin) {
   return post('/login/cancel', { id: login.id, token: login.token }, AbortSignal.timeout(10_000))
 }
 export async function runCodexBridge(input: {
-  kind: 'agent' | 'text'; prompt: string; model?: string; effort?: string; projectId: string; conversationId: string; jsonMode?: boolean
+  kind: 'agent' | 'text'; prompt: string; images?: string[]; model?: string; effort?: string; projectId: string; conversationId: string; jsonMode?: boolean
 }, options: { signal?: AbortSignal; onProgress?: (label: string) => void; onTool?: (tool: string, args: any) => Promise<BridgeToolResult> } = {}) {
   let identity: { runId: string; token: string } | undefined
   let finished = false
@@ -80,6 +81,7 @@ export async function runCodexBridge(input: {
         try { result = await options.onTool(event.tool, event.arguments) }
         catch (error: any) {
           options.signal?.throwIfAborted()
+          if (error instanceof AssistantTurnStopped) throw error
           result = { success: false, contentItems: [{ type: 'inputText', text: error.message || String(error) }] }
         }
         options.signal?.throwIfAborted()
@@ -117,7 +119,7 @@ export async function callCodexText(req: LLMRequest): Promise<LLMResponse> {
       if (typeof message.content !== 'string') throw new Error('多模态请求请使用视觉接入；Codex 文本任务不丢弃图片后继续执行')
       return { role: message.role, content: message.content }
     })
-    const prompt = `这是一个独立的剧流文本子任务。只完成下面 messages 中的要求，直接返回最终正文；不调用工具、不修改文件。保留对白、@参考图编号和指定结构。${req.jsonMode ? '只输出有效 JSON，不要 Markdown 围栏。' : ''}\n\n${JSON.stringify(messages)}`
+    const prompt = `这是一个独立的Mesa Studio文本子任务。只完成下面 messages 中的要求，直接返回最终正文；不调用工具、不修改文件。保留对白、@参考图编号和指定结构。${req.jsonMode ? '只输出有效 JSON，不要 Markdown 围栏。' : ''}\n\n${JSON.stringify(messages)}`
     return await runCodexBridge({ kind: 'text', prompt, model: settings.config.codexModel || undefined, effort: settings.config.codexEffort || undefined,
       projectId: project.current?.id || 'text-only', conversationId: crypto.randomUUID(), jsonMode: req.jsonMode }, { signal: control.signal })
   } finally { control.cleanup() }

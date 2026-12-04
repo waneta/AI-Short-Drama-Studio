@@ -1,3 +1,5 @@
+import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from './resourceVersionActions'
+import { resourceInputProject } from './resourceVersions'
 /**
  * 画布内合成最终视频（不跳转经典导出页）
  */
@@ -7,10 +9,11 @@ import { useAssetsStore, useProjectStore } from '@/stores'
 import { canBuildExport, ensureTimelineFromShots, timelineClipAssetId } from '@/utils/timeline'
 import { keepShotSourceAudio, isDigitalHumanSpeechProject, needsExternalTts } from '@/utils/shot'
 
-export async function generateFinalCut(onProgress?: (msg: string) => void) {
+async function generateFinalCutUnversioned(onProgress?: (msg: string) => void, format: 'mp4' | 'webm' = 'mp4') {
   const project = useProjectStore()
   const assets = useAssetsStore()
-  const p = project.current
+  const live = project.current
+  const p = live && resourceInputProject(live, { type: 'final', id: live.id })
   if (!p) throw new Error('没有打开的项目')
   if (!canBuildExport(p)) {
     throw new Error('还没有可导出的视频或图片，请先生成分镜视频')
@@ -19,34 +22,42 @@ export async function generateFinalCut(onProgress?: (msg: string) => void) {
   const { built, clips } = ensureTimelineFromShots(p)
   if (built) {
     project.setTimeline(clips)
+    p.timeline = clips
   }
-  const timeline = project.current!.timeline.filter((c) => c.enabled)
+  const timeline = p.timeline.filter((c) => c.enabled).map(c => ({ ...c }))
+  if (live) captureResourceRunInput(live, { type: 'final', id: live.id })
   if (!timeline.length) {
     throw new Error('时间线为空，无法合成')
   }
 
   onProgress?.('准备素材...')
   const digitalHuman = isDigitalHumanSpeechProject(p)
+  const usedReferences: Array<{ assetId: string; kind: 'video' | 'image' | 'audio'; number: number }> = []
+  const useReference = (assetId: string, kind: 'video' | 'image' | 'audio') => { usedReferences.push({ assetId, kind, number: usedReferences.length + 1 }) }
   const mediaMap = new Map<string, { blob: Blob; kind: 'video' | 'image' }>()
   for (const clip of timeline) {
-    if (mediaMap.has(clip.shotId)) continue
+    if (mediaMap.has(clip.id)) continue
     const shot = p.shots.find((s) => s.id === clip.shotId)
     const assetId = timelineClipAssetId(p, clip)
-    if (!assetId) continue
+    if (!assetId) throw new Error(`时间线片段 ${clip.label || clip.id} 缺少来源素材`)
     const blob = await assets.getBlob(assetId)
-    if (!blob) continue
-    mediaMap.set(clip.shotId, {
+    if (!blob) throw new Error(`时间线片段 ${clip.label || clip.id} 的原文件无法读取，请重新选择版本`)
+    const kind = (assets.getMeta(assetId)?.kind || (shot?.videoAssetId ? 'video' : 'image')) as 'video' | 'image'
+    useReference(assetId, kind)
+    mediaMap.set(clip.id, {
       blob,
-      kind: (assets.getMeta(assetId)?.kind || (shot?.videoAssetId ? 'video' : 'image')) as 'video' | 'image'
+      kind
     })
+    if (!mediaMap.has(clip.shotId)) mediaMap.set(clip.shotId, mediaMap.get(clip.id)!)
   }
   if (mediaMap.size === 0) throw new Error('没有可用的分镜素材')
 
   let working = timeline
   if (digitalHuman && p.speechWorkflow?.options.removePauses !== false) {
     onProgress?.('正在切掉句首句尾气口...')
-    working = await trimTimelineBySpeech(working, async (shotId) => mediaMap.get(shotId)?.blob)
-    project.setTimeline(working)
+    working = await trimTimelineBySpeech(working, async (shotId, clipId) => mediaMap.get(clipId || shotId)?.blob)
+    // Save automatic trimming only when the source timeline is still the one submitted.
+    if (project.current?.id === p.id && JSON.stringify(project.current.timeline) === JSON.stringify(p.timeline)) project.setTimeline(working)
   }
 
   const voiceoverMap = new Map<string, string>()
@@ -103,6 +114,8 @@ export async function generateFinalCut(onProgress?: (msg: string) => void) {
   let bgmBlob: Blob | undefined
   if (p.pipelineMode !== 'smart-speech' && p.bgmAssetId) {
     bgmBlob = await assets.getBlob(p.bgmAssetId)
+    if (!bgmBlob) throw new Error('背景音乐原文件无法读取，请重新选择版本')
+    useReference(p.bgmAssetId, 'audio')
   }
 
   const isSpeech = p.pipelineMode === 'smart-speech'
@@ -118,7 +131,9 @@ export async function generateFinalCut(onProgress?: (msg: string) => void) {
     )
     if (digitalHuman || !needsExternalTts(shot, p) || !shot.audioAssetId) continue
     const blob = await assets.getBlob(shot.audioAssetId)
-    if (blob) voiceoverAudioMap.set(clip.shotId, blob)
+    if (!blob) throw new Error('分镜配音原文件无法读取，请重新选择版本')
+    voiceoverAudioMap.set(clip.shotId, blob)
+    useReference(shot.audioAssetId, 'audio')
   }
 
   let width = p.settings.width
@@ -162,20 +177,21 @@ export async function generateFinalCut(onProgress?: (msg: string) => void) {
     keepAmbientAudio: keepAmbient,
     sourceAudioMap,
     voiceoverAudioMap,
-    format: 'mp4',
+    format,
     onProgress
   })
 
   onProgress?.('写入视频...')
   const asset = await assets.add(blob, 'video', 'ai-generated', {
-    filename: `final_${p.name || 'cut'}_${Date.now().toString(36)}.mp4`,
+    filename: `final_${p.name || 'cut'}_${Date.now().toString(36)}.${format}`,
+    generation: { version: 1, kind: 'video', createdAt: Date.now(), model: 'ffmpeg', prompt: `视频合成 · ${p.name}`, promptReferences: usedReferences, requestedWidth: width, requestedHeight: height, fps: p.settings.fps, composition: { format, timeline: exportTimeline, settings: p.settings, captionCues } },
     prompt: `视频 · ${p.script?.topic || p.name || ''}`,
     projectId: p.id
   })
-  project.setFinalVideo(asset.id)
+  await publishGeneratedResource(p.id, { type: 'final', id: p.id }, { output: asset.id })
 
   // 刷新画布节点状态
-  if (project.current?.canvas) {
+  if (project.current?.id === p.id && project.current.canvas) {
     const nodes = project.current.canvas.nodes.map((n) => {
       if (n.id === 'export' || n.id === 'final' || n.type === 'final') {
         return { ...n, status: 'success' as const, error: undefined }
@@ -186,4 +202,10 @@ export async function generateFinalCut(onProgress?: (msg: string) => void) {
   }
   await project.save()
   return asset
+}
+
+export async function generateFinalCut(onProgress?: (msg: string) => void, format: 'mp4' | 'webm' = 'mp4') {
+  const p = useProjectStore().current
+  if (!p) throw new Error('没有打开的项目')
+  return withResourceRun({ type: 'final', id: p.id }, undefined, () => generateFinalCutUnversioned(onProgress, format))
 }

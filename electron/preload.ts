@@ -1,6 +1,14 @@
+import type { PiEvent, PiRunInput, PiToolResult } from '../src/services/assistant/piProtocol'
 import { contextBridge, ipcRenderer } from 'electron'
 
 export type DesktopAPI = {
+  piAgentRun: (requestId: string, input: PiRunInput) => Promise<{accepted:boolean;runId?:string;token?:string}>
+  piAgentCancel: (input: {runId:string;token:string}) => Promise<boolean>
+  piAgentToolResult: (input: {runId:string;token:string;callId:string;result:PiToolResult}) => Promise<boolean>
+  piAgentTools: () => Promise<Array<{name:string;displayName:string;version:string;author:string;enabled:boolean;config:Record<string,unknown>}>>
+  piAgentConfigure: (input: {name:string;update:{enabled?:boolean;config?:Record<string,unknown>}}) => Promise<void>
+  piAgentInstall: (input: {fileName:string;source:string}) => Promise<void>
+  onPiAgentEvent: (callback:(input:{requestId:string;event:PiEvent})=>void) => () => void
   isDesktop: true
   getRoot: () => Promise<string>
   setRoot: (root: string) => Promise<string>
@@ -64,6 +72,17 @@ export type DesktopAPI = {
 }
 
 const api: DesktopAPI = {
+  piAgentRun: (id,input) => ipcRenderer.invoke('pi-agent:run',id,input),
+  piAgentCancel: input => ipcRenderer.invoke('pi-agent:cancel',input),
+  piAgentToolResult: input => ipcRenderer.invoke('pi-agent:tool-result',input),
+  piAgentTools: () => ipcRenderer.invoke('pi-agent:tools'),
+  piAgentConfigure: input => ipcRenderer.invoke('pi-agent:configure',input),
+  piAgentInstall: input => ipcRenderer.invoke('pi-agent:install',input),
+  onPiAgentEvent: callback => {
+    const listener = (_event:unknown,input:{requestId:string;event:PiEvent}) => callback(input)
+    ipcRenderer.on('pi-agent:event',listener)
+    return () => ipcRenderer.removeListener('pi-agent:event',listener)
+  },
   isDesktop: true,
   getRoot: () => ipcRenderer.invoke('desktop:getRoot'),
   setRoot: (root) => ipcRenderer.invoke('desktop:setRoot', root),

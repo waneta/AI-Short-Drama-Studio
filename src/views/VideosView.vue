@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
 import TtsSourceAudioSelect from '@/components/common/TtsSourceAudioSelect.vue'
 import RecoverShotVideos from '@/components/common/RecoverShotVideos.vue'
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useAssetsStore, useToastStore, useSettingsStore } from '@/stores'
 import { needsShotFrames, shotUsesFrames, stillModeForShot, shotMissingStill } from '@/utils/videoStill'
@@ -11,7 +12,8 @@ import { mapPool, VIDEO_GEN_CONCURRENCY } from '@/services/canvas/jobs'
 import { getVideoPromptStyle, autodlVideoProfileId } from '@/services/ai/runtime'
 import { VIDEO_H3_V5_10S_WORKFLOW_ID } from '@/services/ai/env'
 import { autodlWorkflowForProfile } from '@/services/ai/autodl'
-import { videoPromptWithSpeechPolicy, shotSpeechPolicy } from '@/services/ai/videoSpeechPolicy'
+import { previewShotVideoPrompt } from '@/utils/nodePrompt'
+import { shotSpeechPolicy } from '@/services/ai/videoSpeechPolicy'
 import { effectiveShotAudioMode } from '@/utils/shot'
 import GlassCard from '@/components/common/GlassCard.vue'
 import GradientButton from '@/components/common/GradientButton.vue'
@@ -66,6 +68,7 @@ onMounted(async () => {
 })
 
 const shots = computed(() => project.current?.shots ?? [])
+watch(() => JSON.stringify(shots.value.map(s => [s.videoAssetId, s.imageAssetId, s.firstFrameAssetId, s.lastFrameAssetId])), () => { void loadVideos(); void loadImages() })
 const isDigitalHuman = computed(() =>
   project.current?.pipelineMode === 'smart-speech' &&
   project.current?.speechWorkflow?.mode === 'digital-human'
@@ -256,7 +259,7 @@ async function optimizeVideoPrompt(shot: Shot) {
   try {
     await optimizeShotVideoPrompt(shot)
     expanded.value = new Set(expanded.value).add(shot.id)
-    toast.success('已按 H3 格式优化提示词')
+    toast.success('已按当前视频模型优化提示词')
   } catch (e: any) {
     toast.error(e?.message || '优化失败')
   } finally {
@@ -274,7 +277,9 @@ function changeAudioMode(shot: Shot, mode: NonNullable<Shot['audioMode']>) {
 }
 
 function composedPrompt(shot: Shot) {
-  return videoPromptWithSpeechPolicy(shot.compiledVideoPrompt ?? '', shotSpeechPlan(shot))
+  if (!project.current) return ''
+  try { return previewShotVideoPrompt(shot, project.current, shotSpeechPlan(shot)) }
+  catch (error) { return error instanceof Error ? error.message : String(error) }
 }
 
 function toggleExpanded(id: string) {
@@ -288,14 +293,16 @@ async function generateOne(shot: Shot) {
   const next = new Set(generating.value)
   next.add(shot.id)
   generating.value = next
+  const ownerId = project.current?.id
   try {
     const asset = await generateShotVideo(shot, (msg) => {
       progress.value[shot.id] = msg
     })
-    const url = await assets.getUrl(asset.id)
+    const adopted = project.current?.id === ownerId && project.current?.shots.find(s => s.id === shot.id)?.videoAssetId
+    const url = adopted ? await assets.getUrl(adopted) : undefined
     if (url) videoUrls.value[shot.id] = url
     await loadHistory()
-    toast.success(`分镜 ${shot.index + 1} 视频已生成并加入资源库`)
+    toast.success(`分镜 ${shot.index + 1} 视频新版本已保存，请在“结果”中对比采用`)
   } catch (e: any) {
     toast.error(`分镜 ${shot.index + 1} 视频生成失败：${e.message}`)
   } finally {
@@ -481,6 +488,7 @@ function next() {
           </div>
         </div>
 
+        <ResourceHistoryControl :target="{ type: 'shotVideo', id: shot.id }" />
         <div
           v-if="(shot.videoHistoryIds?.length ?? 0) > 0"
           class="history"
@@ -586,7 +594,7 @@ function next() {
               </button>
               <button class="reset-btn" @click="resetVideoPrompt(shot)">按分镜动作重写</button>
               <button class="reset-btn" @click="toggleExpanded(shot.id)">
-                {{ expanded.has(shot.id) ? '收起实际提交提示词' : '看实际提交提示词' }}
+                {{ expanded.has(shot.id) ? '收起提示词预览' : '预览提交提示词' }}
               </button>
             </div>
           </div>

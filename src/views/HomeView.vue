@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { BRAND } from '@/config/brand'
 import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useToastStore, useLibraryStore, LIBRARY_PUBLIC_ID } from '@/stores'
@@ -369,14 +370,24 @@ async function moveSelectedLibrary() {
 <template>
   <div class="home">
     <div class="hero">
-      <div class="hero-grid" />
-      <div class="hero-glow" />
+      <div class="hero-glow" aria-hidden="true" />
       <div class="hero-content">
-        <span class="hero-badge"><i class="dot" />剧流 Studio · AI 短剧工作台</span>
-        <div class="hero-actions">
-          <GradientButton size="lg" type="ghost" @click="router.push('/generation-stats')">
-            <template #icon><HomeIcon name="history" :size="18" /></template>
-            生成统计
+        <div class="hero-heading">
+          <div class="brand-identity">
+            <img class="brand-mark" :src="BRAND.mark" alt="" width="48" height="48" />
+            <div>
+              <h1>{{ BRAND.name }}</h1>
+              <p class="brand-positioning">{{ BRAND.positioning }}</p>
+            </div>
+          </div>
+          <div class="brand-slogan">
+            <span lang="en">{{ BRAND.englishSlogan }}</span>
+          </div>
+        </div>
+        <div class="hero-actions" aria-label="创作工具">
+          <GradientButton size="lg" :loading="creating" :disabled="creating" @click="quickCreate">
+            <template #icon><HomeIcon name="plus" :size="18" /></template>
+            新建
           </GradientButton>
           <GradientButton size="lg" type="secondary" @click="openQuickEditor">
             <template #icon><HomeIcon name="scissors" :size="18" /></template>
@@ -385,10 +396,6 @@ async function moveSelectedLibrary() {
           <GradientButton size="lg" type="secondary" @click="router.push({ name: 'smart-speech', query: { new: '1' } })">
             <template #icon><HomeIcon name="mic" :size="18" /></template>
             智能口播
-          </GradientButton>
-          <GradientButton size="lg" :loading="creating" :disabled="creating" @click="quickCreate">
-            <template #icon><HomeIcon name="plus" :size="18" /></template>
-            新建
           </GradientButton>
           <GradientButton
             size="lg"
@@ -419,9 +426,13 @@ async function moveSelectedLibrary() {
             <template #icon><HomeIcon name="folder" :size="18" /></template>
             打开当前项目目录
           </GradientButton>
-          <GradientButton size="lg" type="ghost" @click="router.push('/settings')">
+          <GradientButton class="home-settings" size="lg" type="ghost" @click="router.push('/settings')">
             <template #icon><HomeIcon name="settings" :size="18" /></template>
-            接入 AI 能力
+            设置
+          </GradientButton>
+          <GradientButton size="lg" type="ghost" @click="router.push('/generation-stats')">
+            <template #icon><HomeIcon name="history" :size="18" /></template>
+            生成统计
           </GradientButton>
         </div>
         <div class="stats">
@@ -459,7 +470,7 @@ async function moveSelectedLibrary() {
         </div>
         <div v-if="homeTab === 'projects'" class="filter">
           <HomeIcon class="search-icon" name="search" :size="17" />
-          <input v-model="search" class="search" placeholder="搜索项目" />
+          <input v-model="search" class="search" type="search" aria-label="搜索项目" placeholder="搜索项目名称或主题" />
         </div>
         <button v-else type="button" class="lib-upload" :disabled="libUploading" @click="uploadLibraryImages('image')">
           <HomeIcon name="upload" :size="16" />
@@ -471,12 +482,13 @@ async function moveSelectedLibrary() {
       <div v-if="homeTab === 'projects'">
       <EmptyState
         v-if="filteredProjects.length === 0"
-        title="还没有项目"
-        description="点击「新建」直接开一张画布，点击底部 AI 助手，告诉它想做什么就行"
+        :title="search.trim() ? '没有找到匹配的项目' : '从一个灵感，开始你的世界'"
+        :description="search.trim() ? '试试其他项目名称或主题，或清空搜索查看全部项目。' : '新建一张画布，与Mesa AI 导演一起，让故事从这里发生。'"
       >
         <template #icon><HomeIcon name="film" :size="44" /></template>
         <template #action>
-          <GradientButton :loading="creating" :disabled="creating" @click="quickCreate">
+          <GradientButton v-if="search.trim()" type="secondary" @click="search = ''">清空搜索</GradientButton>
+          <GradientButton v-else :loading="creating" :disabled="creating" @click="quickCreate">
             <template #icon><HomeIcon name="plus" :size="16" /></template>
             新建
           </GradientButton>
@@ -490,13 +502,21 @@ async function moveSelectedLibrary() {
           hoverable
           padding="none"
           class="proj"
+          tabindex="0"
+          role="group"
+          :aria-label="`项目：${p.name}`"
+          @keydown.enter.self="openProject(p.id)"
+          @keydown.space.self.prevent="openProject(p.id)"
           @click="openProject(p.id)"
         >
           <div class="proj-thumb">
-            <img v-if="covers[p.id]" class="proj-cover" :src="covers[p.id]" alt="" />
+            <img v-if="covers[p.id]" class="proj-cover" :src="covers[p.id]" alt="" loading="lazy" decoding="async" />
             <div v-else class="proj-thumb-grad" :data-style="p.script?.style || 'cinematic'" />
             <div v-if="!covers[p.id]" class="proj-thumb-overlay">
-              <div class="proj-thumb-icon"><HomeIcon name="film" :size="42" /></div>
+              <div class="proj-thumb-icon">
+                <img :src="BRAND.mark" alt="" width="40" height="40" />
+                <span>故事，正待发生</span>
+              </div>
             </div>
             <div class="proj-open">
               <button
@@ -541,12 +561,12 @@ async function moveSelectedLibrary() {
             </div>
           </div>
           <div class="proj-info">
-            <div class="proj-name">{{ p.name }}</div>
-            <div class="proj-topic" v-if="p.script?.topic">
-              {{ p.script.topic }}
+            <div class="proj-name" :title="p.name">{{ p.name }}</div>
+            <div class="proj-topic" :title="p.script?.topic || ''">
+              {{ p.script?.topic || '尚未添加故事简介' }}
             </div>
             <div class="proj-bottom">
-              <span class="proj-date">{{ fmtDate(p.updatedAt) }}</span>
+              <span class="proj-date">更新于 {{ fmtDate(p.updatedAt) }}</span>
               <div class="proj-actions" @click.stop>
                 <button
                   v-if="isDesktop()"
@@ -559,6 +579,7 @@ async function moveSelectedLibrary() {
                 </button>
                 <button
                   class="proj-del"
+                  :aria-label="`删除项目：${p.name}`"
                   title="删除"
                   @click="deleteProject(p.id)"
                 >
@@ -697,151 +718,137 @@ async function moveSelectedLibrary() {
 .lib-audio { min-height: 130px; display: flex; flex-direction: column; justify-content: center; gap: 14px; padding: 8px; color: #c4b5fd; }
 .lib-audio audio { width: 100%; min-width: 0; height: 36px; }
 .home {
-  height: 100%;
+height: 100%;
   overflow-y: auto;
-  background: #0d0e12;
+  background: #101114;
 }
 
 /* ───────── Hero ───────── */
 .hero {
-  position: relative;
+position: relative;
   display: flex;
-  align-items: center;
   justify-content: center;
   overflow: hidden;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-}
-.hero-grid {
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
-  background-size: 44px 44px;
-  mask-image: radial-gradient(ellipse 80% 70% at 60% 30%, #000 0%, transparent 78%);
-  -webkit-mask-image: radial-gradient(ellipse 80% 70% at 60% 30%, #000 0%, transparent 78%);
+  border-bottom: 1px solid #25272d;
 }
 .hero-glow {
-  position: absolute;
+position: absolute;
   inset: 0;
-  background:
-    radial-gradient(560px 280px at 22% 18%, rgba(126, 180, 255, 0.16), transparent 62%),
-    radial-gradient(520px 300px at 78% 26%, rgba(167, 139, 250, 0.13), transparent 66%),
-    linear-gradient(180deg, #12141a 0%, #0d0e12 100%);
-  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 95% 0%, #21273566, transparent 55%), #141519;
 }
 .hero-content {
-  position: relative;
-  z-index: 1;
-  width: min(1180px, calc(100% - 40px));
-  padding: 60px 0 46px;
+position: relative;
+  width: min(1160px, calc(100% - 40px));
+  padding: 32px 0 22px;
 }
-.hero-badge {
-  display: inline-flex;
+.hero-heading {
+display: flex;
   align-items: center;
-  gap: 7px;
-  margin-bottom: 20px;
-  padding: 5px 12px 5px 10px;
-  border: 1px solid rgba(126, 180, 255, 0.28);
-  border-radius: 99px;
-  background: rgba(126, 180, 255, 0.07);
-  color: #a9c8ff;
-  font-size: 11px;
-  letter-spacing: 0.06em;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 30px;
 }
-.hero-badge .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #7eb4ff;
-  box-shadow: 0 0 0 3px rgba(126, 180, 255, 0.18);
-  animation: badge-pulse 2.4s ease-in-out infinite;
+.brand-identity {
+display: flex; align-items: center; gap: 13px; min-width: 0;
 }
-@keyframes badge-pulse {
-  0%, 100% { opacity: 0.55; }
-  50% { opacity: 1; }
+.brand-mark {
+width: 42px; height: 42px; flex-shrink: 0;
+}
+.brand-identity h1 {
+margin: 0; color: #f0f0f3; font-size: 24px; font-weight: 600; letter-spacing: -0.6px; line-height: 1.35;
+}
+.brand-positioning {
+margin: 5px 0 0; color: #8d929f; font-size: 11px; letter-spacing: 1px;
+}
+.brand-slogan { text-align: right; flex-shrink: 0; }
+.brand-slogan span {
+color: #969dad; font-size: 12px; letter-spacing: 0.4px;
 }
 .hero-actions {
-  display: flex;
+display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 34px;
+  gap: 6px;
+  margin-bottom: 22px;
 }
 .hero-actions :deep(.grad-btn) {
-  min-height: 38px;
-  padding: 9px 15px;
-  border-radius: 10px;
+min-height: 42px;
+  padding: 10px 15px;
+  border: 1px solid transparent;
+  border-radius: 9px;
   font-size: 13px;
   font-weight: 500;
+  color: #b7bbc6;
   box-shadow: none;
+  transition: background 0.16s, color 0.16s, border-color 0.16s;
 }
 .hero-actions :deep(.type-primary) {
-  background: linear-gradient(135deg, #7eb4ff, #8f9dff);
-  border-color: transparent;
-  color: #0b0d13;
-  font-weight: 600;
+min-width: 108px;
+  margin-right: 12px;
+  background: #a7baff;
+  box-shadow: inset 0 1px 0 #ffffff35, 0 3px 8px #00000020;
+  border-color: #b8c7ff;
+  color: #171e38;
+  font-weight: 650;
 }
 .hero-actions :deep(.type-primary:hover:not(:disabled)) {
-  filter: brightness(1.08);
+background: #bbcbff; border-color: #cad5ff;
 }
 .hero-actions :deep(.type-secondary) {
-  background: rgba(255, 255, 255, 0.045);
-  border-color: rgba(255, 255, 255, 0.1);
+background: transparent; border-color: transparent;
 }
 .hero-actions :deep(.type-secondary:hover:not(:disabled)),
 .hero-actions :deep(.type-ghost:hover:not(:disabled)) {
-  background: rgba(255, 255, 255, 0.085);
-  border-color: rgba(255, 255, 255, 0.2);
+background: #24262d; border-color: #33363f; color: #f3f4f8;
 }
+
+.hero-actions :deep(.type-ghost) { background: transparent; border-color: transparent; }
+.hero-actions :deep(.home-settings) { margin-left: auto; }
 
 /* ───────── 指标 ───────── */
 .stats {
-  display: flex;
-  width: fit-content;
+display: flex;
+  align-items: center;
   gap: 0;
-  padding: 10px 4px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.025);
+  padding: 18px 0 0;
+  border-top: 1px solid #ffffff0a;
 }
 .stat {
-  min-width: 118px;
-  padding: 2px 20px;
-  border-right: 1px solid rgba(255, 255, 255, 0.07);
+display: flex;
+  align-items: baseline;
+  gap: 9px;
+  padding: 0 26px;
+  border-right: 1px solid #ffffff12;
 }
+.stat:first-child { padding-left: 0; }
 .stat:last-child {
   border-right: 0;
 }
 .stat-value {
-  font-size: 21px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  color: var(--color-text-1);
-  margin-bottom: 3px;
+font-size: 20px;
+  line-height: 1.2;
+  font-weight: 550;
+  letter-spacing: -0.4px;
+  color: #e3e5eb;
   font-variant-numeric: tabular-nums;
 }
 .stat-value.accent {
-  background: linear-gradient(120deg, #7eb4ff, #c4b5fd);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
+color: #b3c2f6;
 }
 .stat-label {
-  font-size: 11px;
-  color: var(--color-text-4);
-  letter-spacing: 0.08em;
+font-size: 11px; color: #868c9a; letter-spacing: 0.2px;
 }
 
 .container {
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: 30px 20px 52px;
+max-width: 1200px; margin: 0 auto; padding: 26px 20px 52px;
 }
 .section-header {
-  display: flex;
+display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 20px;
+  gap: 16px;
+  margin-bottom: 22px;
 }
 .section-header h2 {
   font-size: 20px;
@@ -849,47 +856,42 @@ async function moveSelectedLibrary() {
   margin: 0;
 }
 .home-tabs {
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.02);
+display: flex; gap: 26px; align-items: center; align-self: stretch;
 }
 .home-tabs button {
+position: relative;
   margin: 0;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 13px;
-  border-radius: 7px;
-  border: 1px solid transparent;
+  padding: 10px 0 12px;
+  border-radius: 0;
+  border: 0;
   background: transparent;
-  color: var(--color-text-4);
-  font-size: 13px;
+  color: #898f9d;
+  font-size: 15px;
   font-weight: 500;
   cursor: pointer;
-  transition: color 0.15s, background 0.15s;
+  transition: color 0.15s;
 }
 .home-tabs button em {
-  font-style: normal;
-  font-size: 11px;
-  font-weight: 600;
-  min-width: 18px;
-  padding: 1px 6px;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--color-text-4);
+font-style: normal;
+  font-size: 10px;
+  font-weight: 500;
+  min-width: 20px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #22252c;
+  color: #9ba2b3;
 }
 .home-tabs button.on {
-  background: rgba(255, 255, 255, 0.075);
-  border-color: transparent;
-  color: var(--color-text-1);
+color: #f1f2f6;
 }
 .home-tabs button.on em {
-  background: rgba(126, 180, 255, 0.18);
-  color: #a9c8ff;
+background: #2b3249; color: #bac9ff;
 }
+.home-tabs button.on::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: #a7baff; }
+.home-tabs button:hover { color: #e4e7ef; }
 .filter {
   position: relative;
 }
@@ -903,47 +905,47 @@ async function moveSelectedLibrary() {
   pointer-events: none;
 }
 .search {
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 10px;
-  padding: 9px 14px 9px 36px;
-  font-size: 13px;
-  color: var(--color-text-1);
+background: #181a1f;
+  border: 1px solid #2a2d35;
+  border-radius: 8px;
+  padding: 10px 14px 10px 36px;
+  font-size: 12px;
+  color: #e3e5eb;
   outline: none;
-  width: 240px;
-  transition: all 0.18s;
+  width: 256px;
+  transition: border-color 0.18s, background 0.18s;
 }
 .search:focus {
-  border-color: rgba(126, 180, 255, 0.6);
-  background: rgba(126, 180, 255, 0.06);
-  box-shadow: 0 0 0 3px rgba(126, 180, 255, 0.1);
+border-color: #7f92c2; background: #1c1f27;
 }
 
 .grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
-  gap: 16px;
+display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  gap: 20px;
 }
 .proj {
-  cursor: pointer;
+cursor: pointer;
   overflow: hidden;
-  border-radius: 14px !important;
-  box-shadow: none !important;
-  background: #14161c !important;
-  transition:
-    border-color 0.18s,
-    transform 0.18s,
-    background 0.18s !important;
+  padding: 6px 6px 0;
+  border-radius: 13px !important;
+  border-color: #2c2e36 !important;
+  box-shadow: 0 2px 4px #00000012 !important;
+  background: #191b20 !important;
+  transition: border-color 0.18s, transform 0.18s, box-shadow 0.18s !important;
 }
-.proj:hover {
-  transform: translateY(-3px) !important;
-  border-color: rgba(126, 180, 255, 0.4) !important;
-  background: #171921 !important;
+.proj:hover,
+.proj:focus-within {
+transform: translateY(-2px) !important;
+  border-color: #626d8b !important;
+  box-shadow: 0 8px 24px #00000030 !important;
+  background: #1c1f26 !important;
 }
 .proj-thumb {
-  position: relative;
+position: relative;
   aspect-ratio: 16/9;
-  background: #191b22;
+  border-radius: 8px;
+  background: #22262f;
   overflow: hidden;
 }
 .proj-cover {
@@ -959,13 +961,15 @@ async function moveSelectedLibrary() {
   transform: scale(1.04);
 }
 .proj-thumb-grad {
-  position: absolute;
+position: absolute;
   inset: 0;
-  opacity: 0.55;
   background:
-    radial-gradient(120% 100% at 30% 0%, rgba(126, 180, 255, 0.22), transparent 60%),
-    linear-gradient(135deg, #23262f 0%, #171921 100%);
+    radial-gradient(ellipse at 70% 110%, #59638124, transparent 60%),
+    linear-gradient(145deg, #272b36, #20232b 60%, #262c39);
 }
+.proj:nth-child(4n + 2) .proj-thumb-grad { background: linear-gradient(140deg, #30302f, #232426 65%, #302d2c); }
+.proj:nth-child(4n + 3) .proj-thumb-grad { background: linear-gradient(145deg, #253236, #20282d 65%, #283139); }
+.proj-thumb-grad::after { content: ''; position: absolute; width: 150%; height: 100%; left: -25%; top: 55%; border: 1px solid #b1bed712; border-radius: 50%; box-shadow: 0 -16px 0 -1px #8996ae07, 0 -32px 0 -1px #8996ae05; transform: rotate(-16deg); }
 .proj-thumb-overlay {
   position: absolute;
   inset: 0;
@@ -974,9 +978,12 @@ async function moveSelectedLibrary() {
   justify-content: center;
 }
 .proj-thumb-icon {
-  color: var(--color-text-4);
-  opacity: 0.5;
+display: flex; flex-direction: column; align-items: center; gap: 10px;
 }
+.proj-thumb-icon img {
+display: block; opacity: 0.55; filter: grayscale(0.35);
+}
+.proj-thumb-icon span { font-size: 10px; color: #8e97a9; letter-spacing: 2px; }
 .proj-open {
   position: absolute;
   inset: 0;
@@ -990,7 +997,8 @@ async function moveSelectedLibrary() {
   background: linear-gradient(to top, rgba(10, 11, 15, 0.72), transparent 58%);
   transition: opacity 0.2s;
 }
-.proj:hover .proj-open {
+.proj:hover .proj-open,
+.proj:focus-within .proj-open {
   opacity: 1;
 }
 .open-btn {
@@ -1035,34 +1043,36 @@ async function moveSelectedLibrary() {
   z-index: 2;
 }
 .proj-info {
-  padding: 14px 16px 12px;
+padding: 15px 10px 11px;
 }
 .proj-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-text-1);
-  margin-bottom: 3px;
+font-size: 14px;
+  font-weight: 550;
+  line-height: 1.5;
+  color: #e6e8ef;
+  margin-bottom: 5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .proj-topic {
-  font-size: 12px;
-  color: var(--color-text-3);
+font-size: 12px;
+  line-height: 1.5;
+  color: #9298a5;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-bottom: 10px;
+  margin-bottom: 13px;
 }
 .proj-bottom {
-  display: flex;
+display: flex;
   justify-content: space-between;
   align-items: center;
+  border-top: 1px solid #ffffff08;
+  padding-top: 8px;
 }
 .proj-date {
-  font-size: 11px;
-  color: var(--color-text-4);
-  font-variant-numeric: tabular-nums;
+font-size: 10px; color: #808896; font-variant-numeric: tabular-nums;
 }
 .proj-actions {
   display: flex;
@@ -1110,7 +1120,7 @@ async function moveSelectedLibrary() {
   max-width: 620px;
   max-height: 88vh;
   overflow-y: auto;
-  background: #14161c !important;
+  background: #141922 !important;
 }
 .modal.remake {
   max-width: 620px;
@@ -1247,7 +1257,7 @@ async function moveSelectedLibrary() {
 }
 .aspect-size {
   font-size: 10px;
-  color: var(--color-text-4);
+  color: #8b99b0;
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
 }
@@ -1478,7 +1488,7 @@ async function moveSelectedLibrary() {
 .lib-side-title {
   font-size: 10px;
   font-weight: 650;
-  color: var(--color-text-4);
+  color: #91a0b8;
   letter-spacing: 0.08em;
   margin-bottom: 10px;
 }
@@ -1514,7 +1524,7 @@ async function moveSelectedLibrary() {
 .lib-folder em {
   font-style: normal;
   font-size: 11px;
-  color: var(--color-text-4);
+  color: #8b99b0;
   font-variant-numeric: tabular-nums;
 }
 .lib-folder:hover {
@@ -1610,7 +1620,8 @@ async function moveSelectedLibrary() {
   padding: 4px 12px;
   border-radius: 8px;
   border: 1px solid transparent;
-  background: linear-gradient(135deg, #7eb4ff, #8f9dff);
+  background: linear-gradient(135deg, #a4c8ff, #93a6fa);
+  box-shadow: 0 3px 14px rgba(91, 131, 220, 0.16);
   color: #0b0d13;
   font-weight: 600;
   cursor: pointer;
@@ -1702,15 +1713,48 @@ async function moveSelectedLibrary() {
 .lib-meta button:hover {
   color: var(--color-error);
 }
-.proj-meta-top :deep(.tag) { gap: 4px; }
+.proj-meta-top :deep(.tag) {
+gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid #ffffff12;
+  border-radius: 5px;
+  background: rgba(19, 23, 31, 0.84);
+  backdrop-filter: blur(8px);
+  font-weight: 500;
+  color: #e0e6f2;
+}
+.proj-meta-top :deep(.type-info) { color: #b6d7ff; }
+.proj-meta-top :deep(.type-success) { color: #9be3c2; }
+.proj-meta-top :deep(.type-warning) { color: #f4d391; }
+.home :is(button, input, .proj):focus-visible { outline: 2px solid #a4c8ff; outline-offset: 3px; }
+@media (hover: none) { .proj-open { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .home *, .home *::before, .home *::after { transition: none !important; animation: none !important; }
+}
+@media (max-width: 1080px) { .hero-actions :deep(.home-settings) { margin-left: 0; } }
+@media (max-width: 900px) { .brand-slogan { display: none; } }
 .modal-actions :deep(.grad-btn) { border-radius: 10px; box-shadow: none; }
 @media (max-width: 720px) {
   .hero-content {
-    width: min(calc(100% - 28px), 1180px);
-    padding-top: 36px;
+    width: calc(100% - 32px);
+    padding: 28px 0 24px;
   }
+  .container { padding: 22px 16px 36px; }
+  .brand-identity { gap: 10px; }
+  .brand-identity h1 { font-size: 22px; }
+  .brand-mark { width: 42px; height: 42px; }
+  .brand-positioning { font-size: 11px; letter-spacing: 0.6px; }
+  .hero-actions { gap: 8px; margin-bottom: 22px; }
+  .hero-actions :deep(.grad-btn) { padding-inline: 12px; }
+  .hero-actions :deep(.type-primary) { min-width: 92px; margin-right: 0; }
+  .hero-heading { margin-bottom: 24px; }
+  .grid { gap: 16px; }
+  .lib-card.is-audio { grid-column: auto; }
   .stats { width: 100%; }
-  .stat { min-width: 0; flex: 1; padding-inline: 10px; }
+  .stat { min-width: 0; flex: 1; padding-inline: 12px; gap: 6px; flex-wrap: wrap; }
+  .stat:first-child { padding-left: 0; }
+  .stat-value { font-size: 19px; }
+  .stat-label { font-size: 10px; }
   .section-header { align-items: stretch; gap: 12px; flex-direction: column; }
   .search { width: 100%; }
   .mode-grid,

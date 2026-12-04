@@ -1,3 +1,6 @@
+import { useProjectStore } from '@/stores'
+import { forbidsMedia, mediaAction } from './canvasOperations'
+import type { Skill } from '@/skills'
 import type { AgentAutonomy } from '@/types'
 import type { AgentEvent, AgentToolResult } from './agent'
 import {
@@ -34,9 +37,13 @@ export interface ContinueAgentPlan {
 }
 
 export interface AgentLoopOptions {
+  selection?: string[]
+  projectId?: string
   request: string
   autonomy: AgentAutonomy
   signal?: AbortSignal
+  skillPrompt?: string
+  skills?: readonly Skill[]
   onEvent: (event: AgentEvent) => void
   replan?: (input: ReplanInput) => Promise<unknown[]>
   /**
@@ -50,7 +57,7 @@ export interface AgentLoopOptions {
 function dedupe(actions: AgentToolAction[]) {
   const seen = new Set<string>()
   return actions.filter((action) => {
-    const key = `${action.tool}:${action.subjectId ?? ''}:${action.sceneId ?? ''}:${action.shotId ?? ''}:${action.nodeId ?? ''}`
+    const key = JSON.stringify(action)
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -58,6 +65,7 @@ function dedupe(actions: AgentToolAction[]) {
 }
 
 export async function runAgentLoop(rawActions: unknown[], options: AgentLoopOptions) {
+  if (options.projectId && options.projectId !== useProjectStore().current?.id) throw Error('项目已切换，旧任务已停止')
   let actions = dedupe(rawActions.map(validateToolAction)).sort(
     (a, b) => toolPhase(a.tool) - toolPhase(b.tool)
   )
@@ -89,6 +97,7 @@ export async function runAgentLoop(rawActions: unknown[], options: AgentLoopOpti
 
   try {
     while (true) {
+      if (options.projectId && options.projectId !== useProjectStore().current?.id) throw Error('项目已切换，旧任务已停止')
       if (!actions.length) {
         if (!options.continue || continuationRound >= maxContinuationRounds) break
         continuationRound++
@@ -126,6 +135,9 @@ export async function runAgentLoop(rawActions: unknown[], options: AgentLoopOpti
       }
       if (options.signal?.aborted) throw new AgentToolError('任务已取消', 'agent', 'cancelled')
       const action = actions.shift()!
+      if (forbidsMedia(options.request) && mediaAction(action.tool)) {
+        throw new AgentToolError('本轮只编辑画布，已阻止生成调用', action.tool, 'invalid_action')
+      }
       const stepKey = `${action.tool}:${action.shotId || action.subjectId || action.sceneId || action.nodeId || ''}`
       const stepLabel = TOOL_LABEL[action.tool] || action.tool
 
@@ -195,7 +207,10 @@ export async function runAgentLoop(rawActions: unknown[], options: AgentLoopOpti
       await patchAgentTask(task.id, { currentStep: action.tool })
       try {
         const detail = await executeRegisteredTool(action, {
+          selection: options.selection, projectId: options.projectId,
           signal: options.signal,
+          skillPrompt: options.skillPrompt,
+          skills: options.skills,
           onLog: (label) => options.onEvent({ kind: 'log', label, step: stepKey })
         })
         const verificationIssue = verifyRegisteredTool(action)
@@ -266,11 +281,21 @@ export async function runAgentLoop(rawActions: unknown[], options: AgentLoopOpti
     await patchAgentTask(task.id, { status: 'success', finishedAt: Date.now(), currentStep: undefined })
     return { results, graph, stopped: false, finalSay }
   } catch (error: any) {
+    if (options.projectId && useProjectStore().current?.id !== options.projectId) throw error
+    const failure = error instanceof AgentToolError
+      ? error
+      : new AgentToolError(error?.message ?? String(error), 'agent', 'execution_failed')
     await patchAgentTask(task.id, {
       status: options.signal?.aborted ? 'cancelled' : 'failed',
-      error: error?.message ?? String(error),
+      currentStep: undefined,
+      failedTool: failure.tool,
+      error: failure.message,
       finishedAt: Date.now()
     })
+    if (completed.length && !options.signal?.aborted) {
+      results.push({ tool: failure.tool, ok: false, detail: failure.message })
+      return { results, graph, stopped: true, error: failure }
+    }
     throw error
   }
 }

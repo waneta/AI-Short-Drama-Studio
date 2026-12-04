@@ -17,6 +17,7 @@ import { controlledSignal, throwIfAborted } from './abort'
 
 export interface TTSInput {
   text: string
+  model?: string
   voice?: string
   language?: 'Chinese' | 'English' | 'Auto'
   /** 自然语言语气指令；不应包含要朗读的正文 */
@@ -347,7 +348,8 @@ export async function generateSpeech(input: TTSInput): Promise<TTSOutput> {
   const text = normalizeForSpeech(clipText(spokenTextOnly(input.text || '')))
   if (!text) throw new Error('没有口播文案，无法配音')
 
-  const cfg = ttsConfig()
+  const endpoint = ttsConfig()
+  const cfg = { ...endpoint, model: input.model?.trim() || endpoint.model }
   const voice = compatibleVoice(cfg.model, input.voice || cfg.voice, cfg.voice)
   const language = input.language || detectSpeechLanguage(text)
   log(`口播文本：${text.slice(0, 80)}${text.length > 80 ? '…' : ''}  lang=${language}`)

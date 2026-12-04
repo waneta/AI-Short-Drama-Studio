@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResourceHistoryControl from './ResourceHistoryControl.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { useAssetsStore, useProjectStore, useToastStore } from '@/stores'
@@ -138,6 +139,7 @@ function openDetail() {
     </div>
 
     <p class="line">{{ previewLine }}</p>
+    <ResourceHistoryControl :node-id="props.id" />
 
     <div class="anode-foot">
       <audio

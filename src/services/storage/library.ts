@@ -1,13 +1,13 @@
 /**
  * 公共资产库：跨项目共享图片、视频和音频
  * 桌面端：用户所选保存目录/_library/
- * 浏览器：IndexedDB assets（library: true）
+ * Web：本机工作区 _shared/library/
  */
 
 import { toRaw } from 'vue'
 import type { Asset, LibraryFolder } from '@/types'
 import { desktop, isDesktop, blobFromPath, bufferFromBlob } from '@/services/desktop'
-import * as idb from './idb'
+import * as webStore from './web'
 
 const LIBRARY_FOLDER = '_library'
 const FOLDERS_FILE = 'folders.json'
@@ -67,7 +67,7 @@ async function saveManifest(dir: string, list: Asset[]) {
 }
 
 export async function listLibraryAssets(): Promise<Asset[]> {
-  if (!isDesktop()) return idb.listLibraryAssets()
+  if (!isDesktop()) return webStore.listLibraryAssets()
   const dir = await libraryDir()
   const list = await loadManifest(dir)
   return [...list].sort((a, b) => b.createdAt - a.createdAt)
@@ -76,7 +76,7 @@ export async function listLibraryAssets(): Promise<Asset[]> {
 export async function saveLibraryAsset(asset: Asset, blob: Blob, thumbBlob?: Blob): Promise<void> {
   const stored: Asset = { ...toPlain(asset), library: true }
   if (!isDesktop()) {
-    await idb.saveAsset(stored, blob, thumbBlob)
+    await webStore.saveAsset(stored, blob, thumbBlob)
     return
   }
   const dir = await libraryDir()
@@ -98,7 +98,7 @@ export async function saveLibraryAsset(asset: Asset, blob: Blob, thumbBlob?: Blo
 }
 
 export async function loadLibraryAssetBlob(id: string): Promise<Blob | undefined> {
-  if (!isDesktop()) return idb.loadAssetBlob(id)
+  if (!isDesktop()) return webStore.loadAssetBlob(id)
   const dir = await libraryDir()
   const meta = (await loadManifest(dir)).find((a) => a.id === id)
   if (!meta?.fileRelPath) return undefined
@@ -108,7 +108,7 @@ export async function loadLibraryAssetBlob(id: string): Promise<Blob | undefined
 }
 
 export async function loadLibraryThumbBlob(id: string): Promise<Blob | undefined> {
-  if (!isDesktop()) return idb.loadThumbBlob(id)
+  if (!isDesktop()) return webStore.loadThumbBlob(id)
   const dir = await libraryDir()
   const abs = await desktop().join(dir, 'thumbs', `${id}.jpg`)
   if (!(await desktop().exists(abs))) return undefined
@@ -127,7 +127,7 @@ export async function libraryAssetAbsPath(id: string): Promise<string | undefine
 
 export async function deleteLibraryAsset(id: string): Promise<void> {
   if (!isDesktop()) {
-    await idb.deleteAsset(id)
+    await webStore.deleteAsset(id)
     return
   }
   const dir = await libraryDir()
@@ -145,13 +145,7 @@ export async function deleteLibraryAsset(id: string): Promise<void> {
 
 export async function listLibraryFolders(): Promise<LibraryFolder[]> {
   if (!isDesktop()) {
-    try {
-      const raw = localStorage.getItem(FOLDERS_LS_KEY)
-      const parsed = raw ? JSON.parse(raw) : []
-      return Array.isArray(parsed) ? parsed : []
-    } catch {
-      return []
-    }
+    return webStore.listLibraryFolders()
   }
   const dir = await libraryDir()
   const p = await desktop().join(dir, FOLDERS_FILE)
@@ -167,7 +161,7 @@ export async function listLibraryFolders(): Promise<LibraryFolder[]> {
 export async function saveLibraryFolders(folders: LibraryFolder[]): Promise<void> {
   const plain = toPlain(folders)
   if (!isDesktop()) {
-    localStorage.setItem(FOLDERS_LS_KEY, JSON.stringify(plain))
+    await webStore.saveLibraryFolders(plain)
     return
   }
   const dir = await libraryDir()
@@ -183,20 +177,11 @@ export async function updateLibraryAssetMeta(
   const folderId =
     patch.folderId === null || patch.folderId === '' ? undefined : patch.folderId
 
-  if (!isDesktop()) {
-    const data = await idb.get<Asset & { blob?: Blob }>('assets', id)
-    if (!data) return undefined
-    const { blob, ...meta } = data
-    const next = { ...(meta as Asset) }
-    if (patch.filename) next.filename = patch.filename
-    if (patch.tags) next.tags = [...new Set(patch.tags.map(t => t.trim()).filter(Boolean))]
-    if ('folderId' in patch) {
-      if (folderId === undefined) delete next.folderId
-      else next.folderId = folderId
-    }
-    await idb.put('assets', blob ? { ...toPlain(next), blob } : toPlain(next))
-    return next
-  }
+  if (!isDesktop()) return webStore.updateAsset(id,{
+    ...('folderId' in patch?{folderId:folderId||''}:{}),
+    ...(patch.filename?{filename:patch.filename}:{}),
+    ...(patch.tags?{tags:[...new Set(patch.tags.map(t=>t.trim()).filter(Boolean))]}:{})
+  })
 
   const dir = await libraryDir()
   const list = await loadManifest(dir)
