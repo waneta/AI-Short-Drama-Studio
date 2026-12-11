@@ -1,7 +1,7 @@
 import type { CanvasNodeType } from './canvas'
 import type { GenerationRecord } from './asset'
 
-export type ResourceNodeType = Exclude<CanvasNodeType, 'script' | 'groupFrame'>
+export type ResourceNodeType = Exclude<CanvasNodeType, 'script' | 'groupFrame' | 'directorStage' | 'trumanMap'>
 export interface ResourceTarget { type: ResourceNodeType; id: string }
 export type ResourceOutputs = Partial<Record<'output' | 'first' | 'last', string>>
 export interface ResourceReference {

@@ -20,7 +20,7 @@ const directPatterns = [
 const assignment = /(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|password)\s*[:=]\s*["']([^"']{8,})["']/gi
 
 function isPlaceholder(value) {
-  return /your-|example|placeholder|dummy|mock|test|change-me|xxx/i.test(value)
+  return /your-|example|placeholder|dummy|mock|test|fixture|synthetic|change-me|xxx/i.test(value)
 }
 
 function isCodeExpression(value) {
@@ -46,7 +46,7 @@ function localSecrets() {
   return values
 }
 
-const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root })
+const tracked = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], { cwd: root })
   .toString('utf8').split('\0').filter(Boolean)
 const machineSecrets = localSecrets()
 const findings = []
@@ -81,4 +81,4 @@ if (unique.length) {
   process.exit(1)
 }
 
-console.log(`[assert-source-clean] 已检查 ${tracked.length} 个 Git 跟踪文件，未发现硬编码凭据`)
+console.log(`[assert-source-clean] 已检查 ${tracked.length} 个源码文件（含新增文件），未发现硬编码凭据`)

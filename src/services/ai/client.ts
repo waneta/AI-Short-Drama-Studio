@@ -1,3 +1,4 @@
+import { workerStep } from '@/services/executor/workerRuntime'
 /**
  * AI 服务通用 client
  */
@@ -233,7 +234,7 @@ export async function blobToChatImageUrl(
 }
 
 /** LLM 通用调用（OpenAI 兼容 /chat/completions） */
-export async function callLLM(req: LLMRequest): Promise<LLMResponse> {
+async function callLLMLocal(req: LLMRequest): Promise<LLMResponse> {
   // Vision keeps its separate provider. All text functions share the selected engine.
   return withAssistantTask(async () => {
     if (req.provider !== 'vision' && useSettingsStore().config.assistantEngine === 'codex') {
@@ -458,3 +459,5 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
     control.cleanup()
   }
 }
+
+export const callLLM = (...args: Parameters<typeof callLLMLocal>): ReturnType<typeof callLLMLocal> => workerStep('text',args[0],(_id,_submitted,signal) => callLLMLocal({...args[0],signal}),{paid:true,signal:args[0].signal})

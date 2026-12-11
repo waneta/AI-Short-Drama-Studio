@@ -1,3 +1,4 @@
+import { withOperation } from '@/services/taskActivity'
 import { subjectSendPrompt, propSendPrompt, sceneSendPrompt } from '@/utils/nodePrompt'
 import { useProjectStore } from '@/stores/project'
 import { explicitSkillPrompt, type Skill } from '@/skills'
@@ -106,7 +107,7 @@ function failureStatus(error: unknown, signal?: AbortSignal): 'failed' | 'cancel
   return !isTimeoutAbort(error, signal) && (signal?.aborted || isAbortError(error)) ? 'cancelled' : 'failed'
 }
 
-export async function withPromptOptimization(
+async function withPromptOptimizationInternal(
   nodeId: string,
   skills: readonly Skill[],
   signal: AbortSignal | undefined,
@@ -221,3 +222,6 @@ export async function withPromptGeneration<T>(
     throw error
   }
 }
+
+export const withPromptOptimization = (...args: Parameters<typeof withPromptOptimizationInternal>) =>
+  withOperation('提示词优化', () => withPromptOptimizationInternal(...args))

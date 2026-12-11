@@ -22,7 +22,8 @@ export function stillModeForShot(shot: Shot, project: Project): VideoStillMode {
 
 export function shotMissingStill(shot: Shot, project: Project): boolean {
   // 走首尾帧的镜头视频直接吃起始帧/结束帧，不要求关键帧或看板
-  if (shotUsesFrames(shot, project)) return false
+  const selected = shotVideoNode(project,shot.id)?.data.videoGenerationMode
+  if (selected === 'text' || selected === 'image' || selected === 'audio-sync' || shotUsesFrames(shot, project)) return false
   const mode = stillModeForShot(shot, project)
   if (mode === 'storyboard') return !shot.boardAssetId
   if (mode === 'keyframe') return !shot.imageAssetId
@@ -52,6 +53,8 @@ export function shotsMissingStoryboard(project: Project): Shot[] {
 /** 这一镜是否走首尾帧出片：项目开了首尾帧链则全部镜头都是，否则看镜头自己的 h3GenMode。 */
 export function shotUsesFrames(shot: Shot, project: Project | null | undefined): boolean {
   if (!project) return false
+  const selected = shotVideoNode(project, shot.id)?.data.videoGenerationMode
+  if (selected) return selected === 'first-last'
   if ((project.settings?.h3ShotChainMode || 'auto') === 'fl2va') return true
   return normalizeH3GenMode(shot.h3GenMode) === 'fl2va'
 }

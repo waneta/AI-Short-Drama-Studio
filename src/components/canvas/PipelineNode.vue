@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import ShotImagePromptEditor from './ShotImagePromptEditor.vue'
+import CreateCharacterLook from './CreateCharacterLook.vue'
+import ShotLookSelect from './ShotLookSelect.vue'
 import ResourceHistoryControl from './ResourceHistoryControl.vue'
 import PromptHistoryControl from './PromptHistoryControl.vue'
 import { nodePromptEditor } from '@/services/canvas/nodePromptEditing'
@@ -12,7 +15,6 @@ import { needsPlayReview } from '@/services/canvas/playGate'
 import { cssAspectRatio } from '@/services/canvas/layout'
 import { applyShotVideoModel, applyShotVideoProfile } from '@/services/canvas/videoModel'
 import { videoRequiresStoryboard } from '@/utils/storyboardGate'
-import { stillModeFromNode } from '@/utils/videoStill'
 import { inspectCanvasNode } from '@/services/canvas/canvasBridge'
 import { openLightbox } from '@/composables/useLightbox'
 import ShotRefStrip from '@/components/canvas/ShotRefStrip.vue'
@@ -23,26 +25,19 @@ import ImageModelSelect from '@/components/settings/ImageModelSelect.vue'
 import { comfyImageModelOption } from '@/services/ai/comfyImageWorkflow'
 import VideoModelSelect from '@/components/settings/VideoModelSelect.vue'
 import VideoGenerationModeSelect from '@/components/settings/VideoGenerationModeSelect.vue'
-import AutoDlVideoInputs from '@/components/canvas/AutoDlVideoInputs.vue'
-import { autodlWorkflowForProfile } from '@/services/ai/autodl'
-import H3GenModeSelect from '@/components/settings/H3GenModeSelect.vue'
-import FramePairSlots from '@/components/canvas/FramePairSlots.vue'
 import AspectRatioSeg from '@/components/common/AspectRatioSeg.vue'
 import GenerationDetails from '@/components/common/GenerationDetails.vue'
 import { displayVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
-import { referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
-import { videoRefSlots } from '@/utils/consistency'
-import VideoReferenceEditor from '@/components/canvas/VideoReferenceEditor.vue'
-import AudioReferenceControl from '@/components/canvas/AudioReferenceControl.vue'
+import { shotVideoInputs, videoReferenceBindings } from '@/services/canvas/videoReferences'
+import VideoNodeInputs from '@/components/canvas/VideoNodeInputs.vue'
 import NativeH3VideoControls from '@/components/common/NativeH3VideoControls.vue'
 import CanvasToolbarIcon from '@/components/canvas/CanvasToolbarIcon.vue'
 import { canBuildExport } from '@/utils/timeline'
 import { effectiveShotAudioMode, needsExternalTts } from '@/utils/shot'
-import { fillEmptyGeneratePrompt, shotFrameSendPrompt } from '@/utils/nodePrompt'
+import { fillEmptyGeneratePrompt } from '@/utils/nodePrompt'
 import { friendlyAiError, shouldToastAiError } from '@/services/ai/abort'
 import { clampRect, cropContainedImage, trimVideoBlob, type NormRect } from '@/utils/mediaEdit'
 import {
-  normalizeH3GenMode,
   normalizeVideoGenModel,
   normalizeVideoResolution,
   videoAllows1080p,
@@ -51,7 +46,6 @@ import {
   videoMinSeconds,
   type AspectRatio,
   type CanvasNodeType,
-  type H3VideoGenMode,
   type ID,
   type VideoGenModel,
   type VideoResolution
@@ -190,7 +184,7 @@ async function onVoiceRefChange(ev: Event) {
       clonedVoiceModel: undefined
     })
     await project.save()
-    toast.success('参考音频已上传，生成口播时会自动复刻音色')
+    toast.success('参考音频已保存，可在支持声音参考的视频节点中引用')
   } catch (e: any) {
     toast.error(e?.message || '上传失败')
   } finally {
@@ -296,13 +290,14 @@ const hasAsset = computed(() =>
     ? Boolean(shot.value?.firstFrameAssetId && shot.value?.lastFrameAssetId)
     : Boolean(assetId.value)
 )
+const designPending = computed(() => Boolean((type.value === 'subject' ? subject.value : type.value === 'prop' ? storyProp.value : undefined)?.visualDesignPending))
 const gateBlocked = computed(
   () =>
-    type.value !== 'script' &&
+    designPending.value || (type.value !== 'script' &&
     type.value !== 'prop' &&
     type.value !== 'export' &&
     type.value !== 'final' &&
-    needsPlayReview(project.current)
+    needsPlayReview(project.current))
 )
 
 const isVideoNode = computed(() => type.value === 'shotVideo' || type.value === 'final')
@@ -332,35 +327,7 @@ const nodeAspectRatio = computed({
     if (type.value === 'shotVideo' && shot.value) project.updateShot(shot.value.id, { videoTaskId: undefined })
   }
 })
-const h3GenMode = computed({
-  get: () => normalizeH3GenMode(shot.value?.h3GenMode),
-  set: (v: H3VideoGenMode) => {
-    if (shot.value) project.updateShot(shot.value.id, { h3GenMode: v })
-  }
-})
-const firstFrameId = computed({
-  get: () => shot.value?.firstFrameAssetId,
-  set: (v: ID | undefined) => {
-    if (shot.value) project.updateShot(shot.value.id, { firstFrameAssetId: v })
-  }
-})
-const lastFrameId = computed({
-  get: () => shot.value?.lastFrameAssetId,
-  set: (v: ID | undefined) => {
-    if (shot.value) project.updateShot(shot.value.id, { lastFrameAssetId: v })
-  }
-})
 const isH3VideoNode = computed(() => type.value === 'shotVideo' && videoModel.value !== 'wan-prime')
-const autodlWorkflow = computed(() => { const id = nodeMeta.value?.data.videoProfileId; return autodlWorkflowForProfile(id ? settings.config.videos.find(p => p.id === id) : settings.config.video) })
-const isAutodlAudioSync = computed(() => autodlWorkflow.value?.mode === 'audio-sync')
-const isH3Fl2va = computed(() => isH3VideoNode.value && h3GenMode.value === 'fl2va')
-const videoStillHint = computed(() => {
-  if (type.value !== 'shotVideo') return ''
-  const mode = stillModeFromNode(nodeMeta.value)
-  if (mode === 'identity') return '只传人设和场景'
-  if (mode === 'keyframe') return '需四宫格关键帧'
-  return '需故事看板'
-})
 const showPrompt = computed(
   () =>
     type.value === 'shotImage' ||
@@ -442,6 +409,7 @@ const metaLine = computed(() => {
 })
 
 const genLabel = computed(() => {
+  if (designPending.value) return '美术设定待完善'
   if (gateBlocked.value) return '先验收剧本'
   const again = hasAsset.value
   if (type.value === 'subjectProps') return again ? '重新生成' : '生成随身物品图'
@@ -558,26 +526,7 @@ async function redrawFrame(which: 'start' | 'end') {
   }
 }
 
-const startFramePromptValue = computed({
-  get() {
-    const s = shot.value
-    if (!s || !project.current) return ''
-    return s.startFramePrompt?.trim() || shotFrameSendPrompt(s, project.current, 'start')
-  },
-  set(v: string) {
-    if (shot.value) project.updateShot(shot.value.id, { startFramePrompt: v })
-  }
-})
-const endFramePromptValue = computed({
-  get() {
-    const s = shot.value
-    if (!s || !project.current) return ''
-    return s.endFramePrompt?.trim() || shotFrameSendPrompt(s, project.current, 'end')
-  },
-  set(v: string) {
-    if (shot.value) project.updateShot(shot.value.id, { endFramePrompt: v })
-  }
-})
+
 
 function dismissPanel() {
   moreOpen.value = false
@@ -627,7 +576,7 @@ defineExpose({ loadMedia })
 
 async function optimizePrompt(ev?: Event) {
   ev?.stopPropagation()
-  if (!['shotVideo','subject','prop','scene'].includes(type.value) || optimizingPrompt.value || generating.value) return
+  if (!['shotVideo','subject','prop','scene'].includes(type.value) || optimizingPrompt.value || generating.value || designPending.value) return
   optimizingPrompt.value = true
   try {
     if (type.value === 'scene') {
@@ -962,7 +911,12 @@ async function downloadAsset() {
 }
 
 function copyPrompt() {
-  const t = type.value === 'shotVideo' && shot.value && project.current ? displayVideoReferenceTokens(promptValue.value.trim(), videoReferenceBindings(videoRefSlots(shot.value, project.current).map(item => item.id), referenceAudioIds(nodeMeta.value?.data), nodeMeta.value?.data.videoReferenceOrder)) : promptValue.value.trim()
+  let t = promptValue.value.trim()
+  if (type.value === 'shotVideo' && shot.value && project.current && nodeMeta.value) {
+    const data = nodeMeta.value.data, id = data.videoProfileId || shot.value.videoProfileId
+    const inputs = shotVideoInputs(project.current, shot.value, data, id ? settings.config.videos.find(p => p.id === id) : settings.config.video)
+    t = displayVideoReferenceTokens(t, videoReferenceBindings(inputs.images,inputs.audios,inputs.frames ? [] : data.videoReferenceOrder))
+  }
   if (!t) {
     toast.warn('没有提示词')
     return
@@ -1221,6 +1175,8 @@ const cropStyle = computed(() => ({
     <ResourceHistoryControl :node-id="props.id" />
     <transition name="float-down">
       <div v-if="selected && panelOpen && showPrompt && !cropOn && !trimOn" class="prompt nodrag nowheel" @pointerdown.stop @mousedown.stop @click.stop>
+      <CreateCharacterLook v-if="type === 'subject' && subject" :subject="subject" />
+      <ShotLookSelect v-if="shot && type.startsWith('shot')" :shot="shot" />
       <template v-if="type === 'prop' && storyProp">
         <label>道具名称
           <input class="prop-name-input" :value="storyProp.name" :disabled="generating"
@@ -1243,6 +1199,7 @@ const cropStyle = computed(() => ({
         </button>
         <PromptHistoryControl v-if="['subject','prop','scene'].includes(type)" :node-id="props.id" :disabled="optimizingPrompt || generating" />
       </div>
+      <p v-if="designPending" class="hint" role="status">名单已保存，美术设定待完善；完成后可生成图片。如提炼中断，可重新点击“提炼角色”继续。</p>
       <details v-if="(subject || storyProp || (type === 'scene' ? scene : undefined))?.visualDesign" class="asset-design-notes">
         <summary>提炼时的原文依据与美术补全</summary>
         <p>原文依据：{{ (subject || storyProp || (type === 'scene' ? scene : undefined))?.visualDesign?.sourceFacts.join('；') }}</p>
@@ -1257,7 +1214,7 @@ const cropStyle = computed(() => ({
       <div v-if="type === 'subject' && subject" class="voice-sec">
         <div class="voice-sec-head">
           <span class="voice-sec-title">角色语音</span>
-          <span class="voice-sec-tag">提炼人物时自动生成 · 出镜对白与配音都用它</span>
+          <span class="voice-sec-tag">视频节点可引用此角色音色，配音也可复用</span>
         </div>
         <textarea
           class="voice-input"
@@ -1318,22 +1275,13 @@ const cropStyle = computed(() => ({
           两张帧各用一段画面词：起始帧画开场那一瞬，结束帧画动作走完的末态。画的时候会带上本镜的人物和场景参考图。
         </p>
         <label>起始帧画面词</label>
-        <textarea
-          rows="6"
-          :value="startFramePromptValue"
-          placeholder="留空则按分镜描述与连续性自动拼"
-          @input="startFramePromptValue = ($event.target as HTMLTextAreaElement).value"
-        />
+        <ShotImagePromptEditor :shot="shot" field="startFramePrompt" :node-id="props.id" :disabled="generating" />
         <label>结束帧画面词</label>
-        <textarea
-          rows="6"
-          :value="endFramePromptValue"
-          placeholder="留空则按「起始 → 末态」里的末态自动拼"
-          @input="endFramePromptValue = ($event.target as HTMLTextAreaElement).value"
-        />
+        <ShotImagePromptEditor :shot="shot" field="endFramePrompt" :node-id="props.id" :disabled="generating" />
       </div>
-      <AutoDlVideoInputs v-else-if="type === 'shotVideo' && isAutodlAudioSync" :node-id="props.id" :disabled="generating" />
-      <VideoReferenceEditor v-else-if="type === 'shotVideo' && !isH3Fl2va" :node-id="props.id" v-model="promptValue" :disabled="generating || optimizingPrompt" />
+      <VideoNodeInputs v-else-if="type === 'shotVideo'" :node-id="props.id" v-model="promptValue" :disabled="generating || optimizingPrompt" />
+      <ShotImagePromptEditor v-else-if="shot && (type === 'shotImage' || type === 'shotBoard')" :shot="shot"
+        :field="type === 'shotImage' ? 'imagePrompt' : 'boardPrompt'" :node-id="props.id" :disabled="generating" />
       <textarea
         v-else
         rows="12"
@@ -1341,15 +1289,8 @@ const cropStyle = computed(() => ({
         :placeholder="promptHint"
         @input="promptValue = ($event.target as HTMLTextAreaElement).value"
       />
-      <H3GenModeSelect v-if="isH3VideoNode && !autodlWorkflow" v-model="h3GenMode" />
-      <FramePairSlots
-        v-if="isH3Fl2va"
-        v-model:first-id="firstFrameId"
-        v-model:last-id="lastFrameId"
-        :first-hint="shot?.imageAssetId ? '空则用本镜配图' : '请选择首帧'"
-      />
       <ShotRefStrip
-        v-else-if="shot && (type === 'shotBoard' || type === 'shotImage')"
+        v-if="shot && (type === 'shotBoard' || type === 'shotImage')"
         :shot="shot"
         :mode="type === 'shotBoard' ? 'board' : 'image'"
       />
@@ -1357,7 +1298,6 @@ const cropStyle = computed(() => ({
         v-else-if="type === 'subject' || type === 'prop' || type === 'sceneProps' || type === 'scene'"
         v-model:extra-ids="extraRefIds"
       />
-      <AudioReferenceControl v-if="type === 'shotVideo' && isH3Fl2va" :node-id="props.id" />
       <div class="prompt-foot">
         <ImageModelSelect v-if="isImageNode || isFrameNode" :node-id="props.id" />
         <VideoModelSelect
@@ -1367,9 +1307,8 @@ const cropStyle = computed(() => ({
           :profile-id="nodeMeta?.data.videoProfileId"
           @select-profile="(id) => applyShotVideoProfile(props.id, id)"
         />
-        <span v-if="type === 'shotVideo' && videoStillHint" class="still-hint">{{ videoStillHint }}</span>
-        <span v-else>{{ metaLine }}</span>
-        <VideoGenerationModeSelect v-if="type === 'shotVideo' && autodlWorkflow" :node-id="props.id" />
+        <span v-if="type !== 'shotVideo'">{{ metaLine }}</span>
+        <VideoGenerationModeSelect v-if="type === 'shotVideo'" :node-id="props.id" />
         <NativeH3VideoControls v-if="type === 'shotVideo'" :node-id="props.id" />
         <button
           v-if="genLabel"

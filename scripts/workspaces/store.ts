@@ -1,14 +1,17 @@
-import { readdir, stat, rename, unlink, open, writeFile } from 'node:fs/promises'
+import { readdir, stat, lstat, rename, unlink, open, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { constants } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { Asset, Project, ScriptDoc, LibraryFolder } from '../../src/types'
 import type { WorkspaceInfo, DiskProject, AssetUpload } from '../../src/services/storage/workspaceProtocol'
-import { inside, validId, readJson, atomicJson, receive, Serial } from './files'
+import { inside, validId, readJson, atomicJson, receive, verifyFile, Serial } from './files'
+import { scanProjectFolders, readFolderProject, initializeProjectFolder } from './projectFolders'
 
 const absent = (error:any) => error.code==='ENOENT'
 export class WorkspaceStore {
   readonly serial=new Serial()
+  private manifestCache=new Map<string,{fingerprint:string;assets:Asset[]}>()
+  private assetOwners=new Map<string,string>()
   private ready:Promise<WorkspaceInfo>
   constructor(readonly root:string) {
     this.ready=(async()=>{
@@ -19,23 +22,46 @@ export class WorkspaceStore {
     })()
   }
   async info(){return this.ready}
-  async projectDir(id:string){validId(id);await this.ready;return inside(this.root,id)}
+  private projectFolderNames = new Map<string, string>()
+  private async existingProjectDir(id:string):Promise<string|undefined>{
+    validId(id);await this.ready
+    const cached=this.projectFolderNames.get(id)
+    if(cached){
+      const dir=path.join(this.root,cached),info=await lstat(dir).catch(error=>absent(error)?undefined:Promise.reject(error))
+      if(info?.isSymbolicLink())throw Error('项目目录不能是符号链接')
+      if(info?.isDirectory()){
+        await inside(this.root,cached)
+        const file=await lstat(path.join(dir,'project.json')).catch(error=>absent(error)?undefined:Promise.reject(error))
+        if(file?.isFile()&&!file.isSymbolicLink())return dir
+      }
+      this.projectFolderNames.delete(id)
+    }
+    const direct=await readFolderProject(this.root,id)
+    if(direct?.id===id){this.projectFolderNames.set(id,id);return direct.folderPath}
+    const scanned=await scanProjectFolders(this.root)
+    for(const saved of scanned.projects)this.projectFolderNames.set(saved.id,path.basename(saved.folderPath!))
+    return scanned.projects.find(saved=>saved.id===id)?.folderPath
+  }
+  async projectDir(id:string){return await this.existingProjectDir(id)||inside(this.root,id)}
   async shared(...parts:string[]){await this.ready;return inside(this.root,'_shared',...parts)}
   async project(id:string):Promise<DiskProject|undefined>{
-    const dir=await this.projectDir(id),saved=await readJson<DiskProject|null>(path.join(dir,'project.json'),null)
+    const dir=await this.existingProjectDir(id)
+    if(!dir)return
+    const saved=await readJson<DiskProject|null>(path.join(dir,'project.json'),null)
     return saved?{...saved,folderPath:dir}:undefined
   }
+  async projectFolders(){await this.ready;const scanned=await scanProjectFolders(this.root);return {root:path.resolve(this.root),folders:scanned.folders}}
   async projects(){
-    await this.ready;const result:DiskProject[]=[]
-    for(const name of await readdir(this.root,{withFileTypes:true})){
-      if(name.name.startsWith('_'))continue
-      if(name.isSymbolicLink())throw Error('项目目录不能是符号链接')
-      if(!name.isDirectory())continue
-      const project=await this.project(name.name)
-      if(project)result.push(project)
-    }
-    return result.sort((a,b)=>b.updatedAt-a.updatedAt)
+    await this.ready;const {projects}=await scanProjectFolders(this.root)
+    for(const saved of projects)this.projectFolderNames.set(saved.id,path.basename(saved.folderPath!))
+    return projects.sort((a,b)=>b.updatedAt-a.updatedAt)
   }
+  createInFolder(folderName:string,createFolder:boolean,project:DiskProject){return this.serial.run(async()=>{
+    if(typeof createFolder!=='boolean')throw Error('请选择新建或已有文件夹')
+    const stored=await initializeProjectFolder(this.root,folderName,createFolder,project,await this.projects())
+    this.projectFolderNames.set(stored.id,folderName)
+    return stored
+  })}
   saveProject(project:DiskProject){return this.serial.run(async()=>{
     validId(project?.id)
     if(typeof project.name!=='string'||!Array.isArray(project.shots)||!project.canvas||!Array.isArray(project.canvas.nodes))throw Error('项目数据不完整')
@@ -52,10 +78,13 @@ export class WorkspaceStore {
     if((await readdir(agent).catch(error=>absent(error)?[]:Promise.reject(error))).some(name=>name.endsWith('.lock')))throw Error('项目有 AI 任务正在运行，请停止后再删除')
     const trash=await inside(this.root,'_trash')
     await rename(project.folderPath!,path.join(trash,id+'-'+Date.now()+'-'+randomUUID()))
+    this.projectFolderNames.delete(id)
+    this.manifestCache.delete(project.folderPath!)
+    for(const [assetId,dir] of this.assetOwners)if(dir===project.folderPath)this.assetOwners.delete(assetId)
   })}
   async assetDir(meta:Pick<Asset,'library'|'projectId'>){
     if(meta.library)return this.shared('library')
-    if(meta.projectId){validId(meta.projectId);if(!await this.project(meta.projectId))throw Error('素材所属项目不存在');return this.projectDir(meta.projectId)}
+    if(meta.projectId){const dir=await this.existingProjectDir(meta.projectId);if(!dir)throw Error('素材所属项目不存在');return dir}
     return this.shared('uploads')
   }
   assetRelative(meta:Asset){
@@ -64,7 +93,21 @@ export class WorkspaceStore {
     const mime=meta.mimeType.toLowerCase(),ext= mime.includes('png')?'png':mime.includes('webp')?'webp':mime.includes('jpeg')?'jpg':mime.includes('gif')?'gif':mime.includes('webm')?'webm':mime.includes('quicktime')?'mov':mime.includes('mp4')?'mp4':mime.includes('wav')?'wav':mime.includes('ogg')?'ogg':mime.includes('flac')?'flac':mime.includes('mpeg')?'mp3':meta.kind==='image'?'png':meta.kind==='video'?'mp4':'m4a'
     return `assets/${meta.kind==='image'?'images':meta.kind==='video'?'videos':'audio'}/${meta.id}.${ext}`
   }
-  async manifest(dir:string){return readJson<Asset[]>(path.join(await inside(dir,'assets'),'manifest.json'),[])}
+  async manifest(dir:string){
+    const file=path.join(await inside(dir,'assets'),'manifest.json')
+    const info=await lstat(file).catch(error=>absent(error)?undefined:Promise.reject(error))
+    if(!info){this.manifestCache.delete(dir);return [] as Asset[]}
+    if(info.isSymbolicLink()||!info.isFile())throw Error('素材清单不能是符号链接')
+    const fingerprint=[info.ino,info.size,info.mtimeMs,info.ctimeMs].join(':')
+    let cached=this.manifestCache.get(dir)
+    if(cached?.fingerprint!==fingerprint){
+      const assets=await readJson<Asset[]>(file,[])
+      cached={fingerprint,assets};this.manifestCache.set(dir,cached)
+      for(const asset of assets)this.assetOwners.set(asset.id,dir)
+    }
+    // Writers may splice/push their result before publishing it atomically.
+    return cached!.assets.slice()
+  }
   async assets(library?:boolean,projectId?:string){
     const dirs:string[]=[]
     if(projectId)dirs.push(await this.projectDir(projectId))
@@ -76,7 +119,21 @@ export class WorkspaceStore {
     for(const dir of dirs)result.push(...await this.manifest(dir))
     return result.sort((a,b)=>b.createdAt-a.createdAt)
   }
-  async asset(id:string){validId(id);return (await this.assets()).find(a=>a.id===id)}
+  async asset(id:string){
+    validId(id)
+    const dir=this.assetOwners.get(id)
+    if(dir){
+      const info=await lstat(dir).catch(error=>absent(error)?undefined:Promise.reject(error))
+      if(info?.isSymbolicLink())throw Error('项目目录不能是符号链接')
+      if(info?.isDirectory()){
+        await inside(this.root,...path.relative(this.root,dir).split(path.sep))
+        const found=(await this.manifest(dir)).find(asset=>asset.id===id)
+        if(found)return found
+      }
+      this.assetOwners.delete(id)
+    }
+    return (await this.assets()).find(a=>a.id===id)
+  }
   async assetFile(id:string,thumb=false){
     const meta=await this.asset(id);if(!meta)return
     const dir=await this.assetDir(meta),relative=thumb?`thumbs/${meta.id}.jpg`:this.assetRelative(meta),parts=relative.split('/'),name=parts.pop()!
@@ -109,8 +166,8 @@ export class WorkspaceStore {
     if(existing&&(existing.projectId!==plan.meta.projectId||!!existing.library!==!!plan.meta.library))throw Error('素材 ID 已属于其他项目')
     const dir=await this.assetDir(plan.meta),rel=this.assetRelative(plan.meta),parts=rel.split('/'),name=parts.pop()!,folder=await inside(dir,...parts)
     // Uploads finish before metadata is published. Existing files are replaced only here.
-    await rename(path.join(pending,'blob'),path.join(folder,name))
-    if(plan.thumbBytes!==undefined)await rename(path.join(pending,'thumb'),path.join(await inside(dir,'thumbs'),plan.meta.id+'.jpg'))
+    try{await rename(path.join(pending,'blob'),path.join(folder,name))}catch(error:any){if(!absent(error))throw error;await verifyFile(path.join(folder,name),receipt)}
+    if(plan.thumbBytes!==undefined){const target=path.join(await inside(dir,'thumbs'),plan.meta.id+'.jpg');try{await rename(path.join(pending,'thumb'),target)}catch(error:any){if(!absent(error))throw error;await verifyFile(target,await readJson(path.join(pending,'thumb.json')))}}
     const stored={...plan.meta,fileRelPath:rel},all=await this.manifest(dir),index=all.findIndex(a=>a.id===stored.id)
     if(index<0)all.push(stored);else all[index]=stored
     await atomicJson(path.join(dir,'assets','manifest.json'),all)

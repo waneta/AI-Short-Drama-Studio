@@ -1,3 +1,6 @@
+import { shotVideoInputs } from './videoReferences'
+import { useSettingsStore } from '@/stores/settings'
+import { sheetBindings } from './assetBindings'
 import type { Project } from '@/types'
 import type { ResourceInputSnapshot, ResourceReference, ResourceTarget } from '@/types/resourceVersion'
 import { allResourceTargets, nodeResourceTarget, resourceInputProject, resourceKey, resourceNode, resourceOutputs } from './resourceVersions'
@@ -11,7 +14,7 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 function settings(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(settings)
   if (!value || typeof value !== 'object') return value
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !/AssetId(s)?$|HistoryIds$/.test(key) && !['status', 'error', 'videoTaskId', 'width', 'height', 'label', 'rating', 'clonedVoiceId', 'clonedVoiceModel', 'visualDesign', 'sheetPrompt', 'platePrompt', 'propSheetPrompt', 'boardPrompt', 'imagePrompt', 'startFramePrompt', 'endFramePrompt', 'compiledVideoPrompt', 'videoPrompt'].includes(key)).map(([key, item]) => [key, settings(item)]))
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !/AssetId(s)?$|HistoryIds$/.test(key) && !['status', 'error', 'videoTaskId', 'width', 'height', 'label', 'rating', 'clonedVoiceId', 'clonedVoiceModel', 'visualDesign', 'sheetPrompt', 'platePrompt', 'propSheetPrompt', 'boardPrompt', 'imagePromptInputs', 'imagePrompt', 'startFramePrompt', 'endFramePrompt', 'compiledVideoPrompt', 'videoPrompt'].includes(key)).map(([key, item]) => [key, settings(item)]))
 }
 export function resourceInputSnapshot(project: Project, target: ResourceTarget): ResourceInputSnapshot {
   const p = resourceInputProject(project, target), node = resourceNode(p, target)
@@ -20,13 +23,13 @@ export function resourceInputSnapshot(project: Project, target: ResourceTarget):
   let ids: string[] = [], prompt = node?.data.prompt || '', content: unknown
   if (target.type === 'subject' && sub) {
     prompt = subjectSendPrompt(sub, p); content = settings(sub)
-    ids = [...((sub.fromReference || sub.kind === 'other') ? p.script?.referenceAssetIds || [] : []), ...(sub.referenceAssetIds || [])].slice(0, 10)
+    ids = sheetBindings(p, sub).map(row => row.id)
   } else if (target.type === 'subjectProps' && sub) {
     prompt = node?.data.prompt?.trim() || defaultSubjectPropPrompt(sub, p); content = settings(sub); ids = [...(sub.designSheetAssetId ? [sub.designSheetAssetId] : []), ...(sub.propReferenceAssetIds || [])]
   } else if (target.type === 'prop' && prop) {
     prompt = propSendPrompt(prop, p); content = settings(prop); ids = (prop.referenceAssetIds || []).slice(0, 10)
   } else if (target.type === 'scene' && scene) {
-    prompt = sceneSendPrompt(scene, p); content = settings(scene); ids = (scene.referenceAssetIds || []).slice(0, 10)
+    prompt = sceneSendPrompt(scene, p); content = settings(scene); ids = sheetBindings(p, scene).map(row => row.id)
   } else if (target.type === 'sceneProps' && scene) {
     prompt = scenePropSendPrompt(scene, p); content = settings(scene)
     ids = [...(scene.plateAssetId ? [scene.plateAssetId] : []), ...(scene.propReferenceAssetIds || [])].slice(0, 10)
@@ -41,9 +44,11 @@ export function resourceInputSnapshot(project: Project, target: ResourceTarget):
       if (i > 0 && ordered[i - 1]?.lastFrameAssetId) ids.push(ordered[i - 1].lastFrameAssetId!)
     } else if (target.type === 'shotVideo') {
       prompt = shot.compiledVideoPrompt || shot.videoPrompt || ''
-      ids = shot.h3GenMode === 'fl2va' ? [shot.firstFrameAssetId || shot.imageAssetId, shot.lastFrameAssetId].filter((id): id is string => Boolean(id)) : collectShotVideoEntries(shot, p).map(e => e.id)
+      const data = node?.data || {}, config = useSettingsStore().config
+      const id = data.videoProfileId || shot.videoProfileId
+      const inputs = shotVideoInputs(p,shot,data,id ? config.videos.find(v => v.id === id) : config.video)
+      ids = [...inputs.images,...inputs.audios]
       if (p.speechWorkflow?.mode === 'digital-human') ids = [p.speechWorkflow.imageAssetId, p.speechWorkflow.voiceSampleAssetId || p.speechWorkflow.audioAssetId].filter((id): id is string => Boolean(id))
-      ids.push(...(node?.data.referenceAudioAssetIds || (node?.data.referenceAudioAssetId ? [node.data.referenceAudioAssetId] : [])))
     } else if (target.type === 'audio') {
       prompt = shot.voiceover || ''
       const name = (shot.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()

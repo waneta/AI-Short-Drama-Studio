@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
+import { type ComputedRef, computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { VueFlow, useVueFlow, wheelDelta, SelectionMode, type Connection, type Edge, type EdgeChange, type Node, type NodeMouseEvent } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
@@ -10,7 +10,7 @@ import { rebuildCanvasGraph, NODE_W, nextFreeformPosition, rescueStrandedFreefor
 import { connectCanvasPorts } from '@/services/canvas/canvasOperations'
 import { confirmDeletion } from '@/services/confirmation'
 import { isNodeRunning } from '@/services/canvas/jobs'
-import { setCanvasControls, setCanvasReveal, setCanvasInspect, setCanvasSelect } from '@/services/canvas/canvasBridge'
+import { revealCanvas, setCanvasControls, setCanvasReveal, setCanvasInspect, setCanvasSelect } from '@/services/canvas/canvasBridge'
 import { rebindShotScenes, optimizeShotVideoPrompt, optimizeFreeformVideoPrompt } from '@/services/canvas/runner'
 import {
   canvasNodeProducesImage,
@@ -30,8 +30,10 @@ import { useCanvasViewport } from '@/composables/useCanvasViewport'
 import CanvasShortcutPanel from '@/components/canvas/CanvasShortcutPanel.vue'
 import GroupFrame from '@/components/canvas/GroupFrame.vue'
 import FlowConnectionEdge from '@/components/canvas/FlowConnectionEdge.vue'
+const TrumanMapNode = defineAsyncComponent(() => import('@/components/canvas/previs/TrumanMapNode.vue'))
+const DirectorStageNode = defineAsyncComponent(() => import('@/components/canvas/previs/DirectorStageNode.vue'))
 import FreeformGenNode from '@/components/canvas/FreeformGenNode.vue'
-import AgentChat from '@/components/canvas/AgentChat.vue'
+const AgentChat = defineAsyncComponent(() => import('@/components/canvas/AgentChat.vue'))
 import AgentOrb from '@/components/canvas/AgentOrb.vue'
 import StudioSidebar from '@/components/canvas/StudioSidebar.vue'
 import StudioWorkspaceHeader from '@/components/canvas/StudioWorkspaceHeader.vue'
@@ -47,6 +49,8 @@ const assets = useAssetsStore()
 const toast = useToastStore()
 const router = useRouter()
 const agentOpen = ref(false)
+const agentMounted = ref(false)
+watch(() => project.current?.agentState?.tasks.some(task => task.status === 'running' || (task.engine === 'api' && task.resume)), pending => { if (pending) agentMounted.value = true }, { immediate: true })
 const agentBusy = ref(false)
 const workspaceMenu = ref<HTMLDetailsElement>()
 const agentDocked = ref(false)
@@ -54,6 +58,7 @@ const studioRoot = ref<HTMLElement>()
 const agentFloatHost = ref<HTMLElement>()
 const agentDockHost = ref<HTMLElement>()
 const sidebarOpen = ref(false)
+const sidebarMounted = ref(false)
 const sidebarTab = ref<'nodes' | 'assets'>('nodes')
 const RAIL_WIDTH = 64
 const viewportWidth = ref(window.innerWidth)
@@ -176,6 +181,7 @@ watch([rightOpen, sidebarOpen, agentDocked], () => nextTick(clampAgentToViewport
 
 function toggleAgent() {
   stopAgentResize()
+  agentMounted.value = true
   agentOpen.value = !agentOpen.value
   if (agentOpen.value) {
     if (window.innerWidth <= 760) sidebarOpen.value = false
@@ -192,6 +198,7 @@ function toggleAgentDock() {
 }
 
 function toggleSidebar(tab: 'nodes' | 'assets') {
+  sidebarMounted.value = true
   sidebarOpen.value = !sidebarOpen.value || sidebarTab.value !== tab
   sidebarTab.value = tab
   if (sidebarOpen.value && window.innerWidth <= 760) {
@@ -264,6 +271,8 @@ function openAddMenu() {
 }
 
 const nodeTypes = {
+  directorStage: DirectorStageNode,
+  trumanMap: TrumanMapNode,
   script: ScriptDocNode,
   subject: PipelineNode,
   prop: PipelineNode,
@@ -366,57 +375,63 @@ provide('openScriptLinks', (id: string, event: MouseEvent) => {
   showAddMenu(point, screenToFlowCoordinate(point), id)
 })
 
-const flowNodes = computed<Node[]>(() => {
-  const graph = project.current?.canvas
-  if (!graph) return []
-  return graph.nodes.map((n) => {
-    if (n.type === 'groupFrame') {
-      return {
+// Keep each unchanged node mapping stable when another node's prompt changes.
+const nodeMappings = new WeakMap<CanvasNode, ComputedRef<Node>>()
+function mappedFlowNode(n: CanvasNode): Node {
+  let mapped = nodeMappings.get(n)
+  if (!mapped) {
+    mapped = computed<Node>(() => {
+      if (n.type === 'groupFrame') {
+        return {
+          id: n.id,
+          type: 'groupFrame',
+          position: n.position,
+          data: { ...n.data, nodeType: n.type },
+          style: {
+            pointerEvents: 'none',
+            width: `${n.data.width ?? 280}px`,
+            height: `${n.data.height ?? 240}px`
+          },
+          draggable: true,
+          selectable: n.data.kind === 'custom',
+          parentNode: n.parentGroupId,
+          expandParent: false,
+          zIndex: 0
+        }
+      }
+      if (n.type === 'script') {
+        return {
+          id: n.id,
+          type: 'script',
+          position: n.position,
+          data: { ...n.data, nodeType: n.type },
+          style: {
+            width: `${n.data.width ?? 460}px`,
+            height: `${n.data.height ?? 720}px`
+          },
+          draggable: true,
+          zIndex: 2
+        }
+      }
+      const mapped: Node = {
         id: n.id,
-        type: 'groupFrame',
+        type: n.type,
         position: n.position,
         data: { ...n.data, nodeType: n.type },
-        style: {
-          pointerEvents: 'none',
-          width: `${n.data.width ?? 280}px`,
-          height: `${n.data.height ?? 240}px`
-        },
         draggable: true,
-        selectable: n.data.kind === 'custom',
-        parentNode: n.parentGroupId,
-        expandParent: false,
-        zIndex: 0
+        zIndex: ['imageGen', 'videoGen', 'audioGen'].includes(n.type) ? 12 : 1
       }
-    }
-    if (n.type === 'script') {
-      return {
-        id: n.id,
-        type: 'script',
-        position: n.position,
-        data: { ...n.data, nodeType: n.type },
-        style: {
-          width: `${n.data.width ?? 460}px`,
-          height: `${n.data.height ?? 720}px`
-        },
-        draggable: true,
-        zIndex: 2
+      if (n.parentGroupId) {
+        mapped.parentNode = n.parentGroupId
+        mapped.expandParent = false
       }
-    }
-    const mapped: Node = {
-      id: n.id,
-      type: n.type,
-      position: n.position,
-      data: { ...n.data, nodeType: n.type },
-      draggable: true,
-      zIndex: ['imageGen', 'videoGen', 'audioGen'].includes(n.type) ? 12 : 1
-    }
-    if (n.parentGroupId) {
-      mapped.parentNode = n.parentGroupId
-      mapped.expandParent = false
-    }
-    return mapped
-  })
-})
+      return mapped
+    })
+    nodeMappings.set(n, mapped)
+  }
+  return mapped.value
+}
+const flowNodes = computed<Node[]>(() => project.current?.canvas?.nodes.map(mappedFlowNode) || [])
 
 const flowEdges = computed<Edge[]>(() => {
   const graph = project.current?.canvas
@@ -444,7 +459,7 @@ const studioSidebar = ref<InstanceType<typeof StudioSidebar>>()
 const editing = useCanvasEditing({
   select: ids => { selectedId.value = ids.length === 1 ? ids[0] : null },
   add: openAddMenuAtPointer,
-  search: async () => { sidebarTab.value = 'nodes'; sidebarOpen.value = true; await nextTick(); await studioSidebar.value?.focusNodeSearch() },
+  search: async () => { sidebarMounted.value = true; sidebarTab.value = 'nodes'; sidebarOpen.value = true; await nextTick(); await studioSidebar.value?.focusNodeSearch() },
   connect: connectNodes,
   deleteEntity: deleteCtxNode
 })
@@ -472,7 +487,7 @@ onMounted(async () => {
   }
   rebindShotScenes()
   pullStrandedFreeformIntoView()
-  await assets.refresh()
+  await assets.ensureLoaded()
   document.querySelectorAll('body > input[type="file"]').forEach((el) => el.remove())
   setCanvasControls({
     select: editing.choose,
@@ -494,6 +509,8 @@ onMounted(async () => {
       else fitView({ padding: 0.2, duration: 400 })
     }, 120)
   })
+  const look = router.currentRoute.value.query.look
+  if (typeof look === 'string' && project.current.canvas?.nodes.some(n => n.id === look && n.data.lookSubjectId)) revealCanvas(look)
   setCanvasInspect((nodeId) => {
     selectedId.value = nodeId
     rightOpen.value = true
@@ -787,7 +804,7 @@ function pullStrandedFreeformIntoView() {
   project.setCanvas({ ...canvas, nodes: rescued })
 }
 
-function addFreeform(type: 'imageGen' | 'videoGen' | 'audioGen') {
+function addFreeform(type: 'imageGen' | 'videoGen' | 'audioGen' | 'directorStage' | 'trumanMap') {
   if (!project.current) return
   pullStrandedFreeformIntoView()
   const all = project.current.canvas?.nodes ?? []
@@ -795,7 +812,7 @@ function addFreeform(type: 'imageGen' | 'videoGen' | 'audioGen') {
   const id = `${type}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
   const sourceId = ctxMenu.value?.nodeId
   const source = sourceId ? all.find((node) => node.id === sourceId) : undefined
-  const inheritsSource = type !== 'audioGen' && canvasNodeProducesImage(source)
+  const inheritsSource = type !== 'audioGen' && type !== 'trumanMap' && canvasNodeProducesImage(source)
   const pos = nextFreeformPosition(all, {
     source,
     click: ctxMenu.value?.flow
@@ -986,6 +1003,7 @@ function goClassic() {
       </template>
     </CanvasActivityRail>
     <StudioSidebar
+      v-if="sidebarMounted"
       ref="studioSidebar"
       v-model:active-tab="sidebarTab"
       v-show="sidebarOpen"
@@ -1099,6 +1117,8 @@ function goClassic() {
             {{ ctxMenu.nodeId ? '追加音频节点' : '添加音频节点' }}
           </button>
           <template v-if="!ctxMenu.nodeId">
+          <button type="button" @mousedown.prevent.stop="addFreeform('directorStage')">添加 3D 导演台</button>
+          <button type="button" @mousedown.prevent.stop="addFreeform('trumanMap')">添加白模预演 TrumanMap</button>
           <div class="ctx-sep" />
           <button type="button" @mousedown.prevent.stop="addScriptNode">
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1173,7 +1193,7 @@ function goClassic() {
       </aside>
     </div>
     <div ref="agentDockHost" v-show="agentOpen && agentDocked" class="agent-dock-host" />
-    <Teleport v-if="agentFloatHost && agentDockHost" :to="agentDocked ? agentDockHost : agentFloatHost">
+    <Teleport v-if="agentMounted && agentFloatHost && agentDockHost" :to="agentDocked ? agentDockHost : agentFloatHost">
         <section
           v-show="agentOpen"
           id="studio-agent-dialog"

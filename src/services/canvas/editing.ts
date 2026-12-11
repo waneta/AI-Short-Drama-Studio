@@ -5,6 +5,10 @@ type Point = { x: number; y: number }
 export type NodeSizes = Record<string, { width: number; height: number }>
 export const cloneGraph = (graph: CanvasGraph): CanvasGraph => JSON.parse(JSON.stringify(graph))
 export const customGroup = (node?: CanvasNode) => node?.type === 'groupFrame' && node.data.kind === 'custom'
+/** Drag previews only mutate positions and custom frame dimensions, never payloads. */
+export function cloneGraphGeometry(graph: CanvasGraph): CanvasGraph {
+  return { ...graph, nodes: graph.nodes.map(node => ({ ...node, position: { ...node.position }, data: customGroup(node) ? { ...node.data } : node.data })) }
+}
 export const editId = (prefix: string) => `${prefix}_${crypto.randomUUID()}`
 
 export function selectionRoots(graph: CanvasGraph, ids: string[]): CanvasNode[] {

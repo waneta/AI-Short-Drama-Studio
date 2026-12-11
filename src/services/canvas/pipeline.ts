@@ -13,7 +13,7 @@ export interface PipelineStep {
 export type ExtractStage = 'subjects' | 'scenes' | 'shots'
 
 export function nextExtractStage(p: Project | null | undefined): ExtractStage | null {
-  if (!(p?.subjects ?? []).length) return 'subjects'
+  if (!(p?.subjects ?? []).length || [...(p?.subjects||[]),...(p?.props||[])].some(a=>a.visualDesignPending)) return 'subjects'
   if (!(p?.scenes ?? []).length) return 'scenes'
   if (!p?.shots.length) return 'shots'
   return null

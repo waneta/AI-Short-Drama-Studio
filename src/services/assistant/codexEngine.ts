@@ -1,3 +1,4 @@
+import { shouldDelegate, remoteWorkflow } from '@/services/executor/client'
 import { agentServiceInstance } from './runRecovery'
 import { isDesktop } from '@/services/desktop'
 import { deletionAuthorized } from './deletionAuthorization'
@@ -41,7 +42,7 @@ const ok = (value: unknown): BridgeToolResult => ({ success: true, contentItems:
 export function redactAssistantData(value: unknown): any {
   return JSON.parse(JSON.stringify(value, (key, item) => /api.?key|authorization|token|secret|password|workflowTemplate|workflowVariants/i.test(key) ? undefined : item))
 }
-export async function runAssistantTurn(history: AgentMessage[], text: string, onEvent: AgentProgress, options: AssistantRunOptions = {}): Promise<AgentTurnResult> {
+async function runAssistantTurnLocal(history: AgentMessage[], text: string, onEvent: AgentProgress, options: AssistantRunOptions = {}): Promise<AgentTurnResult> {
   const request = resolveSkillRequest(text, useProjectStore().current?.agentState?.skills)
   if (request.error) throw new Error(request.error)
   if (!request.text) throw new Error('请填写消息内容')
@@ -94,7 +95,7 @@ async function runToolAgentTurn(history: AgentMessage[], text: string, onEvent: 
   const decisionContext = () => constraints.length
     ? '当前对话的确认记录，按时间顺序，仅沿用与当前任务相关的决定，后续用户修订优先：\n' + constraints.join('\n')
     : ''
-  const resumed = options.resumeTaskId ? getAgentState().tasks.find(t => t.id === options.resumeTaskId && t.resume?.currentMessageId === options.currentMessageId && t.resume.conversationId === conversationId) : undefined
+  const resumed = options.resumeTaskId ? getAgentState().tasks.find(t => t.id === options.resumeTaskId && t.resume?.currentMessageId === options.currentMessageId && t.resume?.conversationId === conversationId) : undefined
   if (options.resumeTaskId && !resumed) throw Error('找不到当前对话的恢复任务；请核对已保存结果后继续')
   const task = resumed || await beginAgentTask(text)
   if (api && !isDesktop() && options.currentMessageId) {
@@ -341,3 +342,6 @@ async function runToolAgentTurn(history: AgentMessage[], text: string, onEvent: 
     throw error
   }
 }
+
+export const runAssistantTurn = (...args: Parameters<typeof runAssistantTurnLocal>): ReturnType<typeof runAssistantTurnLocal> =>
+  (shouldDelegate() ? remoteWorkflow('assistant.runAssistantTurn',args) : runAssistantTurnLocal(...args)) as ReturnType<typeof runAssistantTurnLocal>

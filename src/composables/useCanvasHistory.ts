@@ -2,6 +2,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useProjectStore, useToastStore } from '@/stores'
 import { runningNodeIds } from '@/services/canvas/jobs'
 import type { Project } from '@/types'
+import type { DiskProject } from '@/services/storage/workspaceProtocol'
 
 type Snapshot = Pick<Project, 'canvas' | 'subjects' | 'props' | 'scenes' | 'shots' | 'script' | 'resourcePins' | 'finalVideoAssetId'>
 export function useCanvasHistory(clearSelection: () => void) {
@@ -23,7 +24,8 @@ export function useCanvasHistory(clearSelection: () => void) {
     index.value = entries.value.length - 1
   }
   watch(() => project.current?.id, () => { clearTimeout(timer); entries.value = []; index.value = -1; paused = false; flush() }, { immediate: true })
-  watch(serialized, () => { if (!paused && !replay) { clearTimeout(timer); timer = setTimeout(flush, 350) } })
+  // Subscribe to edits cheaply; serialize only once after a pause or at a command boundary.
+  watch([() => project.historyRevision, () => project.current, () => project.lastSavedAt, () => (project.current as DiskProject | null)?.storageRevision], () => { if (!paused && !replay) { clearTimeout(timer); timer = setTimeout(flush, 350) } })
   watch(() => runningNodeIds.value.length, count => { if (!count) flush() })
   function begin() { flush(); clearTimeout(timer); paused = true }
   function end() { paused = false; flush() }

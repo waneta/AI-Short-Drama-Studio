@@ -1,7 +1,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Position, useVueFlow, type Connection, type NodeDragEvent, type GraphNode } from '@vue-flow/core'
 import { useProjectStore, useToastStore } from '@/stores'
-import { arrangeNodes, cloneGraph, customGroup, deleteNodes, duplicateNodes, fitCustomGroupBounds, groupNodes, selectionMembers, selectionRoots, syncGroups, ungroupNodes, type NodeSizes } from '@/services/canvas/editing'
+import { arrangeNodes, cloneGraph, cloneGraphGeometry, customGroup, deleteNodes, duplicateNodes, fitCustomGroupBounds, groupNodes, selectionMembers, selectionRoots, syncGroups, ungroupNodes, type NodeSizes } from '@/services/canvas/editing'
 import { absoluteCanvasPosition } from '@/services/canvas/layout'
 import { canvasCommand, type CanvasCommand } from '@/services/canvas/shortcuts'
 import { runCanvasNode } from '@/services/canvas/runner'
@@ -22,7 +22,10 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
   const roots = computed(() => project.current?.canvas ? selectionRoots(project.current.canvas, selectedIds.value) : [])
   const selectedGroup = computed(() => roots.value.length === 1 && customGroup(roots.value[0]) ? roots.value[0] : undefined)
   const showToolbar = computed(() => !flow.userSelectionActive.value && !flow.connectionStartHandle.value && !flow.connectionClickStartHandle.value && (roots.value.length > 1 || Boolean(selectedGroup.value)))
-  const sizes = (): NodeSizes => Object.fromEntries((project.current?.canvas?.nodes || []).map(n => { const f = flow.findNode(n.id); return [n.id, { width: f?.dimensions.width || n.data.width || 240, height: f?.dimensions.height || n.data.height || 180 }] }))
+  const sizes = (): NodeSizes => {
+    const live = new Map(flow.getNodes.value.map(n => [n.id, n]))
+    return Object.fromEntries((project.current?.canvas?.nodes || []).map(n => { const f = live.get(n.id); return [n.id, { width: f?.dimensions.width || n.data.width || 240, height: f?.dimensions.height || n.data.height || 180 }] }))
+  }
   const toolbarStyle = computed(() => {
     const graph = project.current?.canvas, vp = flow.viewport.value
     if (!graph || !roots.value.length) return {}
@@ -144,9 +147,10 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
     }
   }
   function liveDragGraph(graph: CanvasGraph) {
-    const next = cloneGraph(graph)
+    const next = cloneGraphGeometry(graph)
+    const byId = new Map(flow.getNodes.value.map(n => [n.id, n]))
     for (const node of next.nodes) {
-      const live = flow.findNode(node.id)
+      const live = byId.get(node.id)
       if (!live) continue
       node.position = { ...live.position }
       if (customGroup(node)) {
@@ -156,13 +160,21 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
     }
     return next
   }
-  function moveDrag(event: NodeDragEvent) {
+  let dragFrame: number | undefined, pendingDrag: NodeDragEvent | undefined
+  function cancelDragFrame() {
+    if (dragFrame !== undefined) cancelAnimationFrame(dragFrame)
+    dragFrame = undefined; pendingDrag = undefined
+  }
+  function updateDragBounds(event: NodeDragEvent) {
     const graph = project.current?.canvas
-    // Alt-drag previews a copy; the original group must retain its geometry.
+    // Unparented nodes and fixed groups need no live frame fitting.
     if (!graph || copyDrag) return
-    const next = fitCustomGroupBounds(liveDragGraph(graph), (event.nodes.length ? event.nodes : [event.node]).map(n => n.id), sizes())
+    const moved = event.nodes.length ? event.nodes : [event.node]
+    if (!moved.some(n => n.parentNode)) return
+    const next = fitCustomGroupBounds(liveDragGraph(graph), moved.map(n => n.id), sizes())
+    const byId = new Map(flow.getNodes.value.map(n => [n.id, n]))
     for (const node of next.nodes) {
-      const live = flow.findNode(node.id)
+      const live = byId.get(node.id)
       if (!live) continue
       if (live.position.x !== node.position.x || live.position.y !== node.position.y) flow.updateNode(node.id, { position: { ...node.position } })
       if (customGroup(node) && (live.data.width !== node.data.width || live.data.height !== node.data.height)) {
@@ -170,7 +182,17 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
       }
     }
   }
+  function moveDrag(event: NodeDragEvent) {
+    pendingDrag = event
+    if (dragFrame !== undefined) return
+    dragFrame = requestAnimationFrame(() => {
+      dragFrame = undefined
+      const latest = pendingDrag; pendingDrag = undefined
+      if (latest) updateDragBounds(latest)
+    })
+  }
   function finishDrag(event:NodeDragEvent) {
+    cancelDragFrame()
     const graph=project.current?.canvas
     if(!graph) {history.end();return}
     if(copyDrag) {
@@ -180,16 +202,16 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
       if(result) {project.setCanvas(result.graph);void choose(result.ids)} else {project.setCanvas(drag.graph);toast.warn('只能拖动复制图片、视频及用户组合')}
       history.end();return
     }
-    const next=liveDragGraph(graph), moved=event.nodes.length?event.nodes:[event.node]
+    const next=liveDragGraph(graph), moved=event.nodes.length?event.nodes:[event.node], nodeSizes=sizes()
     for(const dragged of moved) {
       const n=next.nodes.find(n=>n.id===dragged.id);if(!n)continue
       const parent=next.nodes.find(p=>p.id===n.parentGroupId)
       if(parent && !customGroup(parent) && !moved.some(d=>d.id===parent.id)) {
-        const s=sizes()[n.id], inside=n.position.x+s.width/2>=0 && n.position.y+s.height/2>=0 && n.position.x+s.width/2<=(parent.data.width||0) && n.position.y+s.height/2<=(parent.data.height||0)
+        const s=nodeSizes[n.id], inside=n.position.x+s.width/2>=0 && n.position.y+s.height/2>=0 && n.position.x+s.width/2<=(parent.data.width||0) && n.position.y+s.height/2<=(parent.data.height||0)
         if(!inside) {const p=absoluteCanvasPosition(next.nodes,parent);n.position={x:p.x+n.position.x,y:p.y+n.position.y};n.parentGroupId=undefined}
       }
     }
-    project.setCanvas(syncGroups(fitCustomGroupBounds(next,moved.map(n=>n.id),sizes())));history.end()
+    project.setCanvas(syncGroups(fitCustomGroupBounds(next,moved.map(n=>n.id),nodeSizes)));history.end()
   }
   // Keep group backgrounds transparent so internal wires remain interactive.
   // Claim only pointer gestures that start on the pane inside a custom group.
@@ -258,6 +280,6 @@ export function useCanvasEditing(options: { select: (ids: string[]) => void; add
     if(g)void choose(selectionRoots(g,selectedIds.value).map(n=>n.id))
   }
   onMounted(()=>{window.addEventListener('keydown',spaceDown,true);window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup);window.addEventListener('blur',blur)})
-  onBeforeUnmount(()=>{endGroupBackgroundDrag();window.removeEventListener('keydown',spaceDown,true);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',blur)})
+  onBeforeUnmount(()=>{endGroupBackgroundDrag();cancelDragFrame();window.removeEventListener('keydown',spaceDown,true);window.removeEventListener('keydown',keydown);window.removeEventListener('keyup',keyup);window.removeEventListener('blur',blur)})
   return { copy,paste,groupAtPoint,groupBackgroundHover,groupBackgroundDragging,startGroupBackgroundDrag,moveGroupBackgroundDrag,endGroupBackgroundDrag,tool,space,pan,shortcutsOpen,selectedIds,selectedGroup,showToolbar,toolbarStyle,generating,history,execute,choose,clearSelection,startDrag,moveDrag,finishDrag,selectionEnd }
 }

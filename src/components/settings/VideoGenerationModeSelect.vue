@@ -5,7 +5,7 @@ import { isNodeRunning } from '@/services/canvas/jobs'
 import { resolvedCanvasReferenceAssetIds } from '@/services/canvas/references'
 import { VIDEO_GENERATION_MODES, videoNodeCapabilities, videoNodeMode, videoNodeReferenceIds, videoModeLabel } from '@/services/ai/videoNodeCapabilities'
 import { bindLegacyVideoReferences } from '@/services/ai/videoReferenceTokens'
-import { referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
+import { shotVideoInputs, referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
 import type { VideoGenerationMode } from '@/types'
 import GenerationSettingsPopover from '@/components/common/GenerationSettingsPopover.vue'
 const props = defineProps<{ nodeId: string }>()
@@ -14,10 +14,22 @@ const panel = ref<InstanceType<typeof GenerationSettingsPopover>>()
 const node = computed(() => project.current?.canvas?.nodes.find(n => n.id === props.nodeId))
 const profile = computed(() => node.value?.data.videoProfileId ? settings.config.videos.find(p => p.id === node.value?.data.videoProfileId) : settings.config.video)
 const caps = computed(() => videoNodeCapabilities(node.value?.data || {}, profile.value))
-const mode = computed(() => videoNodeMode(node.value?.data || {}, caps.value))
+const shot = computed(() => node.value?.type === 'shotVideo' ? project.current?.shots.find(s => s.id === node.value?.data.shotId) : undefined)
+const shotInputs = computed(() => shot.value && node.value && project.current && shotVideoInputs(project.current,shot.value,node.value.data,profile.value))
+const mode = computed(() => shotInputs.value?.mode ?? videoNodeMode(node.value?.data || {}, caps.value))
 const busy = computed(() => isNodeRunning(props.nodeId))
 function choose(value: VideoGenerationMode) {
   if (!node.value || busy.value || !caps.value.modes.includes(value) || !project.current) return
+  if (shot.value && shotInputs.value) {
+    const s = shot.value, inputs = shotInputs.value
+    const text = bindLegacyVideoReferences(s.compiledVideoPrompt || '', videoReferenceBindings(inputs.images, inputs.audios, inputs.frames ? [] : node.value.data.videoReferenceOrder))
+    const h3GenMode = value === 'first-last' ? 'fl2va' : 'reference'
+    project.patchCanvasNode(props.nodeId,{videoGenerationMode:value,h3GenMode,videoTaskId:undefined})
+    project.updateShot(s.id,{h3GenMode,compiledVideoPrompt:text,videoTaskId:undefined,
+      ...(['image','first-last'].includes(value) ? {firstFrameAssetId:s.firstFrameAssetId || s.imageAssetId || inputs.images[0]} : {})})
+    panel.value?.close(true)
+    return
+  }
   const refs = resolvedCanvasReferenceAssetIds(project.current, node.value)
   const currentRefs = videoNodeReferenceIds(node.value.data, caps.value, refs, referenceAudioIds(node.value.data))
   const boundPrompt = bindLegacyVideoReferences(node.value.data.prompt || '', videoReferenceBindings(currentRefs.images, currentRefs.audios, ['image', 'first-last', 'text'].includes(mode.value) ? [] : node.value.data.videoReferenceOrder))

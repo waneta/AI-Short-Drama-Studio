@@ -1,6 +1,6 @@
 import { resourceInputProject } from '@/services/canvas/resourceVersions'
 import { getVideoConfig } from '@/services/ai/runtime'
-import { isDashScopeEndpoint } from '@/services/ai/dashscopeMedia'
+import { isWan3VideoProfile, isDashScopeEndpoint } from '@/services/ai/dashscopeMedia'
 import type { ID, Project, Scene, Shot, Subject } from '@/types'
 import { sceneForShotPlace, shotMentionsScene } from '@/utils/shotPlace'
 import { lookFromScript, mediumLockText } from '@/utils/visualStyle'
@@ -68,27 +68,30 @@ export function boundSubjectIds(shot: Shot, subjects: Subject[]): ID[] {
   return uniqueIds([...explicit, ...inferred])
 }
 
+export function castImage(shot: Shot, sub: Subject) {
+  return shot.subjectLooks?.[sub.id]?.assetId || sub.designSheetAssetId
+}
+
 function castRefEntries(
   shot: Shot,
-  project: Project,
-  opts?: { includeProps?: boolean }
+  project: Project
 ): { id: ID; label: string }[] {
   const subjects = project.subjects ?? []
   const bound = boundSubjectIds(shot, subjects)
   const speakerLabel = (shot.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()
   const speaker = speakerLabel ? matchSubject(speakerLabel, subjects) : undefined
-  const wanted = uniqueIds([...(speaker ? [speaker.id] : []), ...bound]).slice(0, 4)
+  const wanted = uniqueIds([...(speaker ? [speaker.id] : []), ...bound])
   const out: { id: ID; label: string }[] = []
   for (const sid of wanted) {
     const sub = subjects.find((s) => s.id === sid)
     if (!sub) continue
-    if (sub.designSheetAssetId) {
+    const id = castImage(shot, sub)
+    if (id) {
       out.push({
-        id: sub.designSheetAssetId,
-        label: `four-view turnaround of "${sub.name}" (${sub.kind}); lock face, hair, body and outfit`
+        id,
+        label: shot.subjectLooks?.[sid] ? `character look of ${sub.name}: ${shot.subjectLooks[sid].label}; lock face, hair, body and outfit` : `four-view turnaround of "${sub.name}" (${sub.kind}); lock face, hair, body and outfit`
       })
     }
-    if (out.filter((x) => x.label.includes('four-view')).length >= 2) break
   }
   return out
 }
@@ -133,9 +136,11 @@ export function collectShotVideoEntries(shot: Shot, project: Project): VideoRefE
   const out: VideoRefEntry[] = []
   for (const sid of wanted) {
     const sub = subjects.find((item) => item.id === sid)
-    if (!sub?.designSheetAssetId || omitted.has(sub.designSheetAssetId)) continue
+    if (!sub) continue
+    const id = castImage(shot, sub)
+    if (!id || omitted.has(id)) continue
     out.push({
-      id: sub.designSheetAssetId,
+      id,
       kind: 'character',
       name: sub.name,
       label: `CHARACTER DESIGN SHEET of ${sub.name}; lock only this person's face, hair, body and outfit; do not generate a four-view grid`
@@ -244,9 +249,15 @@ function packShotRefs(
   opts: { includeBoard: boolean; includeProps: boolean; max: number }
 ): ShotRefBundle {
   const omitted = new Set(shot.omittedRefAssetIds ?? [])
-  const keep = (list: { id: ID; label: string }[]) =>
-    omitted.size ? list.filter((item) => !omitted.has(item.id)) : list
-  const chars = castRefEntries(shot, project, { includeProps: opts.includeProps })
+  const keep = (list: { id: ID; label: string }[]) => {
+    const seen = new Set(omitted)
+    return list.filter(item => {
+      if (seen.has(item.id)) return false
+      seen.add(item.id)
+      return true
+    }).slice(0, opts.max)
+  }
+  const chars = castRefEntries(shot, project).filter(item => !omitted.has(item.id))
   const scene = sceneAssetForShot(shot, project)
   const sceneEntry = scene?.plateAssetId
     ? {
@@ -301,17 +312,16 @@ function packShotRefs(
     }
   }
 
-  const fourViews = chars.filter((c) => c.label.includes('four-view'))
-  const props = chars.filter((c) => !c.label.includes('four-view'))
   const storyProps = storyPropReferences(shot, project)
   if (chars.length > 0 || sceneEntry || boardEntry || storyProps.length) {
-    const ordered = [
+    const sceneSlots = Number(!!sceneEntry && !omitted.has(sceneEntry.id)) + Number(!!scenePropEntry && !omitted.has(scenePropEntry.id))
+    const castSlots = opts.max - sceneSlots - Number(!!boardEntry && !omitted.has(boardEntry.id))
+    const ordered = keep([
       ...(boardEntry ? [boardEntry] : []),
-      ...fourViews.slice(0, 2),
-      ...props.slice(0, 2),
+      ...chars.slice(0, castSlots),
       ...(scenePropEntry ? [scenePropEntry] : []),
       ...(sceneEntry ? [sceneEntry] : [])
-    ]
+    ])
     for (const prop of storyProps) {
       if (ordered.length >= opts.max) break
       if (!ordered.some(item => item.id === prop.id)) ordered.push(prop)
@@ -325,7 +335,7 @@ function packShotRefs(
     return {
       ids: kept.map((o) => o.id),
       labels: kept.map((o) => o.label),
-      characterCount: Math.min(fourViews.length, 2),
+      characterCount: chars.length,
       hasScene: Boolean(sceneEntry)
     }
   }
@@ -403,35 +413,18 @@ export function refSlotLabel(id: ID, project: Project): string {
 /** 配图节点上展示：人设/空镜/产品锁定，额外参考可删 */
 export function imageRefSlots(shot: Shot, project: Project, ownerType: 'shotImage' | 'shotBoard' = 'shotImage'): ShotRefSlot[] {
   if (project.resourcePins?.[`${ownerType}:${shot.id}`]) { project = resourceInputProject(project, { type: ownerType, id: shot.id }); shot = project.shots.find(s => s.id === shot.id) || shot }
-  const seen = new Set<ID>()
-  const omitted = new Set(shot.omittedRefAssetIds ?? [])
-  const slots: ShotRefSlot[] = []
-  const push = (id: ID | undefined, label: string, locked: boolean) => {
-    if (!id || seen.has(id) || omitted.has(id)) return
-    seen.add(id)
-    slots.push({ id, label, locked })
-  }
-  push(videoRequiresStoryboard(project) ? shot.boardAssetId : undefined, '故事看板', true)
-  for (const sub of subjectsForShot(shot, project)) {
-    push(sub.designSheetAssetId, `四视图·${sub.name}`, true)
-  }
-  const scene = sceneAssetForShot(shot, project)
-  push(scene?.plateAssetId, scene ? `锚点·${scene.name}` : '锚点图', true)
-  push(scene?.propSheetAssetId, scene ? `关键道具·${scene.name}` : '关键道具图', true)
-  if (project.pipelineMode === 'remake') {
-    for (const id of project.script?.referenceAssetIds ?? []) {
-      push(id, '产品', true)
-    }
-  }
-  for (const id of uniqueIds(shot.referenceAssetIds ?? [])) {
-    push(id, refSlotLabel(id, project), false)
-  }
-  return slots
+  const ids = ownerType === 'shotBoard' ? collectShotBoardRefIds(shot, project).ids : collectShotRefIds(shot, project).ids
+  return ids.map(id => {
+    const subject = subjectsForShot(shot, project).find(item => castImage(shot, item) === id)
+    const owner = shotRefOwner(id, shot, project)
+    const label = subject && shot.subjectLooks?.[subject.id]?.label || (owner.kind === 'prop' ? owner.name : refSlotLabel(id, project))
+    return { id, label, locked: owner.kind !== 'extra' || !!project.script?.referenceAssetIds?.includes(id) }
+  })
 }
 
 /** 看板节点：四视图 + 资产 + 空镜，不含看板自己 */
 export function boardRefSlots(shot: Shot, project: Project): ShotRefSlot[] {
-  return imageRefSlots(shot, project, 'shotBoard').filter((s) => s.id !== shot.boardAssetId)
+  return imageRefSlots(shot, project, 'shotBoard')
 }
 
 /** 视频节点展示实际提交 H3 的图：角色设计图、场景图、故事看板。 */
@@ -451,6 +444,17 @@ export function videoRefSlots(shot: Shot, project: Project): ShotRefSlot[] {
               : `图${index + 1}：本镜故事看板`,
     locked: false
   }))
+}
+
+/** The strip, editable assignments and upload must use the same ordered shot inputs. */
+export function shotVideoImageIds(shot: Shot, project: Project, profile?: Parameters<typeof isWan3VideoProfile>[0]) {
+  const model = shotVideoNode(project, shot.id)?.data.videoModel
+  const dashscope = profile && model !== 'wan-prime' && model !== 'h3-v5' && isDashScopeEndpoint(profile) && !profile.adapter?.type
+  if (dashscope && profile.workflowId?.endsWith('t2v')) return []
+  const first = shot.firstFrameAssetId || shot.imageAssetId
+  if (dashscope && !isWan3VideoProfile(profile) && !profile.workflowId?.endsWith('r2v')) return first ? [first] : []
+  const ids = videoRefSlots(shot, project).map(slot => slot.id)
+  return dashscope && !ids.length && first && !shot.omittedRefAssetIds?.includes(first) ? [first] : ids
 }
 
 export function videoExtraRefIds(shot: Shot): ID[] {
@@ -502,7 +506,7 @@ export function shotRefOwner(
   shot: Shot,
   project: Project
 ): { kind: ShotRefOwnerKind; name: string } {
-  const sub = (project.subjects ?? []).find((item) => item.designSheetAssetId === id)
+  const sub = (project.subjects ?? []).find((item) => castImage(shot, item) === id)
   if (sub) return { kind: 'character', name: sub.name }
   const prop = project.props?.find(item => item.designSheetAssetId === id)
   if (prop) return { kind: 'prop', name: prop.name }
@@ -523,40 +527,6 @@ export function shotRefOwner(
   return { kind: 'extra', name: '额外参考图' }
 }
 
-const REF_OWNER_JOB: Record<ShotRefOwnerKind, (name: string) => string> = {
-  character: (name) =>
-    `「${name}」的人物设定图：锁住这个人的脸、发型、体型、年龄和服装；只做身份参考，不是成片首帧，不要把四宫格画进画面。`,
-  scene: (name) =>
-    `「${name}」的场景锚点图：锁住空间、材质、天气和光线；全片只用这一个地方，不要把四宫格画进画面。`,
-  prop: (name) => `「${name}」的关键道具设定图：只锁住剧情里真正用到的那几件道具。`,
-  board: (name) => `${name}：只用来确定构图、站位和动作顺序；绝对不要把格子、线稿或编号画进画面。`,
-  keyframe: (name) => `${name}：只用来确定动作顺序；绝对不要把宫格和编号画进画面。`,
-  extra: () => `额外参考图：对齐里面的人物、服装、产品或画面风格。`
-}
-
-/**
- * 参考图编号对照：图1是谁、图2是哪里。
- * 编号严格按真正发出去的图顺序排，模型才知道哪张图对应哪个人。
- */
-export function shotRefRoster(
-  shot: Shot,
-  project: Project,
-  ids: ID[],
-  tail?: string
-): string {
-  const usable = (ids ?? []).filter(Boolean)
-  if (!usable.length && !tail) return ''
-  const lines = usable.map((id, i) => {
-    const owner = shotRefOwner(id, shot, project)
-    return `图${i + 1}：${REF_OWNER_JOB[owner.kind](owner.name)}`
-  })
-  if (tail) lines.push(tail)
-  return [
-    '参考图对照（严格按这个编号理解；这些图只做身份和空间锁定，不是要照抄的成片）：',
-    ...lines
-  ].join('\n')
-}
-
 export function composeShotImagePrompt(
   shot: Shot,
   project: Project,
@@ -565,8 +535,7 @@ export function composeShotImagePrompt(
   const chars = subjectsForShot(shot, project)
   const scene = sceneForShot(shot, project)
   const aesthetic = project.script?.aesthetic?.trim()
-  const roster = shotRefRoster(shot, project, collectShotRefIds(shot, project).ids)
-  const parts = [roster, basePrompt.trim()]
+  const parts = [basePrompt.trim()]
   const ar = project.settings?.aspectRatio || '16:9'
   parts.push(`画面比例必须是 ${ar}，整张图按这个画幅输出，禁止另一种比例。`)
   const dialogueSpeaker = (shot.voiceover || '').match(/^([^：:\n]{1,12})[：:]/)?.[1]?.trim()

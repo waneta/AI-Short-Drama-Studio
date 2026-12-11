@@ -1,17 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="tile" x1="8" y1="4" x2="58" y2="64" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#262735"/><stop offset="1" stop-color="#161820"/>
-    </linearGradient>
-    <linearGradient id="portal" x1="20" y1="16" x2="46" y2="47" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#D4CDFF"/><stop offset="0.5" stop-color="#A9A9F7"/><stop offset="1" stop-color="#7A8DDF"/>
-    </linearGradient>
-    <linearGradient id="floor" x1="20" y1="47" x2="44" y2="39" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#888CE3"/><stop offset="1" stop-color="#D5DBFF"/>
-    </linearGradient>
+    <linearGradient id="tile" x1="8" y1="2" x2="54" y2="64" gradientUnits="userSpaceOnUse"><stop stop-color="#222A36"/><stop offset="1" stop-color="#111720"/></linearGradient>
+    <linearGradient id="terrain" x1="23" y1="23" x2="38" y2="46" gradientUnits="userSpaceOnUse"><stop stop-color="#7895BD"/><stop offset="1" stop-color="#3E657F"/></linearGradient>
+    <linearGradient id="summit" x1="25" y1="18" x2="39" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#BDD6F4"/><stop offset="1" stop-color="#83BCCC"/></linearGradient>
+    <linearGradient id="rim" x1="9" y1="46" x2="55" y2="46" gradientUnits="userSpaceOnUse"><stop stop-color="#7C96D8"/><stop offset="0.5" stop-color="#B8E5ED"/><stop offset="1" stop-color="#6AAEBF"/></linearGradient>
   </defs>
-  <rect x="1" y="1" width="62" height="62" rx="17" fill="url(#tile)"/>
-  <path d="M17 46V29c0-10.5 5.7-17 15-17s15 6.5 15 17v14l-8 4V29c0-6.2-2.4-9.5-7-9.5s-7 3.3-7 9.5v21l-8-4Z" fill="url(#portal)"/>
-  <path d="m17 46 21-11 9 8-22 11-8-8Z" fill="url(#floor)"/>
-  <path d="m25 50 22-11v4L25 54v-4Z" fill="#7382CC"/>
+  <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#tile)" stroke="#D0DEFF" stroke-opacity=".08"/>
+  <path d="M8 42.5v3C8 50.2 18.7 54 32 54s24-3.8 24-8.5v-3" stroke="#6D8EA9" stroke-opacity=".4" stroke-width="1.25"/>
+  <ellipse cx="32" cy="42.5" rx="24" ry="8.5" fill="#93D3E9" fill-opacity=".035" stroke="#91B7D6" stroke-opacity=".55" stroke-width="1.25"/>
+  <path d="m14 41 3-9 2-6-3-2 5-7h16l6 4 3 4 1 8 4 8-9 4-10 1-8-3-6 1-4-3Z" fill="url(#terrain)"/>
+  <path d="m32 30 7-2 7-3 1 8 4 8-9 4-10 1V30Z" fill="#24485F" fill-opacity=".65"/>
+  <path d="m19 28-3-4 5-7h16l6 4 3 4-7 3-7 2-7-3-6 1Z" fill="url(#summit)"/>
+  <path d="m19 28-3-4 5-7h16l6 4 3 4-7 3-7 2-7-3-6 1Z" stroke="#E1F7FF" stroke-opacity=".8" stroke-width=".9" stroke-linejoin="round"/>
+  <path d="m23 22 3-2h9l5 4-8 3-5-2h-5l1-3Z" stroke="#E9FFFF" stroke-opacity=".5" stroke-width=".7" stroke-linejoin="round"/>
+  <path d="m17 33 5 2 5-1 6 3 7-2 7-3M15.5 38.5 22 41l5-1 6 3 9-2 7-3" stroke="#BCE7EF" stroke-opacity=".65" stroke-width=".85" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8 42.5C8 47.2 18.7 51 32 51s24-3.8 24-8.5" stroke="url(#rim)" stroke-width="1.25" stroke-linecap="round"/>
 </svg>

@@ -8,6 +8,10 @@ import ToastContainer from '@/components/common/ToastContainer.vue'
 import ImageLightbox from '@/components/common/ImageLightbox.vue'
 import NoticeBanner from '@/components/common/NoticeBanner.vue'
 import { recoverExtractionTasks } from '@/services/canvas/runner'
+import BackgroundTaskPanel from '@/components/common/BackgroundTaskPanel.vue'
+import { installTaskObserver } from '@/services/executor/client'
+import SafeUpdateBanner from '@/components/common/SafeUpdateBanner.vue'
+import { installSafeUpdates } from '@/services/safeUpdates'
 import DeletionConfirmDialog from '@/components/common/DeletionConfirmDialog.vue'
 
 const router = useRouter()
@@ -40,8 +44,10 @@ function closeSettings() {
 onMounted(async () => {
   await settings.ensureHydrated()
   await project.ensureLoaded()
-  await assets.refresh()
+  await assets.ensureLoaded()
   project.startAutoSave()
+  installTaskObserver()
+  installSafeUpdates(async () => { await project.flushForUpdate(); await settings.flush() })
 })
 </script>
 
@@ -50,7 +56,9 @@ onMounted(async () => {
     <DeletionConfirmDialog />
     <TitleBar />
     <NoticeBanner />
+    <SafeUpdateBanner />
     <div class="app-body">
+      <BackgroundTaskPanel />
       <ToastContainer v-if="!settingsOpen" />
       <ImageLightbox />
       <WorkspaceView v-if="workspaceRoute" :route="workspaceRoute" />
@@ -68,6 +76,11 @@ onMounted(async () => {
   flex-direction: column;
   min-height: 0;
 }
+/* Reserve the launcher's corner inside existing headers without adding a row. */
+.app-body:has(> .background-tasks) :deep(.topbar) { padding-right:64px; }
+.app-body:has(> .background-tasks) :deep(.agent-dock-host .agent > .head) { padding-right:54px; }
+.app-body:has(> .background-tasks) :deep(.studio .dock-title) { padding-right:54px; }
+.app-body:has(> .background-tasks) :deep(.stats-header) { padding-right:40px; }
 .app-body {
   flex: 1;
   min-height: 0;

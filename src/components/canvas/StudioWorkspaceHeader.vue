@@ -44,15 +44,14 @@ async function commitProjectRename(restoreFocus = false) {
   const oldName = current.name
   savingProjectName.value = true
   current.name = name
-  current.updatedAt = Date.now()
-  project.dirty = true
+  project.markDirty()
   try {
     await project.save()
     if (renameProjectId.value === current.id) cancelProjectRename(restoreFocus)
   } catch (error) {
     if (current.name === name) {
       current.name = oldName
-      if (project.current?.id === current.id) { current.updatedAt = Date.now(); project.dirty = true }
+      if (project.current?.id === current.id) { project.markDirty() }
     }
     toast.error(`项目名称保存失败：${error instanceof Error ? error.message : String(error)}`)
   } finally {

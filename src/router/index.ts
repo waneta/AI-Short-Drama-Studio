@@ -119,7 +119,7 @@ router.beforeEach(async (to) => {
   }
 
   await project.ensureLoaded()
-  await assets.refresh()
+  await assets.ensureLoaded()
   project.startAutoSave()
   if (to.name !== 'home' && to.name !== 'settings' && to.name !== 'generation-stats') {
     if (!project.current && project.allProjects.length > 0) {

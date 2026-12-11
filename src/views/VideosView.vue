@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import VideoNodeInputs from '@/components/canvas/VideoNodeInputs.vue'
+import VideoGenerationModeSelect from '@/components/settings/VideoGenerationModeSelect.vue'
 import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
 import TtsSourceAudioSelect from '@/components/common/TtsSourceAudioSelect.vue'
 import RecoverShotVideos from '@/components/common/RecoverShotVideos.vue'
@@ -21,11 +23,9 @@ import EmptyState from '@/components/common/EmptyState.vue'
 import Tag from '@/components/common/Tag.vue'
 import ProgressRing from '@/components/common/ProgressRing.vue'
 import AssetPicker from '@/components/common/AssetPicker.vue'
-import H3GenModeSelect from '@/components/settings/H3GenModeSelect.vue'
 import VideoModelSelect from '@/components/settings/VideoModelSelect.vue'
 import VideoResolutionSeg from '@/components/common/VideoResolutionSeg.vue'
 import NativeH3VideoControls from '@/components/common/NativeH3VideoControls.vue'
-import FramePairSlots from '@/components/canvas/FramePairSlots.vue'
 import {
   normalizeH3GenMode,
   normalizeVideoGenModel,
@@ -62,6 +62,7 @@ onMounted(async () => {
     router.push('/storyboard')
     return
   }
+  if (project.current.shots.some(s => !shotVideoNodeId(s))) project.syncCanvasFromProject()
   await loadVideos()
   await loadImages()
   await loadHistory()
@@ -149,13 +150,11 @@ function shotH3Mode(shot: Shot): H3VideoGenMode {
   return normalizeH3GenMode(shot.h3GenMode)
 }
 
-function setShotH3Mode(shot: Shot, mode: H3VideoGenMode) {
-  project.updateShot(shot.id, { h3GenMode: mode })
-}
 
 function shotVideoNodeId(shot: Shot) {
   return project.current?.canvas?.nodes.find((n) => n.type === 'shotVideo' && n.data.shotId === shot.id)?.id
 }
+
 
 function shotVideoModel(shot: Shot): VideoGenModel {
   const node = project.current?.canvas?.nodes.find((n) => n.type === 'shotVideo' && n.data.shotId === shot.id)
@@ -449,12 +448,12 @@ function next() {
           >无首帧·常规出片</Tag>
           <Tag v-else-if="shotH3Mode(shot) === 'fl2va' && !shot.lastFrameAssetId" type="error" size="sm">缺尾帧</Tag>
           <Tag
-            v-else-if="shotH3Mode(shot) !== 'fl2va' && project.current && stillModeForShot(shot, project.current) === 'storyboard' && !shot.boardAssetId"
+            v-else-if="project.current && shotMissingStill(shot, project.current) && stillModeForShot(shot, project.current) === 'storyboard' && !shot.boardAssetId"
             type="error"
             size="sm"
           >缺看板</Tag>
           <Tag
-            v-else-if="shotH3Mode(shot) !== 'fl2va' && project.current && stillModeForShot(shot, project.current) === 'keyframe' && !shot.imageAssetId"
+            v-else-if="project.current && shotMissingStill(shot, project.current) && stillModeForShot(shot, project.current) === 'keyframe' && !shot.imageAssetId"
             type="error"
             size="sm"
           >缺关键帧</Tag>
@@ -513,15 +512,7 @@ function next() {
         </div>
 
         <div v-if="!isDigitalHuman" class="h3-mode-block">
-          <H3GenModeSelect :model-value="shotH3Mode(shot)" @update:model-value="setShotH3Mode(shot, $event)" />
-          <FramePairSlots
-            v-if="shotH3Mode(shot) === 'fl2va'"
-            :first-id="shot.firstFrameAssetId"
-            :last-id="shot.lastFrameAssetId"
-            first-hint="空则用本镜配图"
-            @update:first-id="project.updateShot(shot.id, { firstFrameAssetId: $event })"
-            @update:last-id="project.updateShot(shot.id, { lastFrameAssetId: $event })"
-          />
+          <VideoGenerationModeSelect v-if="shotVideoNodeId(shot)" :node-id="shotVideoNodeId(shot)!" />
         </div>
         <div class="shot-info">
           <NativeH3VideoControls v-if="!isDigitalHuman" :node-id="shotVideoNodeId(shot)" />
@@ -598,7 +589,9 @@ function next() {
               </button>
             </div>
           </div>
-          <textarea
+          <VideoNodeInputs v-if="shotVideoNodeId(shot) && !isDigitalHuman"
+            :node-id="shotVideoNodeId(shot)!" :model-value="shot.compiledVideoPrompt ?? ''" :disabled="generating.has(shot.id)" @update:model-value="text => updateVideoPrompt(shot, text)" />
+          <textarea v-else
             class="prompt-edit"
             rows="5"
             :value="shot.compiledVideoPrompt ?? ''"

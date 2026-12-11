@@ -22,16 +22,19 @@ export function saveExtractionRun(run: ExtractRun) {
 }
 export function removeExtractionRun(id: string) { sessionStorage.setItem(key, JSON.stringify(extractionRuns().filter(r => r.id !== id))) }
 const scopes = new WeakMap<AbortSignal, ExtractRun>()
-export function bindExtractionRun(signal: AbortSignal, run: ExtractRun) { scopes.set(signal, run) }
+const guards = new WeakMap<AbortSignal,() => void>()
+export function bindExtractionRun(signal: AbortSignal, run: ExtractRun, guard?:() => void) { scopes.set(signal, run); if (guard) guards.set(signal,guard) }
 export function extractionInput<T extends object>(signal: AbortSignal | undefined, input: T): T {
   const run = signal && scopes.get(signal)
   if (!run) return input
+  if (run.input && 'content' in input && run.input.content !== input.content) throw Error('剧本已变化，原提炼任务已中断；保留当前修改，请确认后重新提炼。')
   if (!run.input) { run.input = JSON.parse(JSON.stringify(input)); saveExtractionRun(run) }
   return { ...input, ...run.input }
 }
 export async function recoveredTextRequest(req: LLMRequest, model: string) {
   const run = req.signal && scopes.get(req.signal)
   if (!run) return {}
+  if (req.signal) guards.get(req.signal)?.()
   const bytes = new TextEncoder().encode(JSON.stringify({ messages:req.messages, model, maxTokens:req.maxTokens, jsonMode:req.jsonMode, temperature:req.temperature }))
   const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2,'0')).join('')
   return { requestId:run.id + ':' + hash, serviceInstance:run.serviceInstance }
@@ -43,6 +46,7 @@ export function toolRecoveryOwner(signal?:AbortSignal) { return signal && toolOw
 export function inheritRecoveryScope(parent:AbortSignal|undefined,child:AbortSignal) {
   if (!parent) return
   const run = scopes.get(parent); if (run) scopes.set(child,run)
+  const guard = guards.get(parent); if (guard) guards.set(child,guard)
   const owner = toolOwners.get(parent); if (owner) toolOwners.set(child,owner)
 }
 export function removeOwnedExtractionRuns(owner:string) { for (const run of extractionRuns()) if (run.owner === owner) removeExtractionRun(run.id) }

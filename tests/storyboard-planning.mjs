@@ -42,19 +42,29 @@ const shot=(key,title)=>({id:'new-'+key,index:0,title,sourceKey:key,sourceBeatId
 const a={...shot('a','举剑'),id:'old-a',imageAssetId:'a-image',videoAssetId:'a-video',compiledVideoPrompt:'已有手工视频稿',referenceAssetIds:['a-ref']},b={...shot('b','收剑'),id:'old-b',imageAssetId:'b-image'}
 const merged=m.mergePlannedShotAssets([shot('inserted','观察'),{...shot('a','举剑'),index:1},{...shot('b','收剑'),index:2,extractionSignature:'art-v2'}],[a,b])
 assert.equal(merged[0].imageAssetId,undefined);assert.equal(merged[1].id,'old-a');assert.equal(merged[1].videoAssetId,'a-video');assert.equal(merged[1].compiledVideoPrompt,'已有手工视频稿');assert.equal(merged[2].id,'old-b');assert.equal(merged[2].imageAssetId,undefined)
+// Short unquoted turns must retain every sentence and their speaker, including a final unpunctuated question.
+const unquoted='## 场景一｜断桥\n**阿九：** 哎，我说你们俩能不要喂狗粮了吗？到底打不打'
+const shortSpeech=m.extractStoryBeats(unquoted,subjects,scenes)
+assert.equal(shortSpeech.length,1);assert.equal(shortSpeech[0].dialogues[0].text,'哎，我说你们俩能不要喂狗粮了吗？到底打不打');assert.equal(shortSpeech[0].dialogues[0].subjectId,'real-character-9')
+const inherited=rawPlan();inherited.shots.forEach((shot,i)=>{if(i)shot.startState='inherit';shot.endState='unchanged'})
+assert.deepEqual(m.normalizeStoryboardPlan(inherited,beats,assets,32,15),plan)
+const invalidFirst=rawPlan();invalidFirst.shots[0].startState='inherit';assert.throws(()=>m.normalizeStoryboardPlan(invalidFirst,beats,assets,32,15),/只有同场/)
+const newArrival=structuredClone(inherited);newArrival.shots[0].subjectIds.pop();delete newArrival.shots[0].startState.positions['real-character-9'];delete newArrival.shots[0].startState.gaze['real-character-9']
+assert.throws(()=>m.normalizeStoryboardPlan(newArrival,beats,assets,32,15),/缺少具体内容/,'inheritance must not invent new arrivals')
+console.log('PASS 无引号多句对白不丢尾句；显式起止状态继承保留严格校验，不推测新入场资产')
 const oldLegacy={...shot(undefined,'无关旧镜'),id:'legacy',imageAssetId:'must-not-move'}
 assert.equal(m.mergePlannedShotAssets([shot('new','新剧情')],[oldLegacy])[0].imageAssetId,undefined)
 console.log('PASS 原文条目稳定ID与完整覆盖、长对白逐字保护、超8人真实资产绑定、总时长与起止状态校验、动作时间轴及素材按原文身份匹配')
 // Orchestration with synthetic text model only.
-let counters,mode,latest,checkpoint,failId,reviewIssueIssued
+let counters,mode,latest,checkpoint,failId,reviewIssueIssued,repairActive,repairPeak,captured
 const input={topic:'断桥试剑',content:script,style:'cinematic',shotDuration:8,aspectRatio:'16:9',existingSubjects:subjects,existingScenes:scenes,existingProps:props,existingAssetArtDirection:{world:'西方史诗奇幻',shapeLanguage:'克制直线',palette:'灰蓝与米白',materials:'花岗岩和钢',rendering:'真人实拍'},onShotPlanCheckpoint:cp=>{checkpoint=structuredClone(cp)},onExtractStage:(_stage,result,meta)=>{latest={result,meta}}}
-function reset(nextMode='valid'){counters={plan:0,detail:0,review:0};mode=nextMode;latest=undefined;checkpoint=undefined;reviewIssueIssued=false;failId=plan.shots[2].id}
+function reset(nextMode='valid'){counters={plan:0,detail:0,review:0};mode=nextMode;latest=undefined;checkpoint=undefined;reviewIssueIssued=false;repairActive=0;repairPeak=0;captured=[];failId=plan.shots[2].id}
 globalThis.__shotModel=async request=>{
- const system=request.messages[0].content,payload=JSON.parse(request.messages.find(m=>m.role==='user').content)
+ const system=request.messages[0].content,payload=JSON.parse(request.messages.find(m=>m.role==='user').content);captured.push(payload)
  let result
- if(system.includes('你是全片分镜导演')){counters.plan++;assert.equal(payload.assets.subjects.length,10);assert(payload.assets.scenes[0].visualDesign.layout);assert.equal(payload.art.direction.world,'西方史诗奇幻');result=rawPlan()}
- else if(system.includes('你是单镜分镜导演')){counters.detail++;assert(payload.assets.scene.visualDesign.materials);if(mode==='transport-failure'&&payload.shot.id===failId)throw Error('Fixture detail API rejected');result=detailFor(payload.shot);if(mode==='detail-repair'&&counters.detail===1)result.eyeline=''}
- else if(system.includes('你是全片分镜验收导演')){counters.review++;result={issues:[]};if((mode==='audit-repair'||mode==='plan-repair')&&!reviewIssueIssued){reviewIssueIssued=true;result.issues=[{shotIds:[payload.plan.shots[1].id],stage:mode==='plan-repair'?'plan':'detail',kind:'continuity',message:'明确手部动作与末态衔接'}]}}
+ if(system.includes('你是全片分镜导演')){counters.plan++;assert.equal(payload.assets.subjects.length,10);assert(payload.assets.scenes[0].visualDesign.layout);assert.equal(payload.art.direction.world,'西方史诗奇幻');result=payload.repairShotIds?{shots:rawPlan().shots.map((s,i)=>({...s,id:plan.shots[i].id})).filter(s=>payload.requiredShotIds.includes(s.id))}:rawPlan();if(mode==='plan-change'&&payload.repairShotIds)result.shots[0].title='明确接力动作'}
+ else if(system.includes('你是单镜分镜导演')){counters.detail++;assert(payload.assets.scene.visualDesign.materials);if(mode==='transport-failure'&&payload.shot.id===failId)throw Error('Fixture detail API rejected');result=detailFor(payload.shot);if(mode==='detail-repair'&&counters.detail===1||mode==='bad-detail'&&payload.shot.id===failId||mode==='audit-failure'&&reviewIssueIssued&&payload.shot.id===plan.shots[1].id)result.eyeline='';if(mode==='multi-audit'&&reviewIssueIssued){repairActive++;repairPeak=Math.max(repairPeak,repairActive);await new Promise(resolve=>setTimeout(resolve,25));repairActive--}}
+ else if(system.includes('你是全片分镜验收导演')){counters.review++;result={issues:[]};if(['audit-repair','plan-repair','plan-change','global-plan','multi-audit','audit-failure'].includes(mode)&&!reviewIssueIssued){reviewIssueIssued=true;result.issues=[{shotIds:mode==='multi-audit'?payload.plan.shots.slice(0,3).map(s=>s.id):[payload.plan.shots[1].id],stage:['plan-repair','plan-change','global-plan'].includes(mode)?'plan':'detail',scope:mode==='global-plan'?'global':'local',kind:'continuity',message:'明确手部动作与末态衔接'}]}}
  else throw Error('Unexpected model request')
  return {content:JSON.stringify(result),model:'fixture-model'}
 }
@@ -62,7 +72,7 @@ reset();const result=await m.generatePlannedStoryboard(input,'fixture-model',32,
 assert.deepEqual(counters,{plan:1,detail:4,review:1});assert.equal(result.shots.length,4);assert.equal(result.shots[1].voiceover,'阿九：别碰冰棱！');assert.equal(result.shots[1].subjectIds.length,10);assert(result.shots.every(s=>s.storyboardValidation==='verified'&&s.sourceExcerpt&&s.startState));assert.equal(latest.meta.partial,false);assert.equal(checkpoint.reviewed,true)
 reset('detail-repair');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.equal(counters.detail,5)
 reset('audit-repair');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.deepEqual(counters,{plan:1,detail:5,review:2})
-reset('plan-repair');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.deepEqual(counters,{plan:2,detail:8,review:2})
+reset('plan-repair');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.deepEqual(counters,{plan:2,detail:5,review:2},'local plan repair retains three unaffected validated details')
 reset('transport-failure');await assert.rejects(()=>m.generatePlannedStoryboard(input,'fixture-model',32,15),/Fixture detail API rejected/);assert.equal(checkpoint.reviewed,false);assert.equal(Object.keys(checkpoint.details).length,3)
 const saved=structuredClone(checkpoint),beforeCalls={...counters};mode='valid'
 await m.generatePlannedStoryboard({...input,resumeShotPlan:saved},'fixture-model',32,15)
@@ -80,3 +90,23 @@ console.log('PASS 已取消时不调用模型；断点保存/编辑保护失败�
 
 reset();await assert.rejects(()=>m.generatePlannedStoryboard({...input,allowedShotDurations:[5,10,15]},'fixture-model',32,15),/无法用当前模型/);assert.deepEqual(counters,{plan:0,detail:0,review:0})
 console.log('PASS 离散时长与最短时长校验；无法组合的目标时长在请求模型前明确报错')
+
+reset('plan-change');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.deepEqual(counters,{plan:2,detail:7,review:2},'changed shot and its two neighbors are redetailed; the fourth is reused')
+reset('global-plan');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.deepEqual(counters,{plan:2,detail:5,review:2},'even global replanning retains identical valid shot contexts')
+reset('multi-audit');await m.generatePlannedStoryboard(input,'fixture-model',32,15);assert.equal(repairPeak,3,'targeted detail repairs use the same bounded parallelism as initial details')
+reset('bad-detail');await assert.rejects(()=>m.generatePlannedStoryboard(input,'fixture-model',32,15),/缺少具体内容/);assert.equal(counters.detail,5,'invalid detail gets one structural repair, not a second full pair of calls');assert.equal(Object.keys(checkpoint.details).length,3)
+reset('audit-failure');await assert.rejects(()=>m.generatePlannedStoryboard(input,'fixture-model',32,15),/缺少具体内容/);assert.equal(checkpoint.details[plan.shots[1].id],undefined,'invalidated review detail is removed before repair and is not restored on failure')
+const reviewFailure=structuredClone(checkpoint),failedCounters={...counters};mode='valid';await m.generatePlannedStoryboard({...input,resumeShotPlan:reviewFailure},'fixture-model',32,15);assert.equal(counters.detail,failedCounters.detail+1);assert.equal(counters.plan,failedCounters.plan)
+console.log('PASS 计划局部修复仅重做受影响镜头及相邻上下文；全局重规划复用未变细化；定向修复最多并发3镜；结构修复失败不叠加重试；验收修复失败断点不复用旧错误细化')
+
+reset();const noisySubjects=subjects.map(s=>({...s,designSheetHistoryIds:['unused-history'],visualDesignCache:{unused:'never-send'},sheetPrompt:'用户手工要求：保留手工衣扣'}))
+await m.generatePlannedStoryboard({...input,existingSubjects:noisySubjects},'fixture-model',32,15)
+assert(captured[0].assets.subjects.every(s=>!s.designSheetHistoryIds&&!s.visualDesignCache&&s.appearanceNotes.includes('手工衣扣')))
+assert(captured[0].sourceBeats.every(b=>!('sourceStart' in b)&&!('sourceEnd' in b)))
+console.log('PASS 模型上下文排除素材历史、设计缓存和原文偏移，保留手工外观要求与真实空间设计')
+
+reset('transport-failure');await assert.rejects(()=>m.generatePlannedStoryboard(input,'fixture-model',32,15),/Fixture detail API rejected/)
+const mediaCheckpoint=structuredClone(checkpoint),mediaCalls={...counters};mode='valid'
+await m.generatePlannedStoryboard({...input,resumeShotPlan:mediaCheckpoint,existingSubjects:subjects.map(s=>({...s,designSheetAssetId:'new-media',designSheetHistoryIds:['old-media'],voiceRefAssetId:'new-audio'}))},'fixture-model',32,15)
+assert.equal(counters.plan,mediaCalls.plan,'media generation must not invalidate an unchanged text plan');assert.equal(counters.detail,mediaCalls.detail+1)
+console.log('PASS 上传音频或生成资产图不改变分镜文本断点，仅重做缺失镜头')

@@ -50,7 +50,7 @@ export function useCanvasViewport(flow: { viewport: Ref<CanvasViewport>; getView
     }
     const previous = project.current.canvas.viewport
     if (previous?.x !== viewport.x || previous?.y !== viewport.y || previous?.zoom !== viewport.zoom) {
-      project.setCanvas({ ...project.current.canvas, viewport })
+      project.setCanvasViewport(viewport)
     }
   }
 
@@ -65,10 +65,11 @@ export function useCanvasViewport(flow: { viewport: Ref<CanvasViewport>; getView
     timer = setTimeout(flush, 120)
   }, { deep: true, flush: 'sync' })
 
+  let exitSave: Promise<void> | undefined
   function saveOnPageExit() {
     flush()
     if (ownsProject() && project.dirty) {
-      void project.save().catch(error => console.warn('[canvas] viewport save failed', error))
+      exitSave ??= project.flushForUpdate().catch(error => console.warn('[canvas] viewport save failed', error)).finally(() => { exitSave = undefined })
     }
   }
   function onVisibilityChange() {
@@ -79,7 +80,7 @@ export function useCanvasViewport(flow: { viewport: Ref<CanvasViewport>; getView
     flush()
     if (!ownsProject() || !project.dirty) return
     try {
-      await project.save()
+      await project.flushForUpdate()
     } catch (error) {
       toast.error(`项目保存失败，请重试：${(error as Error)?.message || error}`)
       return false

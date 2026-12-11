@@ -1,3 +1,4 @@
+import { workerStep } from '@/services/executor/workerRuntime'
 import { generationRecord } from './generationRecord'
 import { isNativeH3VideoProfile, isH3WritingProfile } from './nativeH3VideoSettings'
 import type { GenerationRecord } from '@/types'
@@ -1105,7 +1106,7 @@ function buildPrompt(input: VideoGenInput, nativeH3 = input.videoModel !== 'wan-
     ...Array.from({ length: input.referenceAudioBlobs?.length || Number(Boolean(input.referenceAudioBlob)) }, (_, index) => ({ id: `audio-slot-${index}`, kind: 'audio' as const }))
   ]
   // Keep user prose intact; compile references and apply only explicitly requested speech policy.
-  const resolveMentions = (prompt: string) => resolveImageReferenceMentions(compileVideoReferenceTokens(prompt, bindings, nativeH3), count, nativeH3 ? 'h3' : false)
+  const resolveMentions = (prompt: string) => resolveImageReferenceMentions(compileVideoReferenceTokens(prompt, bindings, !nativeH3 && input.videoModel !== 'wan-prime' && input.videoModel !== 'h3-v5' && isWan3VideoProfile(videoConfig(input)) ? 'wan' : nativeH3), count, nativeH3 ? 'h3' : false)
   const source = resolveMentions(input.prompt)
   const policy = inputSpeechPolicy(input)
   if (!nativeH3 || input.audioSync || !source.trim()) return videoPromptWithSpeechPolicy(source, policy)
@@ -1357,7 +1358,7 @@ async function runVideoGeneration(
       if ((input.h3GenMode === 'fl2va' || input.videoGenerationMode === 'first-last') && !isWan3VideoProfile(selected)) {
         throw new Error('[百炼] 当前模型不支持首尾帧，请切换到 Wan 3.0 或其他支持首尾帧的接入')
       }
-      return await dashscopeVideo(selected, { ...input, prompt: videoPromptWithSpeechPolicy(input.prompt, inputSpeechPolicy(input)) }, onProgress)
+      return await dashscopeVideo(selected, { ...input, prompt: buildPrompt(input, false) }, onProgress)
     }
     if (input.audioSync) {
       if (!input.imageBlob || !input.audioBlob) {
@@ -1433,7 +1434,7 @@ const resolvedVideoConfigs = new WeakMap<VideoGenInput, ReturnType<typeof getVid
 function videoConfig(input: VideoGenInput) {
   return resolvedVideoConfigs.get(input) || getVideoConfig(input.videoProfileId)
 }
-export async function generateVideo(input: VideoGenInput, onProgress?: (msg: string) => void): Promise<VideoGenOutput> {
+async function generateVideoLocal(input: VideoGenInput, onProgress?: (msg: string) => void): Promise<VideoGenOutput> {
   const startedAt = performance.now()
   const id = input.videoModel === 'h3-v5' ? input.videoProfileId || autodlVideoProfileId(VIDEO_H3_V5_10S_WORKFLOW_ID) : input.videoProfileId
   if (input.videoModel === 'h3-v5' && !id) throw new Error('内置H3 v5需要配置AutoDL接入，请先配置或选择具体视频接入。')
@@ -1454,8 +1455,11 @@ export async function generateVideo(input: VideoGenInput, onProgress?: (msg: str
   if (issue) throw new Error(issue)
   resolvedVideoConfigs.set(request, cfg)
   if (request.referenceAudioBlob || request.referenceAudioBlobs?.length) {
-    if ((request.referenceAudioBlobs?.length || 1) > 3) throw new Error('H3最多支持3条参考声音，不会丢弃多余声音。')
-    if (request.videoModel === 'wan-prime' || request.videoModel === 'h3-v5' || (workflow ? !workflow.maxAudios : !isNativeH3VideoProfile(cfg))) throw new Error('当前视频模型不支持参考声音，请选择支持声音的H3接入，或移除参考声音。')
+    const wan = request.videoModel !== 'wan-prime' && isWan3VideoProfile(cfg)
+    const limit = wan ? 5 : 3
+    if ((request.referenceAudioBlobs?.length || 1) > limit) throw new Error(`当前接入最多支持${limit}条参考声音。`)
+    if (wan && request.videoGenerationMode !== 'omni') throw new Error('Wan 参考声音需要全能参考模式。')
+    if (request.videoModel === 'wan-prime' || request.videoModel === 'h3-v5' || (!wan && (workflow ? !workflow.maxAudios : !isNativeH3VideoProfile(cfg)))) throw new Error('当前视频模型不支持参考声音，请选择支持声音的H3接入，或移除参考声音。')
     if (request.audioSync || request.h3GenMode === 'fl2va') throw new Error('参考声音需要 H3「参考图」模式，请切换模式或移除参考声音。')
   }
   const record = generationRecord('video', cfg, request)
@@ -1478,3 +1482,5 @@ export async function generateVideo(input: VideoGenInput, onProgress?: (msg: str
     throw error
   } finally { resolvedVideoConfigs.delete(request) }
 }
+
+export const generateVideo = (...args: Parameters<typeof generateVideoLocal>): ReturnType<typeof generateVideoLocal> => workerStep('video',args[0],(resumeId,submitted,signal) => generateVideoLocal({...args[0],signal,resumeTaskId:resumeId || args[0].resumeTaskId,onTaskSubmitted:async id => {await submitted?.(id);await args[0].onTaskSubmitted?.(id)}},args[1]),{paid:true,journal:true,resumable:true,signal:args[0].signal})

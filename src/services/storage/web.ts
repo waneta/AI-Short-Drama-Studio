@@ -1,12 +1,17 @@
+import { executorEnabled,executorWorker } from '@/services/executor/protocol'
+import { mergeProjectChanges } from '@/services/executor/merge'
 /** Web storage is a client of the local disk service. IndexedDB is read only for migration. */
 import { shallowRef } from 'vue'
+import { reconcileSnapshot } from './reconcile'
 import { isDesktop } from '@/services/desktop'
 import * as legacy from './idb'
 import type { Asset, Project, ScriptDoc, LibraryFolder } from '@/types'
-import type { WorkspaceInfo, LegacySnapshot, ImportPlan, DiskProject, AssetUpload } from './workspaceProtocol'
+import type { WorkspaceInfo, LegacySnapshot, ImportPlan, DiskProject, AssetUpload, WorkspaceProjectFolders } from './workspaceProtocol'
 export const workspaceInfo=shallowRef<WorkspaceInfo>()
 const prefix='/__juliu-workspace',header={'X-Juliu-Workspace':'1'}
 let initialization:Promise<void>|undefined
+const projectBases=new Map<string,Project>()
+const clone=<T>(value:T):T=>JSON.parse(JSON.stringify(value))
 async function response(route:string,body?:unknown,method=body===undefined?'GET':'POST'){
   let result:Response
   try{result=await fetch(prefix+route,{method,headers:{...header,...(body!==undefined&&!(body instanceof Blob)?{'Content-Type':'application/json'}:{})},...(body===undefined?{}:{body:body instanceof Blob?body:JSON.stringify(body)})})}
@@ -29,6 +34,7 @@ export function initializeWebWorkspace(onProgress?:(label:string)=>void):Promise
   if(initialization)return initialization
   initialization=(async()=>{
     const info=await request<WorkspaceInfo>('/info');workspaceInfo.value=info
+    if(executorWorker())return
     const marker='juliu:disk-import:'+info.id,client=clientId()
     if(localStorage.getItem(marker)==='done')return
     onProgress?.('正在检查已有项目…')
@@ -56,8 +62,26 @@ export function initializeWebWorkspace(onProgress?:(label:string)=>void):Promise
   return initialization
 }
 async function readyRequest<T>(route:string,body?:unknown):Promise<T>{await initializeWebWorkspace();return request<T>(route,body)}
-export async function saveProject(project:Project){const saved=await readyRequest<DiskProject>('/project',project);project.folderPath=saved.folderPath;(project as DiskProject).storageRevision=saved.storageRevision}
-export async function loadProject(id:string){return (await readyRequest<Project|null>('/project?id='+encodeURIComponent(id)))||undefined}
+export async function saveProject(project:Project){
+ const submitted=clone(project),mergedMode=executorEnabled()||executorWorker()
+ const saved=await readyRequest<DiskProject>('/project',mergedMode?{project:submitted,base:projectBases.get(project.id)}:submitted)
+ if(mergedMode){const result=mergeProjectChanges(submitted,saved,project);reconcileSnapshot(project,result);projectBases.set(project.id,clone(saved))}
+ project.folderPath=saved.folderPath;(project as DiskProject).storageRevision=saved.storageRevision
+}
+export const listProjectFolders=()=>readyRequest<WorkspaceProjectFolders>('/project-folders')
+export async function createProjectInFolder(folderName:string,createFolder:boolean,project:Project){
+ const saved=await readyRequest<DiskProject>('/project/create-in-folder',{folderName,createFolder,project:clone(project)})
+ seedProjectBase(saved)
+ return saved
+}
+export function seedProjectBase(project:Project){projectBases.set(project.id,clone(project))}
+export async function syncProjectFromDisk(project:Project){
+ const saved=await readyRequest<DiskProject|null>('/project?id='+encodeURIComponent(project.id));if(!saved)return
+ if((saved.storageRevision||0)===((project as DiskProject).storageRevision||0))return
+ const base=projectBases.get(project.id)||clone(project),merged=mergeProjectChanges(base,saved,project)
+ reconcileSnapshot(project,merged);(project as DiskProject).storageRevision=saved.storageRevision;projectBases.set(project.id,clone(saved))
+}
+export async function loadProject(id:string){const p=await readyRequest<Project|null>('/project?id='+encodeURIComponent(id));if(p)seedProjectBase(p);return p||undefined}
 export const listProjects=()=>readyRequest<Project[]>('/projects')
 export async function deleteProject(id:string){await readyRequest('/project/delete',{id})}
 export async function listAssets(){return readyRequest<Asset[]>('/assets?library=0')}

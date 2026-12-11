@@ -154,7 +154,7 @@ onBeforeUnmount(() => {
     </div>
     <div class="ref-list">
       <div
-        v-for="slot in slots"
+        v-for="(slot, index) in slots"
         :key="slot.id"
         class="ref-item"
         :class="{ locked: slot.locked }"
@@ -167,7 +167,7 @@ onBeforeUnmount(() => {
           @click="openLightbox(urls[slot.id])"
         />
         <div v-else class="ph">图</div>
-        <em>{{ slot.label }}</em>
+        <em>{{ shot && (mode === 'image' || mode === 'board') ? (index + 1) + ' · ' : '' }}{{ slot.label }}</em>
         <button
           type="button"
           class="del nodrag nopan nowheel"

@@ -1,3 +1,4 @@
+import { workerStep } from '@/services/executor/workerRuntime'
 /**
  * 素材 store
  *
@@ -33,13 +34,20 @@ export const useAssetsStore = defineStore('assets', () => {
   const images = computed(() => all.value.filter((a) => a.kind === 'image'))
   const videos = computed(() => all.value.filter((a) => a.kind === 'video'))
 
-  /** 刷新列表 */
-  async function refresh() {
-    all.value = await listAssets()
+  let refreshPromise: Promise<void> | undefined
+  let refreshedAt = 0
+  /** Explicit refreshes remain immediate; concurrent route/mount requests share one read. */
+  function refresh(): Promise<void> {
+    if (refreshPromise) return refreshPromise
+    refreshPromise = listAssets().then(items => { all.value = items; refreshedAt = Date.now() }).finally(() => { refreshPromise = undefined })
+    return refreshPromise
+  }
+  function ensureLoaded(): Promise<void> {
+    return refreshedAt && Date.now() - refreshedAt < 15_000 ? Promise.resolve() : refresh()
   }
 
   /** 添加素材（AI 生成或上传） */
-  async function add(
+  async function addLocal(
     blob: Blob,
     kind: Asset['kind'],
     source: Asset['source'],
@@ -113,6 +121,8 @@ export const useAssetsStore = defineStore('assets', () => {
     all.value = [asset, ...all.value.filter((item) => item.id !== asset.id)]
     return asset
   }
+
+  const add = (...args: Parameters<typeof addLocal>) => workerStep('asset', {blob:args[0],kind:args[1],source:args[2],projectId:args[3]?.projectId,prompt:args[3]?.prompt},() => addLocal(...args))
 
   function guessMime(kind: Asset['kind']): string {
     return kind === 'image' ? 'image/png' : kind === 'video' ? 'video/mp4' : 'audio/mpeg'
@@ -249,6 +259,7 @@ export const useAssetsStore = defineStore('assets', () => {
     images,
     videos,
     refresh,
+    ensureLoaded,
     add,
     getUrl,
     getThumbUrl,

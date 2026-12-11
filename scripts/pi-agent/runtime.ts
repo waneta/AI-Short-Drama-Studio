@@ -14,7 +14,7 @@ import { transcriptBinding, transcriptMatches, type TranscriptBinding } from './
 interface Binding { sessionFile: string; inProgress: boolean; updatedAt: number; historyRevision?: number; transcript?: TranscriptBinding }
 interface Pending { finish(result?: PiToolResult, error?: Error): void }
 interface Run { token: string; controller: AbortController; pending: Map<string, Pending> }
-export interface RuntimeOptions { root: string; bundledTools: string; resolveWorkspace?: (input: PiRunInput) => Promise<string> }
+export interface RuntimeOptions { root: string; bundledTools: string; pinnedTools?: { directory: string; settingsFile: string }; resolveWorkspace?: (input: PiRunInput) => Promise<string> }
 const idValid = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 200
 export function validateRun(input: PiRunInput) {
   if (!input || !['agent', 'text'].includes(input.kind) || ![input.clientId, input.projectId, input.conversationId].every(idValid)) throw Error('缺少有效项目或会话标识')
@@ -49,7 +49,7 @@ export class PiAgentRuntime {
   private runs = new Map<string, Run>()
   constructor(readonly options: RuntimeOptions) {
     privateDirectory(options.root)
-    this.tools = new ToolManager(options.root, options.bundledTools)
+    this.tools = new ToolManager(options.root, options.bundledTools, options.pinnedTools)
   }
   cancel(runId: string, token: string) {
     const run = this.runs.get(runId)

@@ -1,3 +1,4 @@
+import { shotImagePromptDraft, shotImagePromptEdit, shotPromptSource } from '@/utils/nodePrompt'
 import { useProjectStore } from '@/stores'
 import type { CanvasNode, Project } from '@/types'
 
@@ -30,5 +31,10 @@ export function nodePromptEditor(p: Project, n: CanvasNode, frame?: PromptFrame)
   if (n.type === 'shotVideo') return { text: shot.compiledVideoPrompt ?? '', write: (text: string) => store.setShotVideoPrompt(shot.id, text) }
   const field = n.type === 'shotBoard' ? 'boardPrompt' : n.type === 'shotImage' ? 'imagePrompt'
     : n.type === 'audio' ? 'voiceover' : n.type === 'shotFrames' && frame ? (frame === 'start' ? 'startFramePrompt' : 'endFramePrompt') : undefined
-  if (field) return { text: shot[field] ?? '', write: (text: string) => store.updateShot(shot.id, { [field]:text }) }
+  if (field === 'voiceover') return { text: shot.voiceover ?? '', write: (text: string) => store.updateShot(shot.id, { voiceover: text }) }
+  if (field) {
+    const source = shotPromptSource(p, shot, field)
+    const draft = shotImagePromptDraft(source.shot, source.project, field)
+    return { text: draft.text, write: (text: string) => store.updateShot(shot.id, shotImagePromptEdit(shot, field, text, draft.ids)) }
+  }
 }

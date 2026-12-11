@@ -3,11 +3,10 @@ import { BRAND } from '@/config/brand'
 import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useToastStore, useLibraryStore, LIBRARY_PUBLIC_ID } from '@/stores'
-import GlassCard from '@/components/common/GlassCard.vue'
 import GradientButton from '@/components/common/GradientButton.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import Tag from '@/components/common/Tag.vue'
 import HomeIcon from '@/components/common/HomeIcon.vue'
+import ProjectFolderDialog from '@/components/common/ProjectFolderDialog.vue'
 import { isDesktop, desktop } from '@/services/desktop'
 import { pickCoverAssetId, projectCoverUrl } from '@/services/storage'
 import { pickLocalFiles } from '@/utils/pickLocalFiles'
@@ -19,6 +18,7 @@ const toast = useToastStore()
 
 const search = ref('')
 const creating = ref(false)
+const projectFolderDialog = ref<InstanceType<typeof ProjectFolderDialog>>()
 
 const covers = ref<Record<string, string>>({})
 const library = useLibraryStore()
@@ -34,7 +34,9 @@ const renameDraft = ref('')
 const creatingFolder = ref(false)
 
 onMounted(async () => {
-  await project.refreshList()
+  document.addEventListener('pointerdown', closeProjectMenus)
+  document.addEventListener('keydown', handleProjectMenuKeydown)
+  await project.ensureListLoaded()
   await library.refresh()
   await loadLibraryThumbs()
 })
@@ -83,6 +85,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', closeProjectMenus)
+  document.removeEventListener('keydown', handleProjectMenuKeydown)
   for (const url of Object.values(covers.value)) revokeCover(url)
 })
 
@@ -107,6 +111,25 @@ const totalDuration = computed(() => {
   return total
 })
 
+function closeProjectMenus(event?: PointerEvent) {
+  document.querySelectorAll<HTMLDetailsElement>('.proj-menu[open]').forEach((menu) => {
+    if (!event || !menu.contains(event.target as Node)) menu.open = false
+  })
+}
+
+function handleProjectMenuKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  document.querySelectorAll<HTMLDetailsElement>('.proj-menu[open]').forEach((menu) => {
+    if (menu.contains(document.activeElement)) menu.querySelector('summary')?.focus()
+    menu.open = false
+  })
+}
+
+function handleProjectMenuFocusout(event: FocusEvent) {
+  const menu = event.currentTarget as HTMLDetailsElement
+  if (!menu.contains(event.relatedTarget as Node | null)) menu.open = false
+}
+
 function openProject(id: string) {
   project.load(id).then(() => {
     const mode = project.current?.pipelineMode
@@ -125,6 +148,7 @@ function goClassicFlow() {
 }
 
 function openProjectAs(id: string, target: 'studio' | 'script') {
+  closeProjectMenus()
   project.load(id).then(() => {
     const mode = project.current?.pipelineMode
     if (mode === 'smart-speech') {
@@ -135,8 +159,9 @@ function openProjectAs(id: string, target: 'studio' | 'script') {
   })
 }
 
-/** 新建：不再弹选项，直接开一张新画布 */
+/** Web 先选择项目目录，桌面保留原生存储流程。 */
 async function quickCreate() {
+  if (!isDesktop()) { projectFolderDialog.value?.open(); return }
   if (creating.value) return
   creating.value = true
   try {
@@ -167,12 +192,14 @@ async function quickCreate() {
 }
 
 function deleteProject(id: string) {
+  closeProjectMenus()
   if (!confirm('确定要删除该项目吗？素材也会被一起删除。')) return
   project.remove(id)
   toast.success('项目已删除')
 }
 
 async function openProjectFolder(projectId?: string) {
+  closeProjectMenus()
   if (!isDesktop()) return
   const target = projectId
     ? project.allProjects.find((item) => item.id === projectId)
@@ -211,7 +238,7 @@ async function openQuickEditor() {
 
 function fmtDate(ts: number) {
   const d = new Date(ts)
-  return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 function fmtDuration(sec: number) {
@@ -369,6 +396,7 @@ async function moveSelectedLibrary() {
 
 <template>
   <div class="home">
+    <ProjectFolderDialog ref="projectFolderDialog" @selected="openProject" />
     <div class="hero">
       <div class="hero-glow" aria-hidden="true" />
       <div class="hero-content">
@@ -385,15 +413,15 @@ async function moveSelectedLibrary() {
           </div>
         </div>
         <div class="hero-actions" aria-label="创作工具">
-          <GradientButton size="lg" :loading="creating" :disabled="creating" @click="quickCreate">
-            <template #icon><HomeIcon name="plus" :size="18" /></template>
-            新建
+          <GradientButton class="home-create" size="md" :loading="creating" :disabled="creating" @click="quickCreate">
+            <template #icon><HomeIcon name="plus" :size="16" /></template>
+            新建项目
           </GradientButton>
-          <GradientButton size="lg" type="secondary" @click="openQuickEditor">
+          <GradientButton v-if="false" size="lg" type="secondary" @click="openQuickEditor">
             <template #icon><HomeIcon name="scissors" :size="18" /></template>
             视频剪辑
           </GradientButton>
-          <GradientButton size="lg" type="secondary" @click="router.push({ name: 'smart-speech', query: { new: '1' } })">
+          <GradientButton v-if="false" size="lg" type="secondary" @click="router.push({ name: 'smart-speech', query: { new: '1' } })">
             <template #icon><HomeIcon name="mic" :size="18" /></template>
             智能口播
           </GradientButton>
@@ -496,99 +524,31 @@ async function moveSelectedLibrary() {
       </EmptyState>
 
       <div v-else class="grid">
-        <GlassCard
-          v-for="p in filteredProjects"
-          :key="p.id"
-          hoverable
-          padding="none"
-          class="proj"
-          tabindex="0"
-          role="group"
-          :aria-label="`项目：${p.name}`"
-          @keydown.enter.self="openProject(p.id)"
-          @keydown.space.self.prevent="openProject(p.id)"
-          @click="openProject(p.id)"
-        >
-          <div class="proj-thumb">
-            <img v-if="covers[p.id]" class="proj-cover" :src="covers[p.id]" alt="" loading="lazy" decoding="async" />
-            <div v-else class="proj-thumb-grad" :data-style="p.script?.style || 'cinematic'" />
-            <div v-if="!covers[p.id]" class="proj-thumb-overlay">
-              <div class="proj-thumb-icon">
-                <img :src="BRAND.mark" alt="" width="40" height="40" />
-                <span>故事，正待发生</span>
-              </div>
-            </div>
-            <div class="proj-open">
-              <button
-                type="button"
-                class="open-btn primary"
-                title="在无限画布里继续"
-                @click.stop="openProjectAs(p.id, 'studio')"
-              >
-                画布<em>→</em>
-              </button>
-              <button
-                type="button"
-                class="open-btn"
-                title="按 剧本 → 分镜 → 图片 → 视频 → 剪辑 的分步流程继续"
-                @click.stop="openProjectAs(p.id, 'script')"
-              >
-                经典步骤<em>→</em>
-              </button>
-            </div>
-            <div class="proj-meta-top">
-              <Tag v-if="p.pipelineMode === 'remake'" type="warning" size="sm">复刻</Tag>
-              <Tag v-else-if="p.pipelineMode === 'img2video'" type="info" size="sm">自由模式</Tag>
-              <Tag v-else-if="p.pipelineMode === 'smart-speech'" type="success" size="sm">智能口播</Tag>
-              <Tag v-else-if="p.pipelineMode === 'drama'" type="accent" size="sm">AI 短剧 · {{ p.chapters?.length || 0 }} 章</Tag>
-              <Tag v-if="p.shots.length > 0" type="accent" size="sm">
-                <HomeIcon name="film" :size="12" />{{ p.shots.length }} 个分镜
-              </Tag>
-              <Tag
-                v-if="p.shots.some((s) => s.imageAssetId)"
-                type="info"
-                size="sm"
-              >
-                <HomeIcon name="image" :size="12" />{{ p.shots.filter((s) => s.imageAssetId).length }} 张图
-              </Tag>
-              <Tag
-                v-if="p.shots.some((s) => s.videoAssetId)"
-                type="success"
-                size="sm"
-              >
-                <HomeIcon name="video" :size="12" />{{ p.shots.filter((s) => s.videoAssetId).length }} 段视频
-              </Tag>
-            </div>
-          </div>
-          <div class="proj-info">
-            <div class="proj-name" :title="p.name">{{ p.name }}</div>
-            <div class="proj-topic" :title="p.script?.topic || ''">
-              {{ p.script?.topic || '尚未添加故事简介' }}
-            </div>
-            <div class="proj-bottom">
+        <article v-for="p in filteredProjects" :key="p.id" class="proj">
+          <button type="button" class="proj-main" :aria-label="`打开项目：${p.name}`" @click="openProject(p.id)">
+            <span class="proj-thumb" aria-hidden="true">
+              <img v-if="covers[p.id]" class="proj-cover" :src="covers[p.id]" alt="" loading="lazy" decoding="async" @error="delete covers[p.id]" />
+              <HomeIcon v-else name="folder" :size="22" />
+            </span>
+            <span class="proj-info">
+              <span class="proj-name" :title="p.name">{{ p.name }}</span>
               <span class="proj-date">更新于 {{ fmtDate(p.updatedAt) }}</span>
-              <div class="proj-actions" @click.stop>
-                <button
-                  v-if="isDesktop()"
-                  class="proj-folder"
-                  :disabled="!p.folderPath"
-                  :title="p.folderPath ? '打开项目目录' : '该项目没有本地目录记录'"
-                  @click="openProjectFolder(p.id)"
-                >
-                  <HomeIcon name="folder" :size="16" />
-                </button>
-                <button
-                  class="proj-del"
-                  :aria-label="`删除项目：${p.name}`"
-                  title="删除"
-                  @click="deleteProject(p.id)"
-                >
-                  <HomeIcon name="trash" :size="16" />
-                </button>
-              </div>
+            </span>
+          </button>
+          <details class="proj-menu" name="project-actions" @focusout="handleProjectMenuFocusout">
+            <summary class="proj-menu-trigger" :aria-label="`项目操作：${p.name}`" title="项目操作">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="12" r="1.7" /><circle cx="12" cy="12" r="1.7" /><circle cx="19" cy="12" r="1.7" />
+              </svg>
+            </summary>
+            <div class="proj-menu-items">
+              <button type="button" @click="openProjectAs(p.id, 'studio')"><HomeIcon name="canvas" :size="16" />打开画布</button>
+              <button type="button" @click="openProjectAs(p.id, 'script')"><HomeIcon name="wand" :size="16" />经典步骤</button>
+              <button v-if="isDesktop()" type="button" :disabled="!p.folderPath" :title="p.folderPath ? '打开项目目录' : '该项目没有本地目录记录'" @click="openProjectFolder(p.id)"><HomeIcon name="folder" :size="16" />打开项目目录</button>
+              <button type="button" class="danger" @click="deleteProject(p.id)"><HomeIcon name="trash" :size="16" />删除项目</button>
             </div>
-          </div>
-        </GlassCard>
+          </details>
+        </article>
       </div>
       </div>
 
@@ -783,17 +743,21 @@ min-height: 42px;
   box-shadow: none;
   transition: background 0.16s, color 0.16s, border-color 0.16s;
 }
-.hero-actions :deep(.type-primary) {
-min-width: 108px;
-  margin-right: 12px;
-  background: #a7baff;
-  box-shadow: inset 0 1px 0 #ffffff35, 0 3px 8px #00000020;
-  border-color: #b8c7ff;
-  color: #171e38;
-  font-weight: 650;
+.hero-actions :deep(.home-create) {
+  min-width: 116px;
+  min-height: 38px;
+  margin-right: 8px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: #a7baff0d;
+  border-color: #a7baff5c;
+  color: #c6d2ff;
+  font-weight: 600;
 }
-.hero-actions :deep(.type-primary:hover:not(:disabled)) {
-background: #bbcbff; border-color: #cad5ff;
+.hero-actions :deep(.home-create:hover:not(:disabled)) {
+  background: #a7baff1a;
+  border-color: #a7baff9c;
+  color: #e0e7ff;
 }
 .hero-actions :deep(.type-secondary) {
 background: transparent; border-color: transparent;
@@ -925,185 +889,94 @@ display: grid;
   gap: 20px;
 }
 .proj {
-cursor: pointer;
-  overflow: hidden;
-  padding: 6px 6px 0;
-  border-radius: 13px !important;
-  border-color: #2c2e36 !important;
-  box-shadow: 0 2px 4px #00000012 !important;
-  background: #191b20 !important;
-  transition: border-color 0.18s, transform 0.18s, box-shadow 0.18s !important;
+  position: relative;
+  min-width: 0;
+  border: 1px solid #ffffff12;
+  border-radius: 12px;
+  background: #191e28;
+  transition: border-color .18s, box-shadow .18s;
 }
-.proj:hover,
-.proj:focus-within {
-transform: translateY(-2px) !important;
-  border-color: #626d8b !important;
-  box-shadow: 0 8px 24px #00000030 !important;
-  background: #1c1f26 !important;
+.proj:hover, .proj:focus-within { border-color: #879dcc66; box-shadow: 0 4px 18px #00000024; }
+.proj:has(.proj-menu[open]) { z-index: 2; }
+.proj-main {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 172px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  isolation: isolate;
 }
 .proj-thumb {
-position: relative;
-  aspect-ratio: 16/9;
-  border-radius: 8px;
-  background: #22262f;
-  overflow: hidden;
-}
-.proj-cover {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
   display: block;
-  transition: transform 0.4s ease;
+  background: linear-gradient(135deg, #252d3b 0%, #1d222c 55%, #171b23 100%);
+  color: #9aaaca;
 }
-.proj:hover .proj-cover {
-  transform: scale(1.04);
-}
-.proj-thumb-grad {
-position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(ellipse at 70% 110%, #59638124, transparent 60%),
-    linear-gradient(145deg, #272b36, #20232b 60%, #262c39);
-}
-.proj:nth-child(4n + 2) .proj-thumb-grad { background: linear-gradient(140deg, #30302f, #232426 65%, #302d2c); }
-.proj:nth-child(4n + 3) .proj-thumb-grad { background: linear-gradient(145deg, #253236, #20282d 65%, #283139); }
-.proj-thumb-grad::after { content: ''; position: absolute; width: 150%; height: 100%; left: -25%; top: 55%; border: 1px solid #b1bed712; border-radius: 50%; box-shadow: 0 -16px 0 -1px #8996ae07, 0 -32px 0 -1px #8996ae05; transform: rotate(-16deg); }
-.proj-thumb-overlay {
+.proj-thumb::after {
+  content: '';
   position: absolute;
   inset: 0;
+  background: linear-gradient(180deg, #10141c08 0%, #10141c24 25%, #11151dd9 64%, #11151df5 100%);
+}
+.proj-thumb :deep(svg) { position: absolute; top: 18px; left: 17px; opacity: .55; }
+.proj-cover { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center 35%; opacity: .65; filter: saturate(.8); transition: opacity .18s; }
+.proj:hover .proj-cover, .proj:focus-within .proj-cover { opacity: .82; }
+.proj-info { position: absolute; left: 16px; right: 16px; bottom: 14px; z-index: 1; display: flex; flex-direction: column; gap: 7px; }
+.proj-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: #f0f2f8;
+  font-size: 16px;
+  font-weight: 550;
+  line-height: 22px;
+  letter-spacing: .1px;
+}
+.proj-date { display: block; color: #98a1b3; font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; }
+.proj-menu { position: absolute; top: 10px; right: 10px; }
+.proj-menu-trigger {
   display: flex;
+  width: 32px;
+  height: 32px;
   align-items: center;
   justify-content: center;
-}
-.proj-thumb-icon {
-display: flex; flex-direction: column; align-items: center; gap: 10px;
-}
-.proj-thumb-icon img {
-display: block; opacity: 0.55; filter: grayscale(0.35);
-}
-.proj-thumb-icon span { font-size: 10px; color: #8e97a9; letter-spacing: 2px; }
-.proj-open {
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-start;
-  gap: 8px;
-  padding: 12px 14px;
-  opacity: 0;
-  background: linear-gradient(to top, rgba(10, 11, 15, 0.72), transparent 58%);
-  transition: opacity 0.2s;
-}
-.proj:hover .proj-open,
-.proj:focus-within .proj-open {
-  opacity: 1;
-}
-.open-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 11px;
-  border: 1px solid var(--color-border);
-  border-radius: 99px;
-  background: rgba(16, 18, 24, 0.55);
-  backdrop-filter: blur(4px);
-  color: var(--color-text-2);
-  font-size: 11px;
-  letter-spacing: 0.04em;
+  list-style: none;
+  border: 1px solid #ffffff1a;
+  border-radius: 7px;
+  background: #181a20e8;
+  color: #e0e3eb;
   cursor: pointer;
-  transition: all 0.15s;
 }
-.open-btn:hover {
-  border-color: rgba(126, 180, 255, 0.6);
-  background: rgba(126, 180, 255, 0.16);
-  color: #eaf0ff;
+.proj-menu-trigger::-webkit-details-marker { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .proj-menu-trigger { opacity: 0; transition: opacity 0.16s; }
+  .proj:hover .proj-menu-trigger, .proj:focus-within .proj-menu-trigger, .proj-menu[open] .proj-menu-trigger { opacity: 1; }
 }
-.open-btn.primary {
-  border-color: rgba(126, 180, 255, 0.5);
-  background: rgba(126, 180, 255, 0.2);
-  color: #dce6ff;
-}
-.open-btn.primary:hover {
-  background: rgba(126, 180, 255, 0.3);
-}
-.proj-open em {
-  font-style: normal;
-}
-.proj-meta-top {
+.proj-menu-items {
   position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  z-index: 2;
-}
-.proj-info {
-padding: 15px 10px 11px;
-}
-.proj-name {
-font-size: 14px;
-  font-weight: 550;
-  line-height: 1.5;
-  color: #e6e8ef;
-  margin-bottom: 5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.proj-topic {
-font-size: 12px;
-  line-height: 1.5;
-  color: #9298a5;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-bottom: 13px;
-}
-.proj-bottom {
-display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border-top: 1px solid #ffffff08;
-  padding-top: 8px;
-}
-.proj-date {
-font-size: 10px; color: #808896; font-variant-numeric: tabular-nums;
-}
-.proj-actions {
-  display: flex;
-  gap: 2px;
-}
-.proj-del,
-.proj-folder {
-  display: inline-flex;
+  top: 38px;
+  right: 0;
+  width: 168px;
   padding: 5px;
-  border: none;
-  background: transparent;
-  border-radius: 6px;
-  opacity: 0.5;
-  color: var(--color-text-2);
-  cursor: pointer;
-  transition: all 0.15s;
+  border: 1px solid #3b3e47;
+  border-radius: 9px;
+  background: #23252b;
+  box-shadow: 0 8px 24px #00000050;
 }
-.proj-del:hover {
-  opacity: 1;
-  background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
-}
-.proj-folder:hover:not(:disabled) {
-  opacity: 1;
-  background: rgba(126, 180, 255, 0.14);
-  color: #a9c8ff;
-}
-.proj-folder:disabled {
-  opacity: 0.2;
-  cursor: not-allowed;
-}
+.proj-menu-items button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 36px; padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: #d2d5dd; text-align: left; font-size: 12px; cursor: pointer; }
+.proj-menu-items button:hover { background: #ffffff0b; }
+.proj-menu-items button:disabled { color: #6e737f; cursor: not-allowed; }
+.proj-menu-items .danger { margin-top: 4px; border-top: 1px solid #ffffff0a; border-radius: 0 0 5px 5px; color: #ef9696; }
 
 .modal-mask {
   position: fixed;
@@ -1713,21 +1586,7 @@ font-size: 10px; color: #808896; font-variant-numeric: tabular-nums;
 .lib-meta button:hover {
   color: var(--color-error);
 }
-.proj-meta-top :deep(.tag) {
-gap: 4px;
-  padding: 2px 6px;
-  border: 1px solid #ffffff12;
-  border-radius: 5px;
-  background: rgba(19, 23, 31, 0.84);
-  backdrop-filter: blur(8px);
-  font-weight: 500;
-  color: #e0e6f2;
-}
-.proj-meta-top :deep(.type-info) { color: #b6d7ff; }
-.proj-meta-top :deep(.type-success) { color: #9be3c2; }
-.proj-meta-top :deep(.type-warning) { color: #f4d391; }
-.home :is(button, input, .proj):focus-visible { outline: 2px solid #a4c8ff; outline-offset: 3px; }
-@media (hover: none) { .proj-open { opacity: 1; } }
+.home :is(button, input, summary):focus-visible { outline: 2px solid #a4c8ff; outline-offset: 3px; }
 @media (prefers-reduced-motion: reduce) {
   .home *, .home *::before, .home *::after { transition: none !important; animation: none !important; }
 }
@@ -1746,7 +1605,7 @@ gap: 4px;
   .brand-positioning { font-size: 11px; letter-spacing: 0.6px; }
   .hero-actions { gap: 8px; margin-bottom: 22px; }
   .hero-actions :deep(.grad-btn) { padding-inline: 12px; }
-  .hero-actions :deep(.type-primary) { min-width: 92px; margin-right: 0; }
+  .hero-actions :deep(.home-create) { min-width: 108px; margin-right: 0; }
   .hero-heading { margin-bottom: 24px; }
   .grid { gap: 16px; }
   .lib-card.is-audio { grid-column: auto; }

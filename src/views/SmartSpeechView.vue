@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { shouldDelegate,remoteWorkflow } from '@/services/executor/client'
+import { beginOperation } from '@/services/taskActivity'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import GlassCard from '@/components/common/GlassCard.vue'
@@ -442,6 +444,13 @@ function writeFlow(flow: SpeechWorkflow) {
 }
 
 async function buildBaseline() {
+  if(shouldDelegate()){
+    if(building.value)return
+    building.value=true;generationController.value=new AbortController()
+    try{await remoteWorkflow('speech.buildSpeechWorkflow',[generationController.value.signal]);toast.success('口播工程已保存')}
+    catch(e:any){toast.error(e.message)}finally{building.value=false;generationController.value=null}
+    return
+  }
   if (building.value) {
     toast.info('正在生成，请稍候')
     return
@@ -456,6 +465,7 @@ async function buildBaseline() {
     toast.warn('口播素材状态丢失。请点右上角「新建口播项目」重新上传素材。')
     return
   }
+  const finishOperation = beginOperation('数字人口播与基础工程')
   building.value = true
   writeFlow({
     ...flow,
@@ -556,6 +566,7 @@ async function buildBaseline() {
   } finally {
     building.value = false
     generationController.value = null
+    finishOperation()
   }
 }
 

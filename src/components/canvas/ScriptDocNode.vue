@@ -4,7 +4,7 @@ import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { useProjectStore, useScriptsStore, useSettingsStore, useToastStore } from '@/stores'
 import { llmChoiceKey, llmModelGroups, parseLlmChoiceKey } from '@/stores/settings'
 import { runScriptNode } from '@/services/canvas/runner'
-import { isNodeRunning } from '@/services/canvas/jobs'
+import { isNodeRunning, nodeJobProgress, nodeJobStartedAt, canCancelNodeJob, isNodeCancelling, cancelNodeJob } from '@/services/canvas/jobs'
 import {
   applyProjectPlayMarkdown,
   composeProjectPlayMarkdown,
@@ -608,7 +608,8 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
       剧本已确认。仍可点「续写」往后加场，或点「编辑」改字；改完需重新确认。
     </div>
     <p v-if="nodeMeta?.error" class="sdoc-err">{{ nodeMeta.error }}</p>
-    <NodeBusyOverlay v-if="generating" label="生成中" />
+    <NodeBusyOverlay v-if="generating" :label="nodeJobProgress(id) || '正在执行…'" :started-at="nodeJobStartedAt(id)"
+      :cancelable="canCancelNodeJob(id)" :cancelling="isNodeCancelling(id)" @cancel="cancelNodeJob(id)" />
     <Handle id="out" type="source" :position="Position.Right" class="hndl" />
     <button v-if="selected && !editing" type="button" class="sdoc-link nodrag nopan"
       aria-label="从剧本追加节点" title="从剧本追加图片、视频或音频节点"

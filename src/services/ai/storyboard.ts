@@ -1,6 +1,6 @@
 import { generatePlannedStoryboard } from './plannedStoryboard'
 import { sceneDesignSystem, designScenes, normalizeSceneDesign, applySceneDesign } from './sceneDesign'
-import { assetDesignSystem, designAssets, normalizeAssetDesign, applyAssetDesign } from './assetDesign'
+import { assetDesignSystem, designAssets, normalizeAssetDesign, applyAssetDesign, assetInputKey, prepareAssetDesigns, completeAssetDesign, hasAssetDirection } from './assetDesign'
 import { assetStyleBrief } from '@/utils/assetSheetPrompt'
 /**
  * 分镜生成服务
@@ -77,12 +77,13 @@ export interface StoryboardInput {
   onExtractStage?: (
     stage: 'subjects' | 'scenes' | 'shots',
     partial: StoryboardResult,
-    meta?: { partial?: boolean; completed?: number; total?: number }
+    meta?: { partial?: boolean; completed?: number; total?: number; phase?: 'roster' | 'design' }
   ) => void | Promise<void>
   /** 失败重试时从未完成的阶段继续，避免重复提炼已落库内容。 */
   extractStartAt?: 'subjects' | 'scenes' | 'shots'
   /** 一次用户操作只完成一个阶段。 */
   extractStopAfter?: 'subjects' | 'scenes' | 'shots'
+  existingAssetExtraction?: import('@/types').AssetExtractionCheckpoint
   existingProps?: StoryProp[]
   existingSubjects?: Subject[]
   existingAssetArtDirection?: import('@/types').AssetArtDirection
@@ -194,6 +195,7 @@ export interface StoryboardShot {
 }
 
 export interface StoryboardResult {
+  assetExtractionCheckpoint?: import('@/types').AssetExtractionCheckpoint
   assetArtDirection?: import('@/types').AssetArtDirection
   props?: StoryProp[]
   /** 项目级整体氛围（中文，1-2 段） */
@@ -952,7 +954,12 @@ async function realStoryboard(
 先从文案里列出所有会在画面中出现的人/动物（subjects）和地点（scenes）。每个有名字、有台词或有动作的人都必须单独列一个 subject，不能把配角合并成一个“主角”。
 同一人全片同一套外貌：名字、年龄、发型、衣服、配饰不要变着写。`
 
-  if (input.productImages?.length) {
+  const rosterKey = input.mode === 'extract' && (input.extractStartAt || 'subjects') === 'subjects'
+    ? await assetInputKey({version:1,content:input.content?.trim(),topic:input.topic,style:input.style,keywords:input.keywords,images:input.productImages||[],skill:input.skillPrompt||'',model:resolvePlayModel(input)||getLlmConfig().model,endpoint:getLlmConfig().baseUrl}) : ''
+  const cachedRoster = rosterKey && input.existingAssetExtraction?.version===1 && input.existingAssetExtraction.inputKey===rosterKey ? input.existingAssetExtraction : undefined
+  let referenceAnalysis = cachedRoster?.referenceAnalysis || ''
+  if (referenceAnalysis) productNote += `\n\n【视觉工具识别结果（只作事实依据）】\n${referenceAnalysis}`
+  if (input.productImages?.length && !cachedRoster) {
     log(`→ 调用视觉工具分析 ${input.productImages.length} 张参考图`)
     onProgress?.(`先识别 ${input.productImages.length} 张参考图；看完再按人物 → 场景 → 分镜分步提炼…`)
     const visualContent: LLMContentPart[] = [
@@ -978,7 +985,8 @@ async function realStoryboard(
       signal: input.signal,
       timeoutMs: 60_000
     })
-    productNote += `\n\n【视觉工具识别结果（只作事实依据）】\n${visual.content.slice(0, 8_000)}`
+    referenceAnalysis = visual.content.slice(0,8_000)
+    productNote += `\n\n【视觉工具识别结果（只作事实依据）】\n${referenceAnalysis}`
   }
 
   const stylePriority = buildStylePriorityBlock(input)
@@ -1100,46 +1108,57 @@ ${stylePriority}
     }
 
     if (stageOrder[startAt] <= stageOrder.subjects) {
-      onProgress?.('第 1/3 步：提炼人物和反复出现的道具…')
-      const candidates = extractSubjectsFromPlay(play).map(({ name, description, role }) => ({ name, description, role }))
-      onProgress?.('正在统一分类人物、动物和道具，并补全角色设定…')
-      subjectPart = await runPart(
-        '人物与道具', subjectSystem, 8000, PLAY_LLM_TIMEOUT_MS,
-        hasExtractedAssetLists,
-        '上一轮资产 JSON 不完整。请重新输出 subjects 和 props 两个数组。每个角色必须有 name 和 kind（person/animal/other）；道具不能放入 subjects，没有道具也要输出 props:[]。',
-        `${common}\n\n本地解析的候选线索（不是已确认的分类，请核对全文、补齐遗漏）：\n${JSON.stringify(candidates)}`
-      )
-      const classified = partitionExtractedAssets(subjectPart.raw, play)
-      if (!classified.subjects.length) throw new Error('提炼人物失败：没有确认到人物或动物；此前节点保持不变，请检查剧本或重试')
-      if (classified.movedToProps.length) {
-        onProgress?.(`已纠正物件分类：${classified.movedToProps.join('、')}，按道具规则处理`)
+      let facts: {subjects:Subject[];props:StoryProp[]}
+      if(cachedRoster){
+        facts=JSON.parse(JSON.stringify({subjects:cachedRoster.subjects,props:cachedRoster.props}))
+        onProgress?.(`剧本与提炼输入未变，复用已确认名单（${facts.subjects.length} 个角色、${facts.props.length} 个道具）`)
+      }else{
+        onProgress?.('阶段 1/2：正在提取、分类人物与道具…')
+        const candidates = extractSubjectsFromPlay(play).map(({ name, description, role }) => ({ name, description, role }))
+        subjectPart = await runPart(
+          '人物与道具', subjectSystem, 8000, PLAY_LLM_TIMEOUT_MS,
+          hasExtractedAssetLists,
+          '上一轮资产 JSON 不完整。请重新输出 subjects 和 props 两个数组。每个角色必须有 name 和 kind（person/animal/other）；道具不能放入 subjects，没有道具也要输出 props:[]。',
+          `${common}\n\n本地解析的候选线索（不是已确认的分类，请核对全文、补齐遗漏）：\n${JSON.stringify(candidates)}`
+        )
+        const classified = partitionExtractedAssets(subjectPart.raw, play)
+        if (!classified.subjects.length) throw new Error('提炼人物失败：没有确认到人物或动物；此前节点保持不变，请检查剧本或重试')
+        if(classified.movedToProps.length)onProgress?.(`已纠正物件分类：${classified.movedToProps.join('、')}，按道具规则处理`)
+        const normalized=normalizeStoryboard({subjects:classified.subjects,scenes:[],shots:[]},
+          {style:input.style,topic:input.topic,content:input.content,keywords:input.keywords,maxShotDuration:input.maxShotDuration,subjectLimit:classified.subjects.length})
+        facts={subjects:normalized.subjects||[],props:classified.props}
       }
-      const normalized = normalizeStoryboard(
-        { subjects: classified.subjects, scenes: [], shots: [] },
-        { style: input.style, topic: input.topic, content: input.content, keywords: input.keywords, maxShotDuration: input.maxShotDuration, subjectLimit: classified.subjects.length }
-      )
-      let props = classified.props
-      const assets = designAssets(normalized.subjects || [], props)
-      onProgress?.('名单已确认，正在统一美术方向并设计人物、动物与道具…')
-      const designPart = await runPart(
-        '资产美术设计', assetDesignSystem, Math.min(24000, Math.max(8000, assets.length * 1100)), PLAY_LLM_TIMEOUT_MS,
-        raw => { try { normalizeAssetDesign(raw, assets, play); return true } catch { return false } },
-        '请重新输出完整的 direction 与 designs。每个输入 assetKey 恰好一次，所有结构/配色/材料字段须非空，sourceFacts 必须逐字引用剧本真实片段，additions 单独列出美术补全。',
-        JSON.stringify({script:play,style:assetStyleBrief({content:play,style:input.style,topic:input.topic}) || styleCn,
-          existingDirection:input.existingAssetArtDirection,assets,existingSubjects:input.existingSubjects,existingProps:input.existingProps,referenceAnalysis:productNote})
-      )
-      const designed = normalizeAssetDesign(designPart.raw, assets, play)
-      extractionDirection = designed.direction
-      normalized.subjects = (normalized.subjects || []).map(asset => applyAssetDesign(asset, designed.designs.get(`subject:${asset.id}`)!))
-      props = props.map(asset => applyAssetDesign(asset, designed.designs.get(`prop:${asset.id}`)!))
-      subjectPart.raw = { subjects: normalized.subjects, props }
-      await input.onExtractStage?.('subjects', { subjects: normalized.subjects, props, assetArtDirection:designed.direction, scenes: [], shots: [] })
-      if (props.length) onProgress?.(`✓ 已提炼 ${props.length} 个反复出现的道具`)
-      onProgress?.(`✓ 已保存 ${normalized.subjects?.length || 0} 个角色`)
+      const checkpoint:import('@/types').AssetExtractionCheckpoint={version:1,inputKey:rosterKey,subjects:JSON.parse(JSON.stringify(facts.subjects)),props:JSON.parse(JSON.stringify(facts.props)),referenceAnalysis}
+      const fixedDirection=hasAssetDirection(input.existingAssetArtDirection)?input.existingAssetArtDirection:undefined
+      const context=(direction?:import('@/types').AssetArtDirection)=>({style:assetStyleBrief({content:play,style:input.style,topic:input.topic})||styleCn,direction,referenceAnalysis:productNote,images:input.productImages||[],skill:input.skillPrompt||''})
+      const prepared=await prepareAssetDesigns(facts.subjects,facts.props,input.existingSubjects||[],input.existingProps||[],context(fixedDirection),play)
+      let subjects=prepared.subjects,props=prepared.props
+      // Publish and save the roster before waiting for the expensive design request.
+      await input.onExtractStage?.('subjects',{subjects,props,assetExtractionCheckpoint:checkpoint,scenes:[],shots:[]},{partial:true,phase:'roster'})
+      onProgress?.(`名单已保存：${subjects.length} 个角色、${props.length} 个道具；${prepared.reused.length} 项设计可复用`)
+      if(prepared.pending.length){
+        onProgress?.(`阶段 2/2：正在完善 ${prepared.pending.length} 项美术设计（已复用 ${prepared.reused.length} 项）…`)
+        const pendingKeys=new Set(prepared.pending.map(a=>a.assetKey))
+        const designPart=await runPart('资产美术设计',assetDesignSystem,Math.min(24000,Math.max(3000,prepared.pending.length*1100)),PLAY_LLM_TIMEOUT_MS,
+          raw=>{try{normalizeAssetDesign(raw,prepared.pending,play);return true}catch{return false}},
+          '请重新输出完整的 direction 与 designs。只为 assets 中的每个 assetKey 输出一次，sourceFacts 必须逐字引用剧本，additions 单独列出美术补全。',
+          JSON.stringify({script:play,style:context().style,existingDirection:fixedDirection,assets:prepared.pending,
+            reusedAssets:[...subjects,...props].filter(a=>!a.visualDesignPending).map(a=>({name:a.name,visualDesign:a.visualDesign})),
+            existingSubjects:input.existingSubjects?.filter(s=>prepared.pending.some(a=>a.name===s.name)),existingProps:input.existingProps?.filter(p=>prepared.pending.some(a=>a.name===p.name)),referenceAnalysis:productNote}))
+        const designed=normalizeAssetDesign(designPart.raw,prepared.pending,play)
+        extractionDirection=fixedDirection||designed.direction
+        subjects=await Promise.all(facts.subjects.map((asset,i)=>pendingKeys.has(`subject:${asset.id}`)
+          ? completeAssetDesign(asset,designed.designs.get(`subject:${asset.id}`)!,context(extractionDirection),input.existingSubjects?.find(s=>s.name.trim()===asset.name.trim())) : prepared.subjects[i]))
+        props=await Promise.all(facts.props.map((asset,i)=>pendingKeys.has(`prop:${asset.id}`)
+          ? completeAssetDesign(asset,designed.designs.get(`prop:${asset.id}`)!,context(extractionDirection),input.existingProps?.find(p=>p.name.trim()===asset.name.trim())) : prepared.props[i]))
+      }else onProgress?.(`美术设计输入未变，已复用全部 ${prepared.reused.length} 项，无需再次请求模型`)
+      subjectPart.raw={subjects,props}
+      await input.onExtractStage?.('subjects',{subjects,props,assetArtDirection:extractionDirection,assetExtractionCheckpoint:checkpoint,scenes:[],shots:[]},{phase:'design'})
+      onProgress?.(`✓ 已保存 ${subjects.length} 个角色、${props.length} 个道具及美术设定`)
       if (stopAfter === 'subjects') {
         onProgress?.('人物阶段完成。下一步由你确认后再提炼场景。')
         return {
-          result: { subjects: normalized.subjects, props, assetArtDirection:designed.direction, scenes: [], shots: [] },
+          result: { subjects, props, assetArtDirection:extractionDirection, assetExtractionCheckpoint:checkpoint, scenes: [], shots: [] },
           model: subjectPart.model || parallelModel
         }
       }

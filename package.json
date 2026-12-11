@@ -42,7 +42,14 @@
     "test:workspaces": "node tests/workspace-storage.mjs",
     "test:workspaces:browser": "node tests/workspace-browser.mjs",
     "test:workspaces:preview": "node tests/workspace-preview.mjs",
-    "test:chat-source:browser": "npm run build:agent-tools && node tests/chat-source-browser.mjs"
+    "test:chat-source:browser": "npm run build:agent-tools && node tests/chat-source-browser.mjs",
+    "type-check:executor": "tsc -p tsconfig.executor.json",
+    "test:executor": "node tests/executor-system.mjs && node tests/executor-versions.mjs && node tests/executor-service-lifecycle.mjs",
+    "executor:status": "node scripts/executor-control.mjs status",
+    "executor:drain": "node scripts/executor-control.mjs drain",
+    "executor:resume": "node scripts/executor-control.mjs resume",
+    "executor:stop": "node scripts/executor-control.mjs stop",
+    "test:executor:browser": "node tests/executor-conversation-browser.mjs"
   },
   "build": {
     "appId": "com.aicuts.desktop",
@@ -93,6 +100,7 @@
     "@vue-flow/minimap": "^1.5.4",
     "naive-ui": "^2.38.2",
     "pinia": "^2.1.7",
+    "three": "0.183.2",
     "vue": "^3.4.27",
     "vue-router": "^4.3.2"
   },
@@ -102,12 +110,12 @@
     "@vitejs/plugin-vue": "^5.0.4",
     "electron": "^43.4.0",
     "electron-builder": "^26.15.3",
+    "esbuild": "0.21.5",
     "https-proxy-agent": "^7.0.6",
     "typescript": "^5.4.5",
     "vite": "^5.2.11",
     "vite-plugin-electron": "^1.1.1",
-    "vue-tsc": "^2.0.19",
-    "esbuild": "0.21.5"
+    "vue-tsc": "^2.0.19"
   },
   "engines": {
     "node": ">=22.19.0"

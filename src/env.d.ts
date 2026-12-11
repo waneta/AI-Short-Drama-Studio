@@ -12,6 +12,7 @@ declare module '*.md?raw' {
 }
 
 interface ImportMetaEnv {
+  readonly VITE_TASK_EXECUTOR: string
   readonly VITE_STARTUP_VIDEO_PROFILE: string
   readonly VITE_STARTUP_IMAGE_PROFILE: string
   readonly VITE_COMFY_PROXY_TARGET: string

@@ -9,6 +9,7 @@ import path from 'node:path'
 const require = createRequire(import.meta.url)
 const { chromium } = require(process.env.JULIU_PLAYWRIGHT_PATH || 'playwright')
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'juliu-resource-versions-test-'))
+process.env.JULIU_EXECUTOR_DISABLED = '1'
 process.env.JULIU_WORKSPACE_DIR = path.join(temp, 'workspaces')
 process.env.JULIU_AGENT_DATA_DIR = path.join(temp, 'agent')
 const evidence = process.env.JULIU_RESOURCE_EVIDENCE || path.join(temp, 'evidence')
@@ -34,7 +35,8 @@ try {
     ['ffmpeg/export.ts', 'exportVideo = input => window.fixtureGenerate(input, "final")']
   ]) await page.route('**/src/services/'+module+'*', async route => {
     const response = await route.fetch()
-    await route.fulfill({response,body:(await response.text())+'\n'+override+';\n',contentType:'application/javascript'})
+    const name=override.split(' ')[0],source=(await response.text()).replace(new RegExp('\\bconst\\s+'+name+'\\s*='),'let '+name+' =')
+    await route.fulfill({response,body:source+'\n'+override+';\n',contentType:'application/javascript'})
   })
   await page.goto('http://127.0.0.1:5236')
   await page.waitForFunction(() => !!document.querySelector('#app')?.__vue_app__)

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { beginOperation } from '@/services/taskActivity'
 import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
 import { withResourceRun, publishGeneratedResource } from '@/services/canvas/resourceVersionActions'
 import TtsSourceAudioSelect from '@/components/common/TtsSourceAudioSelect.vue'
@@ -7,6 +8,8 @@ import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useToastStore, useAssetsStore, useSettingsStore } from '@/stores'
 import { buildCuesFromClips, parseSRT, renderCaptionPng, toSRT } from '@/services/ffmpeg'
+import { shouldDelegate,remoteWorkflow } from '@/services/executor/client'
+import { generateShotAudio } from '@/services/canvas/runner'
 import { generateSpeech, compatibleVoice, voicesForModel } from '@/services/ai'
 import GlassCard from '@/components/common/GlassCard.vue'
 import GradientButton from '@/components/common/GradientButton.vue'
@@ -216,6 +219,7 @@ async function generateLine(shotId: string) {
   }
   generating.value.add(shotId)
   try {
+    if(shouldDelegate()){project.setSettings({ttsVoice:ttsVoice.value});await generateShotAudio(shot);toast.success('配音结果已保存');return true}
     const projectId = project.current!.id, voice = ttsVoice.value
     await withResourceRun({ type: 'audio', id: shot.id }, undefined, async () => {
       const result = await generateSpeech({ text, voice })
@@ -241,9 +245,11 @@ async function generateAllVoices() {
     toast.warn('没有台词可以配音')
     return
   }
+  const finishOperation = beginOperation('批量配音',shouldDelegate())
   generatingAll.value = true
   let ok = 0, failed = 0
   try {
+    if(shouldDelegate()){project.setSettings({ttsVoice:ttsVoice.value});for(const line of todo)project.setShotAudioMode(line.shotId,'tts');await remoteWorkflow('classic.generateAllVoices',[todo.map(l=>l.shotId)]);toast.success('配音结果已保存');return}
     const seen = new Set<string>()
     for (const line of todo) {
       if (seen.has(line.shotId)) continue
@@ -255,6 +261,7 @@ async function generateAllVoices() {
     else toast.success(`已为 ${ok} 段台词生成人声，视频画面已保留。`)
   } finally {
     generatingAll.value = false
+    finishOperation()
   }
 }
 

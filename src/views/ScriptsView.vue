@@ -19,6 +19,7 @@ import { pickPlayMarkdownFile } from '@/utils/pickPlayFile'
 import { markdownToHtml } from '@/utils/markdown'
 import { parseScriptDoc, toEpisodes, updateEpisode } from '@/utils/scriptEpisodes'
 import { VISUAL_STYLE_LABEL } from '@/utils/visualStyle'
+import { shouldDelegate,remoteWorkflow } from '@/services/executor/client'
 import { generatePlay } from '@/services/ai'
 import type { ScriptEpisode, VisualStyle } from '@/types'
 
@@ -294,7 +295,7 @@ async function submitGenerate() {
   genProgress.value = '正在写剧本…'
   genAbort = new AbortController()
   try {
-    const run = await generatePlay(
+    const run = await (shouldDelegate()?((...args:any[])=>remoteWorkflow<any>('library.generatePlay',args)):generatePlay)(
       {
         topic: topic || '未命名剧本',
         content: brief,
@@ -310,14 +311,15 @@ async function submitGenerate() {
       },
       genAbort.signal
     )
-    if (!run.result.playMarkdown?.trim()) throw new Error('模型没有返回剧本内容，换个说法再试')
+    if (!shouldDelegate() && !run.result.playMarkdown?.trim()) throw new Error('模型没有返回剧本内容，换个说法再试')
     genProgress.value = '正在保存到本地…'
-    const title = (run.result.topic || topic || 'AI 剧本').trim()
-    const doc = await scripts.create({
+    const title = (run.result?.topic || topic || 'AI 剧本').trim()
+    const doc = shouldDelegate()?run:await scripts.create({
       title,
       markdown: run.result.playMarkdown,
       source: 'ai-generated'
     })
+    if(shouldDelegate())await scripts.refresh()
     activeId.value = doc.id
     titleEditing.value = doc.title
     await loadContent(doc.id, true)

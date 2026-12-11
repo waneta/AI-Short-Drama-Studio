@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises'
 import type { Plugin } from 'vite'
 import path from 'node:path'
 import { open } from 'node:fs/promises'
+import { previsFile } from './previs'
 import { WorkspaceStore } from './store'
 import { WorkspaceImport } from './import'
 const prefix='/__juliu-workspace'
@@ -22,7 +23,10 @@ export function workspaceMiddleware(store:WorkspaceStore){
     if(!local(req))return json(res,403,{error:'仅允许本机剧流页面访问工作区'})
     try{
       const url=new URL(req.url,'http://localhost'),route=url.pathname.slice(prefix.length),param=(name:string)=>url.searchParams.get(name)||'',get=req.method==='GET',post=req.method==='POST',put=req.method==='PUT'
+      if(route==='/previs') return await previsFile(store,req,res,url,()=>body(req))
       if(get&&route==='/info')return json(res,200,await store.info())
+      if(get&&route==='/project-folders')return json(res,200,await store.projectFolders())
+      if(post&&route==='/project/create-in-folder'){const input=await body(req);return json(res,200,await store.createInFolder(input.folderName,input.createFolder,input.project))}
       if(get&&route==='/projects')return json(res,200,await store.projects())
       if(get&&route==='/project')return json(res,200,(await store.project(param('id')))||null)
       if(post&&route==='/project')return json(res,200,await store.saveProject(await body(req)))

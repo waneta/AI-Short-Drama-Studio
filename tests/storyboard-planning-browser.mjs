@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 const require=createRequire(import.meta.url),{chromium}=require(process.env.JULIU_PLAYWRIGHT_PATH||'playwright')
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'juliu-shot-plan-'))
+process.env.JULIU_EXECUTOR_DISABLED='1'
 process.env.JULIU_WORKSPACE_DIR=path.join(temp,'workspaces');process.env.JULIU_AGENT_DATA_DIR=path.join(temp,'agent')
 const direction={world:'西方史诗奇幻',shapeLanguage:'功能优先直线',palette:'米白灰蓝与铁灰',materials:'亚麻花岗岩与钢',rendering:'ARRI ALEXA 35 真人实拍'}
 const subjects=Array.from({length:10},(_,i)=>({id:'character-real-'+i,name:i===0?'林川':i===9?'阿九':'阿'+i,kind:'person',description:'米白外套和深色长裤',voicePrompt:'青年清亮平缓的声线'}))
@@ -33,7 +34,7 @@ const upstream=httpServer(async(req,res)=>{
   if(text.includes('你是全片分镜导演')) {
    plans++;lastPlanPayload=input
    assert.equal(input.assets.subjects.length,10);assert.equal(input.art.direction.world,'西方史诗奇幻');assert(input.assets.scenes[0].visualDesign.layout)
-   assert(input.assets.props[0].sheetPrompt,'asset defaults established before planning')
+   assert.equal(input.assets.props[0].sheetPrompt,undefined,'generated asset layouts are not sent to the planner');assert.equal(input.assets.props[0].name,'双剑')
    output={shots:input.sourceBeats.map(beat=>({sourceBeatIds:[beat.id],title:title(beat.text),purpose:'拍摄原文动作与反应',cutReason:'视觉焦点和戏剧任务发生变化',transition:'continuous',duration:8,sceneId:input.assets.scenes[0].id,subjectIds:input.assets.subjects.map(s=>s.id),propIds:input.assets.props.map(p=>p.id),shotSize:'中景',cameraMovement:'static',startState:state(input),endState:state(input)}))}
    if(firstPlanInvalid){firstPlanInvalid=false;output.shots.pop()}
    if(delayPlan)await new Promise(resolve=>setTimeout(resolve,1000))

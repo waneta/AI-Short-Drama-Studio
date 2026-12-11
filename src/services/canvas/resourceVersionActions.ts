@@ -1,3 +1,5 @@
+import { workerStep } from '@/services/executor/workerRuntime'
+import { beginOperation } from '@/services/taskActivity'
 import { useAssetsStore, useProjectStore } from '@/stores'
 import type { GenerationRecord, Project } from '@/types'
 import type { ResourceInputSnapshot, ResourceOutputs, ResourceTarget, ResourceVersion } from '@/types/resourceVersion'
@@ -25,13 +27,14 @@ export function captureResourceRunInput(project: Project, target: ResourceTarget
     if (entry) entry.input = JSON.parse(JSON.stringify(run.input))
   }
 }
-export async function withResourceRun<T>(target: ResourceTarget, signal: AbortSignal | undefined, generate: () => Promise<T>): Promise<T> {
+async function withResourceRunLocal<T>(target: ResourceTarget, signal: AbortSignal | undefined, generate: () => Promise<T>): Promise<T> {
   const store = useProjectStore(), p = store.current
   if (!p) throw new Error('没有打开的项目')
   const key = runKey(p.id, target)
   if (runs.has(key)) throw new Error('这个节点正在生成，请等待完成')
   const history = ensureResourceHistory(p, target)
   const run: ResourceRun = { id: resourceId(), projectId: p.id, target, input: resourceInputSnapshot(p, target), revision: history.revision, hadOutput: outputIds(resourceOutputs(p, target)).length > 0 }
+  const finishOperation = beginOperation('图片、视频、音频与合成')
   runs.set(key, run)
   activeResourceRuns.add(key)
   try {
@@ -50,7 +53,7 @@ export async function withResourceRun<T>(target: ResourceTarget, signal: AbortSi
       if (entry) { entry.status = !isTimeoutAbort(error, signal) && (signal?.aborted || isAbortError(error)) ? 'cancelled' : 'failed'; entry.finishedAt = Date.now(); entry.error = friendlyAiError(error).slice(0, 4000) }
     }).catch(() => undefined)
     throw error
-  } finally { runs.delete(key); activeResourceRuns.delete(key) }
+  } finally { runs.delete(key); activeResourceRuns.delete(key); finishOperation() }
 }
 /** A completed result is a candidate. Only the first result on an unchanged empty target auto-adopts. */
 export async function publishGeneratedResource(projectId: string, target: ResourceTarget, outputs: ResourceOutputs, incomplete = false) {
@@ -97,4 +100,9 @@ export async function adoptResult(projectId: string, target: ResourceTarget, ver
   for (const id of ids) if (!(await useAssetsStore().getBlob(id))) throw new Error('原文件缺失，无法采用此版')
   if (store.current?.id !== projectId) throw new Error('项目已切换')
   await store.mutateResourceProject(projectId, latest => adoptResourceVersion(latest, target, versionId))
+}
+
+export async function withResourceRun<T>(target: ResourceTarget,signal:AbortSignal|undefined,generate:()=>Promise<T>):Promise<T> {
+  const p=useProjectStore().current
+  return workerStep('resource',{target,input:p && resourceInputSnapshot(p,target).state},() => withResourceRunLocal(target,signal,generate))
 }

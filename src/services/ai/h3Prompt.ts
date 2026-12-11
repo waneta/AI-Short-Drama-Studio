@@ -683,12 +683,24 @@ function applySpokenPlan(body: string, input: H3PromptInput) {
 
 /** Deterministic mode conversion for existing editor drafts and provider submission. */
 export function composeH3VideoPrompt(input: H3PromptInput): string {
-  const source = stripAlignment(stripFrameLead(input.prompt)).replace(/【人声控制：(后期TTS|H3出镜对白|H3画外口播|无口播)】[\s\S]*?【剧流人声控制结束】/g, '').trim()
+  // Keep the editor's reference paragraph when an official draft is rebuilt field by field.
+  const paragraphs = input.prompt.split(/\n[ \t]*\n/)
+  const bindings: string[] = []
+  const action = paragraphs.map(paragraph => {
+    const lines = paragraph.split('\n')
+    const start = lines.findIndex(line => /^(?:参考绑定[:：]|【资产绑定】)$/.test(line.trim()))
+    if (start < 0) return paragraph
+    let end = start + 1
+    while (end < lines.length && !/^(?:【|[a-z_]+\s*:)/i.test(lines[end].trim())) end++
+    bindings.push(lines.splice(start, end - start).join('\n'))
+    return lines.filter(line => line.trim() !== '【资产绑定结束】').join('\n')
+  }).filter(Boolean).join('\n\n')
+  const source = stripAlignment(stripFrameLead(action)).replace(/【人声控制：(后期TTS|H3出镜对白|H3画外口播|无口播)】[\s\S]*?【剧流人声控制结束】/g, '').trim()
   const ref = isRef2VA(input)
   const previous = (field: string) => extractField(source,field)
   const structured = previous('detailed_description') || previous('integrated_multimodal_description')
   let body = migrateDescription(structured || source)
-  if (!body) return ''
+  if (!body && !bindings.length) return ''
   if (!/\[Shot 1\]/i.test(body)) body = '[Shot 1] ' + body
   const fields: H3Fields = {
     overall_soundscape: previous('overall_soundscape') || input.audioDescription || 'Scene ambience and synchronized physical sounds.',
@@ -706,7 +718,8 @@ export function composeH3VideoPrompt(input: H3PromptInput): string {
     fields.summary = previous('summary') || (audio.length ? '[reference generation + audio reference]' : '[reference generation]') + ' Render the described scene using the bound references.'
     fields.retention_analysis = previous('retention_analysis') || [retentionAnalysis(input),...audio.map(a => a+': reference.')].filter(Boolean).join('\n') || 'N/A'
     fields.detailed_description = body
-  } else fields.integrated_multimodal_description = body
+    if (bindings.length) fields.subject_definitions += '\n' + bindings.join('\n\n')
+  } else fields.integrated_multimodal_description = [body, ...bindings].filter(Boolean).join('\n\n')
   return formatFields(fields,input)
 }
 

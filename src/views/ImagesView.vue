@@ -1,17 +1,21 @@
 <script setup lang="ts">
+import ShotImagePromptEditor from '@/components/canvas/ShotImagePromptEditor.vue'
+import ShotRefStrip from '@/components/canvas/ShotRefStrip.vue'
+import CreateCharacterLook from '@/components/canvas/CreateCharacterLook.vue'
+import { withOperation } from '@/services/taskActivity'
 import ResourceHistoryControl from '@/components/canvas/ResourceHistoryControl.vue'
 import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from '@/services/canvas/resourceVersionActions'
 import { resourceInputProject, resourceOutputs } from '@/services/canvas/resourceVersions'
-import { sceneSendPrompt } from '@/utils/nodePrompt'
+import { sceneSendPrompt, subjectSendPrompt, shotImageSendPrompt } from '@/utils/nodePrompt'
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { shouldDelegate,remoteWorkflow } from '@/services/executor/client'
+import * as backgroundRunner from '@/services/canvas/runner'
 import { useProjectStore, useAssetsStore, useToastStore, useLibraryStore } from '@/stores'
 import { generateImage, characterSheetPrompt, ensureCharacterSheetWhiteBackground } from '@/services/ai'
 import { imageModelForProject } from '@/services/ai/runtime'
-import { effectiveImagePrompt } from '@/utils/shot'
 import {
   collectShotRefIds,
-  composeShotImagePrompt,
   imageRefSlots,
   missingCastAssets
 } from '@/utils/consistency'
@@ -63,6 +67,7 @@ const projectRefIdList = computed(() => projectRefIds.value)
 const subjects = computed(() => project.current?.subjects ?? [])
 const scenes = computed(() => project.current?.scenes ?? [])
 const sheetUrls = ref<Record<string, string>>({})
+const lookUrls = ref<Record<string, string>>({})
 const plateUrls = ref<Record<string, string>>({})
 const missing = computed(() =>
   project.current
@@ -83,21 +88,18 @@ async function loadCastImages() {
     const u = await assets.getUrl(s.plateAssetId)
     if (u) nextPlates[s.id] = u
   }
+  const ids = new Set(shots.value.flatMap(shot => Object.values(shot.subjectLooks || {}).map(look => look.assetId)))
+  const nextLooks: Record<string, string> = {}
+  for (const id of ids) {
+    const url = await assets.getUrl(id)
+    if (url) nextLooks[id] = url
+  }
+  lookUrls.value = nextLooks
   sheetUrls.value = nextSheets
   plateUrls.value = nextPlates
 }
 
-watch(() => JSON.stringify([shots.value.map(s => s.imageAssetId), subjects.value.map(s => s.designSheetAssetId), scenes.value.map(s => s.plateAssetId)]), () => { void loadImages(); void loadCastImages() })
-
-async function productRefBlobs(source = project.current): Promise<Blob[]> {
-  const blobs: Blob[] = []
-  for (const id of source?.script?.referenceAssetIds || []) {
-    const b = await assets.getBlob(id)
-    if (!b) throw new Error('参考图片原文件无法读取，请重新选择版本')
-    blobs.push(b)
-  }
-  return blobs.slice(0, 3)
-}
+watch(() => JSON.stringify([shots.value.map(s => [s.imageAssetId, s.subjectLooks]), subjects.value.map(s => s.designSheetAssetId), scenes.value.map(s => s.plateAssetId)]), () => { void loadImages(); void loadCastImages() })
 
 async function loadImages() {
   for (const s of shots.value) {
@@ -164,25 +166,23 @@ function shotLockPreview(shot: Shot): { url?: string; label: string }[] {
     .map((s) => {
       const sub = subjects.value.find((x) => x.designSheetAssetId === s.id)
       const scn = scenes.value.find((x) => x.plateAssetId === s.id)
-      const url = (sub && sheetUrls.value[sub.id]) || (scn && plateUrls.value[scn.id])
+      const url = lookUrls.value[s.id] || (sub && sheetUrls.value[sub.id]) || (scn && plateUrls.value[scn.id])
       return { url, label: s.label }
     })
 }
 
-function promptOf(shot: Shot) {
-  return effectiveImagePrompt(shot)
-}
-
-function updateImagePrompt(shot: Shot, value: string) {
-  project.updateShot(shot.id, { imagePrompt: value })
-}
-
 function resetImagePrompt(shot: Shot) {
-  project.updateShot(shot.id, { imagePrompt: shot.visualPrompt })
+  project.updateShot(shot.id, { imagePrompt: shot.visualPrompt, imagePromptInputs: { ...shot.imagePromptInputs, imagePrompt: undefined } })
   toast.info('已恢复为分镜画面描述')
 }
 
 async function generateSubjectSheet(sub: Subject) {
+  if(shouldDelegate()){
+    generating.value.add(sub.id)
+    try{await backgroundRunner.generateSubjectSheet(sub,message=>{progress.value[sub.id]=message});const p=project.current;const meta=p && (p.subjects?.find(v=>v.id===sub.id)?.designSheetAssetId || p.scenes?.find(v=>v.id===sub.id)?.plateAssetId || p.shots.find(v=>v.id===sub.id)?.imageAssetId);if(meta){const url=await assets.getUrl(meta);if(url)sheetUrls.value={...sheetUrls.value,[sub.id]:url}}await loadHistory();toast.success('生成结果已保存')}catch(e:any){toast.error(e.message)}finally{generating.value.delete(sub.id);delete progress.value[sub.id]}
+    return
+  }
+
   if (!project.current) return
   generating.value.add(sub.id)
   try {
@@ -190,8 +190,8 @@ async function generateSubjectSheet(sub: Subject) {
       const source = resourceInputProject(project.current!, { type: 'subject', id: sub.id })
       sub = source.subjects?.find(value => value.id === sub.id) || sub
       progress.value[sub.id] = '生成人设图...'
-      const refs = await productRefBlobs(source)
-      const useRefs = refs.length > 0 && (Boolean(sub.fromReference) || sub.kind === 'other')
+      const refs = await backgroundRunner.sheetReferenceInput(source, sub)
+      const useRefs = refs.rows.length > 0
       const look = lookFromScript(source.script)
       const prompt = ensureCharacterSheetWhiteBackground(
         sub.sheetPrompt?.trim() || characterSheetPrompt(sub, look.style, useRefs, look, source.script)
@@ -209,10 +209,7 @@ async function generateSubjectSheet(sub: Subject) {
           height: 1024,
           aspectRatio: '16:9',
           outputBackground: 'white',
-          referenceImages: useRefs ? refs : undefined,
-          referenceLabels: useRefs
-            ? refs.map(() => `photo of character "${sub.name}", copy identity exactly`)
-            : undefined,
+          referenceImages: refs.referenceImages,
           model: imageModelForProject(source.pipelineMode)
         },
         (msg) => {
@@ -220,7 +217,7 @@ async function generateSubjectSheet(sub: Subject) {
         }
       )
       const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-        generation: result.generation && { ...result.generation, promptReferences: (useRefs ? source.script?.referenceAssetIds || [] : []).slice(0, 3).map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
+        generation: result.generation && { ...result.generation, promptReferences: refs.rows.map(row => ({ assetId: row.id, kind: row.kind, number: row.number! })) },
         filename: `character_${sub.name}_${Date.now().toString(36)}`,
         prompt,
         projectId: source.id
@@ -241,6 +238,12 @@ async function generateSubjectSheet(sub: Subject) {
 }
 
 async function generateScenePlate(scn: Scene) {
+  if(shouldDelegate()){
+    generating.value.add(scn.id)
+    try{await backgroundRunner.generateScenePlate(scn,message=>{progress.value[scn.id]=message});const p=project.current;const meta=p && (p.subjects?.find(v=>v.id===scn.id)?.designSheetAssetId || p.scenes?.find(v=>v.id===scn.id)?.plateAssetId || p.shots.find(v=>v.id===scn.id)?.imageAssetId);if(meta){const url=await assets.getUrl(meta);if(url)plateUrls.value={...plateUrls.value,[scn.id]:url}}await loadHistory();toast.success('生成结果已保存')}catch(e:any){toast.error(e.message)}finally{generating.value.delete(scn.id);delete progress.value[scn.id]}
+    return
+  }
+
   if (!project.current) return
   generating.value.add(scn.id)
   try {
@@ -249,12 +252,14 @@ async function generateScenePlate(scn: Scene) {
       scn = source.scenes?.find(value => value.id === scn.id) || scn
       progress.value[scn.id] = '生成场景底板...'
       const look = lookFromScript(source.script)
+      const refs = await backgroundRunner.sheetReferenceInput(source, scn)
       const prompt = sceneSendPrompt(scn, source)
       captureResourceRunInput(source, { type: 'scene', id: scn.id })
       const result = await generateImage(
         {
           prompt,
           style: look.style,
+          referenceImages: refs.referenceImages,
           width: source.settings.width,
           height: source.settings.height,
           aspectRatio: source.settings.aspectRatio,
@@ -265,7 +270,7 @@ async function generateScenePlate(scn: Scene) {
         }
       )
       const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-        generation: result.generation && { ...result.generation, promptReferences: [] },
+        generation: result.generation && { ...result.generation, promptReferences: refs.rows.map(row => ({ assetId: row.id, kind: row.kind, number: row.number! })) },
         filename: `scene_${scn.name}_${Date.now().toString(36)}`,
         prompt,
         projectId: source.id
@@ -286,6 +291,8 @@ async function generateScenePlate(scn: Scene) {
 }
 
 async function generateMissingCast() {
+  if(shouldDelegate()){try{await remoteWorkflow('classic.generateCast',[])}catch(e:any){toast.error(e.message)}return}
+
   for (const sub of missing.value.subjects) {
     if (!generating.value.has(sub.id)) await generateSubjectSheet(sub)
   }
@@ -295,6 +302,12 @@ async function generateMissingCast() {
 }
 
 async function generateOne(shot: Shot) {
+  if(shouldDelegate()){
+    generating.value.add(shot.id)
+    try{await backgroundRunner.generateShotImage(shot,message=>{progress.value[shot.id]=message});const p=project.current;const meta=p && (p.subjects?.find(v=>v.id===shot.id)?.designSheetAssetId || p.scenes?.find(v=>v.id===shot.id)?.plateAssetId || p.shots.find(v=>v.id===shot.id)?.imageAssetId);if(meta){const url=await assets.getUrl(meta);if(url)imageUrls.value={...imageUrls.value,[shot.id]:url}}await loadHistory();toast.success('生成结果已保存')}catch(e:any){toast.error(e.message)}finally{generating.value.delete(shot.id);delete progress.value[shot.id]}
+    return
+  }
+
   if (!project.current) return
   generating.value.add(shot.id)
   try {
@@ -303,18 +316,19 @@ async function generateOne(shot: Shot) {
       shot = source.shots?.find(value => value.id === shot.id) || shot
       if (missing.value.subjects.length || missing.value.scenes.length) {
         progress.value[shot.id] = '先生成人设/场景底板...'
-        await generateMissingCast()
+        for (const sub of missing.value.subjects) {
+          if (!shot.subjectLooks?.[sub.id] && !generating.value.has(sub.id)) await generateSubjectSheet(sub)
+        }
+        for (const scene of missing.value.scenes) {
+          if (!generating.value.has(scene.id)) await generateScenePlate(scene)
+        }
         if (project.current?.id !== source.id) throw new Error('项目已切换，请返回原项目继续')
         source = resourceInputProject(project.current, { type: 'shotImage', id: shot.id })
         shot = source.shots.find(value => value.id === shot.id) || shot
       }
       progress.value[shot.id] = '准备...'
       const { blobs: refBlobs, labels } = await collectRefBlobs(shot, source)
-      const prompt = composeShotImagePrompt(
-        shot,
-        source,
-        promptOf(shot) || shot.title
-      )
+      const prompt = shotImageSendPrompt(shot, source)
       if (refBlobs.length > 0) {
         progress.value[shot.id] = `图生图（${refBlobs.length} 张：人设+场景）...`
       } else {
@@ -363,7 +377,9 @@ async function generateOne(shot: Shot) {
   }
 }
 
-async function generateAll() {
+async function generateAllInternal() {
+  if(shouldDelegate()){try{await remoteWorkflow('classic.generateAllImages',[])}catch(e:any){toast.error(e.message)}return}
+
   await generateMissingCast()
   for (const shot of shots.value) {
     if (!shot.imageAssetId && !generating.value.has(shot.id)) {
@@ -371,6 +387,8 @@ async function generateAll() {
     }
   }
 }
+
+const generateAll = () => withOperation('批量角色图与分镜图', generateAllInternal,shouldDelegate())
 
 async function regenerate(shot: Shot) {
   if (!confirm('重新生成分镜 ' + (shot.index + 1) + ' 的图片？旧图会留在资源库。')) return
@@ -577,6 +595,8 @@ function next() {
           </div>
           <div class="cast-meta">
             <ResourceHistoryControl :target="{ type: 'subject', id: sub.id }" />
+            <ShotRefStrip :extra-ids="sub.referenceAssetIds" @update:extra-ids="ids => project.updateSubject(sub.id, { referenceAssetIds: ids })" />
+            <CreateCharacterLook :subject="sub" />
             <div class="cast-name">
               {{ sub.name }}
               <Tag size="sm">{{ kindLabel(sub.kind) }}</Tag>
@@ -588,6 +608,11 @@ function next() {
               :value="sub.description"
               @blur="project.updateSubject(sub.id, { description: ($event.target as HTMLTextAreaElement).value })"
             />
+            <label>角色出图提示词
+              <textarea class="cast-desc" rows="5" aria-label="角色出图提示词" :disabled="generating.has(sub.id)"
+                :value="sub.sheetPrompt ?? subjectSendPrompt(sub, project.current!)"
+                @input="project.updateSubject(sub.id, { sheetPrompt: ($event.target as HTMLTextAreaElement).value })" />
+            </label>
             <GradientButton
               size="sm"
               :type="sub.designSheetAssetId ? 'ghost' : 'primary'"
@@ -629,6 +654,7 @@ function next() {
           </div>
           <div class="cast-meta">
             <ResourceHistoryControl :target="{ type: 'scene', id: scn.id }" />
+            <ShotRefStrip :extra-ids="scn.referenceAssetIds" @update:extra-ids="ids => project.updateScene(scn.id, { referenceAssetIds: ids })" />
             <div class="cast-name">{{ scn.name }}</div>
             <textarea
               class="cast-desc"
@@ -636,6 +662,11 @@ function next() {
               :value="scn.description"
               @blur="project.updateScene(scn.id, { description: ($event.target as HTMLTextAreaElement).value })"
             />
+            <label>场景出图提示词
+              <textarea class="cast-desc" rows="5" aria-label="场景出图提示词" :disabled="generating.has(scn.id)"
+                :value="scn.platePrompt ?? sceneSendPrompt(scn, project.current!)"
+                @input="project.updateScene(scn.id, { platePrompt: ($event.target as HTMLTextAreaElement).value })" />
+            </label>
             <GradientButton
               size="sm"
               :type="scn.plateAssetId ? 'ghost' : 'primary'"
@@ -750,19 +781,13 @@ function next() {
             <div class="prompt-label">配图提示词（可改）</div>
             <button class="reset-btn" @click="resetImagePrompt(shot)">恢复分镜原文</button>
           </div>
-          <textarea
-            class="prompt-edit"
-            rows="4"
-            :value="shot.imagePrompt ?? shot.visualPrompt"
-            placeholder="描述这一镜要生成的画面..."
-            @input="updateImagePrompt(shot, ($event.target as HTMLTextAreaElement).value)"
-          />
+          <ShotImagePromptEditor :shot="shot" field="imagePrompt" :node-id="`shotImage:${shot.id}`" :disabled="generating.has(shot.id)" />
         </div>
 
         <div class="shot-refs">
           <div class="refs-head">
             <span class="refs-label">
-              锁定参考（人设 ×2 + 场景）
+              锁定参考
               <Tag v-if="shotLockPreview(shot).length" type="accent" size="sm">
                 {{ shotLockPreview(shot).length }} 张
               </Tag>

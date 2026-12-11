@@ -23,7 +23,7 @@ assert.equal(comfyWebProxyUrl(`${imageTarget}/view?filename=a%20b.png&type=outpu
 assert.equal(comfyWebProxyUrl(`${target}/prompt`, target, false, imageTarget), '/comfy-local/prompt')
 assert.equal(comfyWebProxyUrl(`${imageTarget}/prompt`, '', false, imageTarget), '/comfy-image/prompt')
 assert.equal(comfyWebProxyUrl(`${imageTarget}/prompt`, target, true, imageTarget), `${imageTarget}/prompt`)
-assert.equal(comfyWebProxyUrl('http://user:secret@127.0.0.1:8191/prompt', target, false, imageTarget), 'http://user:secret@127.0.0.1:8191/prompt')
+assert.equal(comfyWebProxyUrl('http://user:test-secret@127.0.0.1:8191/prompt', target, false, imageTarget), 'http://user:test-secret@127.0.0.1:8191/prompt')
 assert.equal(comfyWebProxyUrl('http://127.0.0.1.evil.test:8191/prompt', target, false, imageTarget), 'http://127.0.0.1.evil.test:8191/prompt')
 assert.equal(comfyWebProxyUrl('/relative', target, false, imageTarget), '/relative')
 

@@ -1,7 +1,12 @@
 import type { TaskStatus } from './pipeline'
 // VideoStillMode is declared below and used on CanvasNode.data
 
+import type { PrevisStage } from './previs'
+import type { DirectorChat } from './directorChat'
+
 export type CanvasNodeType =
+  | 'trumanMap'
+  | 'directorStage'
   | 'script'
   | 'subject'
   | 'prop'
@@ -116,6 +121,11 @@ export interface CanvasNode {
   type: CanvasNodeType
   position: { x: number; y: number }
   data: {
+    previsStage?: PrevisStage
+    directorChat?: DirectorChat
+    previsSource?: { directorId: string; cameraId: string; destination: string; draftId: string }
+    lookSubjectId?: string
+    lookRole?: 'portrait' | 'body' | 'expression' | 'turnaround'
     subjectId?: string
     propId?: string
     sceneId?: string
@@ -128,6 +138,8 @@ export interface CanvasNode {
     kind?: string
     prompt?: string
     referenceAssetIds?: string[]
+    promptReferenceIds?: string[]
+    referencePurposes?: Record<string, string>
     /** Ordered image slots: node:<source ID> stays live; asset:<asset ID> is a manual reference. */
     referenceImageOrder?: string[]
     /** Optional standalone sound conditioning, independent of image slots and output audio. */

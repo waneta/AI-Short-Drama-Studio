@@ -1,6 +1,14 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>剧流 Studio · 从云端到本地的 AI 漫剧实操</title><link rel="stylesheet" href="assets/book.css"></head><body><a class="skip" href="#start">跳到正文</a><header><strong>剧流 Studio</strong><span>从云端到本地的 AI 漫剧实操 · 2026.10</span><a href="README.md">Markdown 原稿</a></header><div class="layout"><aside><p class="eyebrow">DeepSeek · 百炼 · ComfyUI</p><h2>读一章，做一步。</h2><nav aria-label="章节目录"><a href="#start">剧流 Studio：从云端到本地的 AI 漫剧实操</a><a href="#00-workflow">第 00 章：从一个有事件的镜头开始</a><a href="#01-ubuntu">第 01 章：在 Ubuntu 启动剧流</a><a href="#02-project">第 02 章：导入人物、场景和三镜头项目</a><a href="#03-cloud">第 03 章：配置 DeepSeek 与阿里云百炼</a><a href="#04-story-assets">第 04 章：人物、场景与动作连续性</a><a href="#05-key">第 05 章：《忘带钥匙》</a><a href="#06-umbrella">第 06 章：《雨中的伞》</a><a href="#07-appointment">第 07 章：《迟到的约定》</a><a href="#08-visitor">第 08 章：《门后的来客》</a><a href="#06-edit-export">第 09 章：剪辑、字幕、声音与最终 MP4</a><a href="#10-local-migration">第 10 章：用同一个故事迁移到本地 ComfyUI</a><a href="#03-z-image">第 11 章：接入 Z-Image，生成第一张分镜图</a><a href="#05-h3-video">第 12 章：H3 视频生成选修</a><a href="#07-troubleshooting">第 13 章：备份、排障与继续学习</a><a href="#VALIDATION">验证记录：教程重做与媒体链路修正</a><a href="#SOURCES">接口与代码来源</a></nav><p class="note">14 章实操 · 4 个故事 · 28 个镜头<br>静态教程，可离线阅读</p></aside><main><section id="start"><h1>剧流 Studio：从云端到本地的 AI 漫剧实操</h1>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>剧流 Studio · 从云端到本地的 AI 漫剧实操</title><link rel="stylesheet" href="assets/book.css"></head><body><a class="skip" href="#start">跳到正文</a><header><strong>剧流 Studio</strong><span>从云端到本地的 AI 漫剧实操 · 2026.12</span><a href="README.md">Markdown 原稿</a></header><div class="layout"><aside><p class="eyebrow">DeepSeek · 百炼 · ComfyUI</p><h2>读一章，做一步。</h2><nav aria-label="章节目录"><a href="#start">剧流 Studio：从云端到本地的 AI 漫剧实操</a><a href="#00-workflow">第 00 章：从一个有事件的镜头开始</a><a href="#01-ubuntu">第 01 章：在 Ubuntu 启动剧流</a><a href="#02-project">第 02 章：导入人物、场景和三镜头项目</a><a href="#03-cloud">第 03 章：配置 DeepSeek 与阿里云百炼</a><a href="#04-story-assets">第 04 章：人物、场景与动作连续性</a><a href="#05-key">第 05 章：《忘带钥匙》</a><a href="#06-umbrella">第 06 章：《雨中的伞》</a><a href="#07-appointment">第 07 章：《迟到的约定》</a><a href="#08-visitor">第 08 章：《门后的来客》</a><a href="#06-edit-export">第 09 章：剪辑、字幕、声音与最终 MP4</a><a href="#10-local-migration">第 10 章：用同一个故事迁移到本地 ComfyUI</a><a href="#03-z-image">第 11 章：接入 Z-Image，生成第一张分镜图</a><a href="#05-h3-video">第 12 章：H3 视频生成选修</a><a href="#07-troubleshooting">第 13 章：备份、排障与继续学习</a><a href="#VALIDATION">验证记录：教程重做与媒体链路修正</a><a href="#SOURCES">接口与代码来源</a></nav><p class="note">14 章实操 · 4 个故事 · 28 个镜头<br>静态教程，可离线阅读</p></aside><main><section id="start"><h1>剧流 Studio：从云端到本地的 AI 漫剧实操</h1>
 <p>先做出一个有主角、有场景、有事件的短故事，再增加人物和场景，最后迁移到本地 ComfyUI。主线采用 <strong>DeepSeek + 阿里云百炼</strong>，面向 Ubuntu 浏览器版。</p>
 <p>推荐打开<a href="index.html">离线网页版</a>。软件基线为本仓库 0.1.16 的 <code>fix/ubuntu-web-comfyui</code> 分支，2026-10-21 修订。教程中的云端配置依赖本次新增的原生适配，不能只把模型名填进未修改的上游版本。</p>
+<h2>当前定制版补充（2026-12-07）</h2>
+<p>基础故事与云端配置保留原教程。2026-12-04 的定制更新已补入人物／场景章节和排障章节：角色／道具名单先保存，分镜采用全片规划、并发细化和定向修复；后台任务支持实时耗时、完整错误展开，以及刷新或 Web 更新后继续运行。</p>
+<ul>
+<li><a href="../background-tasks.md">后台任务、计时、报错展开与更新</a></li>
+<li><a href="../script-extraction.md">角色、道具、场景与分镜提炼流程</a></li>
+<li><a href="../../更新说明.md">近期更新说明</a></li>
+</ul>
+<p>旧任务的「继续原任务」保留原版本；刷新后从剧本节点发起的新操作才使用新修复。只更新 Web 不会重启独立执行器。</p>
 <h2>先完成这一条路线</h2>
 <p>安装与打开工作台 → 导入《忘带钥匙》 → 配置 DeepSeek / 百炼 → 生成角色与场景素材 → 生成第一镜单幅图片 → 生成 5 秒动态视频 → 补齐三镜 → 字幕与剪辑 → 导出 15 秒 MP4。</p>
 <p><strong>当前验收边界：</strong> 新故事包是制作输入，不含已经生成好的云端影片。协议测试使用模拟响应；真实云端出片、用户 Key 权限和浏览器跨域仍需现场验证。已有本地生图和短片导出记录见<a href="#VALIDATION">验证记录</a>。</p>
@@ -329,6 +337,12 @@ npm run preview:web
 <h2>4. 人物和场景的引用</h2>
 <p>第一例：小满人设图 + 走廊场景图。第二例双人镜头：小满人设图 + 阿林人设图 + 公交站场景图。使用百炼千问参考图时保持最多三张，逐张注明身份。生成单人镜头时不要带入另一个人物的图片。</p>
 <p>角色设计图可以是多角度图，场景卡可以是多视角图；传给万相 I2V 的必须是最终选定的单幅分镜图。本次适配会从当前镜头配图取首帧，不把排在最前的人设图当首帧。</p>
+<h2>5. 当前定制版怎样提炼（2026-12-07）</h2>
+<p>先保存并确认完整剧本，再依次按需要点击「提炼角色」「提炼场景」「提炼分镜」。提炼阶段保存资料与提示词，资产图和视频在对应节点另行生成。</p>
+<p>「提炼角色」先识别并保存人物、动物和道具名单，再在统一方向下补齐美术。双剑应进入道具组，成套两柄保持同一资产；不要因为它在动作中出现就当成人物。节点已出现时，美术可能仍在完善，查看任务进度判断当前阶段。已有道具即可在道具组「一键生成」，不需要先有分镜。</p>
+<p>场景设计需要锁定空间布局、尺度关系、建筑或地形、材质、地标和光源；沿用全片美术，未明确的补全与原文事实区分记录。</p>
+<p>「提炼分镜」先锁定完整镜头计划，再最多同时细化 3 镜，最后验收对白、空间和动作连续性。局部问题只修受影响镜头及必要相邻镜头，复用未变的合格结果；全局结构变化仍需重规划。每镜结果通过后保存，连续完成的镜头逐步显示到画布。</p>
+<p>提炼失败会保留草稿和断点。在「后台任务」查看具体阶段、时间及完整错误；同一行多句对白会保留说话人和尾句。使用刚更新的逻辑时，刷新后从剧本节点新发起提炼；任务中心的「继续原任务」仍使用原执行版本。完整机制见<a href="#start">教程首页的当前定制版补充</a>。</p>
 <h2>练习与验收</h2>
 <p>给《雨中的伞》列出五镜道具表：蓝伞始终由阿林持有，蓝包始终属于小满。每生成一镜检查一次归属。人物脸型、衣服、道具交接或视线不对时，先修配图，再花时间生成视频。</p></section><section id="05-key"><h1>第 05 章：《忘带钥匙》</h1>
 <h2>本章成果</h2>
@@ -882,6 +896,7 @@ bash docs/comfyui_tutorial/examples/start_z_image_turbo.sh
 </code></pre>
 <p>“资源库 → 导出项目 JSON”保存项目结构；“设置 → 系统 → 导出所有项目”还会带设置，可能包含 API Key。<strong>项目 JSON 不包含媒体二进制，导入功能也不是完整的素材与配置恢复工具。</strong> 请逐个下载重要素材，另存提示词和工作流。分享前不要带自己的 Key。</p>
 <p>首次备份后，用一个新测试项目导入 JSON，再从资源库重新绑定素材，确认自己会恢复，而不是等浏览器数据丢失后才尝试。</p>
+<p>当前定制 Web 版的完整备份还应保留磁盘工作区、私有工具目录和独立执行器目录：默认分别为 <code>data/workspaces/</code>、<code>data/juliu-agent-private/</code>、<code>data/juliu-executor/</code>。执行器目录包含任务数据库、<code>credentials.key</code>、缓存和旧执行包；单独导出项目 JSON 无法替代这些资料。路径配置与恢复边界见<a href="#start">教程首页的当前版本说明</a>。</p>
 <h2>2. 按症状排查</h2>
 <table>
 <thead>
@@ -951,6 +966,36 @@ bash docs/comfyui_tutorial/examples/start_z_image_turbo.sh
 <td>画布有参考图但不保持主体</td>
 <td>工作流是否实际接图</td>
 <td>纯文生图不能靠界面关联变成图像编辑</td>
+</tr>
+<tr>
+<td>刷新后节点执行动画不见</td>
+<td>顶部「后台任务」和执行器连接状态</td>
+<td>等待同步状态；独立执行器未停时任务继续，不立即重复提交</td>
+</tr>
+<tr>
+<td>错误只显示两行</td>
+<td>错误摘要下的「展开详情」</td>
+<td>点击阅读全文，再用「收起详情」折叠；底部任务详情查看版本、编号和时间</td>
+</tr>
+<tr>
+<td>分镜长时间显示修复</td>
+<td>正在规划、细化还是全片验收，以及具体校验原因</td>
+<td>查看耗时和完整错误；已保存镜头可恢复，不把所有阶段都当成同一请求</td>
+</tr>
+<tr>
+<td>更新代码后旧错误仍出现</td>
+<td>任务详情中的执行版本</td>
+<td>继续原任务仍用旧包；刷新后从剧本节点新发起操作使用新修复</td>
+</tr>
+<tr>
+<td>道具组一键生成不可用</td>
+<td>是否已有道具，或组内是否正在执行</td>
+<td>先提炼角色／道具名单并等待当前操作完成，不必先生成分镜</td>
+</tr>
+<tr>
+<td>任务提示待核对</td>
+<td>服务商是否已受理及任务 ID</td>
+<td>先核对原任务记录，不自动重发付费生成</td>
 </tr>
 </tbody>
 </table>
@@ -1125,4 +1170,4 @@ npm run build:web
 </tbody>
 </table>
 <p>实现核查文件：<code>src/services/ai/providers.ts</code>、<code>dashscopeMedia.ts</code>、<code>image.ts</code>、<code>video.ts</code>、<code>tts.ts</code>、<code>adapters.ts</code>；项目格式见 <code>src/types/project.ts</code>，导入行为见 <code>src/views/SettingsView.vue</code>。</p>
-<p>“协议模拟测试通过”是本地代码证据，不能推导出某个账号当前拥有模型权限、浏览器一定允许跨域或真实模型必然生成符合剧情的画面。</p></section><footer>剧流 Studio 0.1.16 · 本地兼容分支 · 生成能力和验证范围以记录为准。</footer></main></div></body></html>
+<p>“协议模拟测试通过”是本地代码证据，不能推导出某个账号当前拥有模型权限、浏览器一定允许跨域或真实模型必然生成符合剧情的画面。</p></section><footer>剧流 Studio · 当前定制本地兼容分支 · 文档更新 2026-12-07 · 生成能力和验证范围以记录为准。</footer></main></div></body></html>

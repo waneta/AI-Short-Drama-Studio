@@ -673,7 +673,7 @@ const imageReferenceSort = useReferenceReorder({
 </script>
 
 <template>
-  <div class="fnode" :class="[`kind-${type}`, { on: selected && panelOpen, empty: !hasAsset, busy: generating }]">
+  <div class="fnode" :style="node?.data.lookRole === 'turnaround' && node.data.width ? { width: node.data.width + 'px' } : undefined" :class="[`kind-${type}`, { on: selected && panelOpen, empty: !hasAsset, busy: generating }]">
     <NodeConnectionHandles />
 
     <transition name="float-up" :css="!contextMenuOpen">
@@ -856,7 +856,7 @@ const imageReferenceSort = useReferenceReorder({
             @click.stop="switchReferenceModel">切换到 {{ referenceModelLabel }}</button>
           <span v-else>请在「出图」中选择支持这些参考图的模型，或在设置中添加接入。</span>
         </div>
-        <VideoReferenceEditor v-if="isVideo && !videoCaps.audioSync" ref="videoEditor" draggable-background :node-id="props.id" v-model="prompt" hide-actions :max-images="videoCaps.maxImages" :hide-references="!referenceMode" :image-asset-ids="referenceMode ? undefined : activeVideoRefs.images" :audio-asset-ids="referenceMode ? undefined : []" :placeholder="videoMode === 'text' ? '描述你想生成的画面、动作、镜头和声音…' : frameMode ? '描述帧图片之间的动作、镜头和声音…' : undefined" :allow-audio="videoMode === 'omni'" :disabled="generating || assistingPrompt" />
+        <VideoReferenceEditor v-if="isVideo && !videoCaps.audioSync" ref="videoEditor" draggable-background :node-id="props.id" v-model="prompt" hide-actions :max-audios="videoCaps.maxAudios" :max-images="videoCaps.maxImages" :hide-references="!referenceMode" :image-asset-ids="referenceMode ? undefined : activeVideoRefs.images" :audio-asset-ids="activeVideoRefs.audios" :placeholder="videoMode === 'text' ? '描述你想生成的画面、动作、镜头和声音…' : frameMode ? '描述帧图片之间的动作、镜头和声音…' : undefined" :allow-audio="videoMode === 'omni'" :disabled="generating || assistingPrompt" />
         <textarea v-else-if="!isVideo"
           :disabled="generating || assistingPrompt"
           ref="promptInput"

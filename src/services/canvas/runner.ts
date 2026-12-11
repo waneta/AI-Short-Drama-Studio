@@ -1,3 +1,5 @@
+import { mergeProjectChanges } from '@/services/executor/merge'
+import { shouldDelegate, remoteWorkflow } from '@/services/executor/client'
 import { withRecoverableExtraction, savedExtractions } from './extractRecovery'
 import { extractionInput } from '@/services/assistant/runRecovery'
 import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from './resourceVersionActions'
@@ -61,7 +63,8 @@ import { modelAcceptsReferenceAudio, VOICE_CLONE_MODEL } from '@/services/ai/voi
 import { blobToChatImageUrl } from '@/services/ai/client'
 import { isDashScopeEndpoint } from '@/services/ai/dashscopeMedia'
 import { getTtsConfig, getVideoPromptStyle, getVideoConfig, autodlVideoProfileId } from '@/services/ai/runtime'
-import { collectShotRefIds, collectShotBoardRefIds, collectShotKeyframeRefIds, collectShotVideoEntries, packVideoRefEntries, boundSubjectIds, sceneAssetForShot, sceneForShot, subjectsForShot, sceneHasKeyProps } from '@/utils/consistency'
+import { sheetBindings } from './assetBindings'
+import { shotVideoImageIds, castImage, collectShotRefIds, collectShotBoardRefIds, collectShotKeyframeRefIds, collectShotVideoEntries, packVideoRefEntries, boundSubjectIds, sceneAssetForShot, sceneForShot, subjectsForShot, sceneHasKeyProps } from '@/utils/consistency'
 import { resolveShotPlace } from '@/utils/shotPlace'
 import { videoRequiresStoryboard } from '@/utils/storyboardGate'
 import { stillModeForShot, shotsMissingKeyframe, shotsMissingStoryboard, needsShotFrames, shotUsesFrames } from '@/utils/videoStill'
@@ -86,11 +89,11 @@ import {
   defaultSubjectPropPrompt,
   boardSendPrompt,
   fillEmptyGeneratePrompt,
+  rebuildGeneratePrompt,
   scenePropSendPrompt,
   sceneSendPrompt,
   shotImageSendPrompt,
-  defaultShotImagePrompt,
-  shotFrameSendPrompt,
+  shotImagePromptDraft,
   shotVoiceBlock,
   shotH3PromptInput,
   subjectSendPrompt,
@@ -102,7 +105,7 @@ import { isNodeRunning, mapPool, withNodeJob, VIDEO_GEN_CONCURRENCY } from './jo
 import { isPlayApproved, PLAY_GATE_MSG } from './playGate'
 import { generateFinalCut } from './exportFinal'
 import { toDigitalHumanWav, extractVideoLastFrame } from '@/services/ffmpeg'
-import { referenceAudioIds, videoReferenceBindings } from './videoReferences'
+import { referenceAudioIds, shotVideoInputs, videoReferenceBindings } from './videoReferences'
 import { bindLegacyVideoReferences, compileVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
 import type { Asset, StoryProp, AspectRatio, CanvasNode, GenerationRecord, ID, Project, Scene, Shot, Subject, VideoGenModel, VideoResolution } from '@/types'
 import {
@@ -190,17 +193,6 @@ function patchNode(
   if (!node) return
   node.status = status
   node.error = error
-}
-
-async function productRefBlobs() {
-  const project = useProjectStore()
-  const assets = useAssetsStore()
-  const blobs: Blob[] = []
-  for (const id of project.current?.script?.referenceAssetIds ?? []) {
-    const b = await assets.getBlob(id)
-    if (b) blobs.push(b)
-  }
-  return blobs.slice(0, 3)
 }
 
 function resolveLlmModel(override?: string): string | undefined {
@@ -301,6 +293,12 @@ async function extraRefBlobs(ids: string[] | undefined, label: string) {
 }
 
 
+export async function sheetReferenceInput(project: Project, entity: Subject | Scene) {
+  const rows = sheetBindings(project, entity)
+  const { blobs } = await extraRefBlobs(rows.map(row => row.id), '')
+  return { rows, referenceImages: blobs.length ? blobs : undefined }
+}
+
 async function generateSubjectSheetUnversioned(sub: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore()
@@ -308,22 +306,16 @@ async function generateSubjectSheetUnversioned(sub: Subject, onProgress?: (msg: 
   if (!project.current) throw new Error('没有打开的项目')
   const source = resourceInputProject(project.current, { type: 'subject', id: sub.id })
   const latest = (source.subjects ?? []).find((s) => s.id === sub.id) || sub
+  if (latest.visualDesignPending) throw Error('角色美术设定尚未完成，请先重试提炼角色')
   const generationSettings = imageNodeInput('subject', latest.id)
   const look = lookFromScript(source.script)
   const style = look.style
-  const product = await productRefBlobs()
-  const extras = await extraRefBlobs(latest.referenceAssetIds, `角色「${latest.name}」补充参考，外貌必须一致`)
-  const useProduct = product.length > 0 && (Boolean(latest.fromReference) || latest.kind === 'other')
-  const refs = [...(useProduct ? product : []), ...extras.blobs].slice(0, 10)
-  const labels = [
-    ...(useProduct ? product.map(() => `角色「${latest.name}」参考照片，外貌必须一致`) : []),
-    ...extras.labels
-  ].slice(0, 10)
+  const refs = await sheetReferenceInput(source, latest)
   const prompt = subjectSendPrompt(latest, source)
   if (prompt !== (latest.sheetPrompt || '')) {
     project.updateSubject(latest.id, { sheetPrompt: prompt })
   }
-  onProgress?.(refs.length ? `生成四视图（${refs.length} 张参考）...` : '生成四视图...')
+  onProgress?.(refs.rows.length ? `生成四视图（${refs.rows.length} 张参考）...` : '生成四视图...')
   const size = imageGenSize('sheet')
   if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'subject', id: latest.id })
   const result = await generateImage(
@@ -335,8 +327,7 @@ async function generateSubjectSheetUnversioned(sub: Subject, onProgress?: (msg: 
       height: size.height,
       aspectRatio: '16:9',
       outputBackground: 'white',
-      referenceImages: refs.length ? refs : undefined,
-      referenceLabels: labels.length ? labels : undefined,
+      referenceImages: refs.referenceImages,
       signal
     },
     onProgress
@@ -362,6 +353,7 @@ async function generatePropSheetUnversioned(prop: StoryProp, onProgress?: (msg: 
   const current = project.current && resourceInputProject(project.current, { type: 'prop', id: prop.id })
   const latest = current?.props?.find(item => item.id === prop.id)
   if (!current || !latest) throw new Error('找不到道具')
+  if (latest.visualDesignPending) throw Error('道具美术设定尚未完成，请先重试提炼角色')
   const node = current.canvas?.nodes.find(item => item.type === 'prop' && item.data.propId === latest.id)
   const prompt = propSendPrompt(latest, current)
   const generationSettings = imageNodeInput('prop', latest.id)
@@ -467,12 +459,12 @@ async function generateScenePlateUnversioned(scn: Scene, onProgress?: (msg: stri
   const generationSettings = imageNodeInput('scene', latest.id)
   const look = lookFromScript(source.script)
   const style = look.style
-  const extras = await extraRefBlobs(latest.referenceAssetIds, `场景「${latest.name}」参考，空间和光线必须一致`)
+  const refs = await sheetReferenceInput(source, latest)
   const prompt = sceneSendPrompt(latest, source)
   if (!latest.platePrompt?.trim()) {
     project.updateScene(latest.id, { platePrompt: prompt })
   }
-  onProgress?.(extras.blobs.length ? `生成场景锚点图（${extras.blobs.length} 张参考）...` : '生成场景锚点图...')
+  onProgress?.(refs.rows.length ? `生成场景锚点图（${refs.rows.length} 张参考）...` : '生成场景锚点图...')
   const size = imageGenSize('sheet')
   if (project.current?.id === source.id) captureResourceRunInput(project.current, { type: 'scene', id: latest.id })
   const result = await generateImage(
@@ -483,8 +475,7 @@ async function generateScenePlateUnversioned(scn: Scene, onProgress?: (msg: stri
       width: size.width,
       height: size.height,
       aspectRatio: '16:9',
-      referenceImages: extras.blobs.length ? extras.blobs.slice(0, 10) : undefined,
-      referenceLabels: extras.labels.length ? extras.labels.slice(0, 10) : undefined,
+      referenceImages: refs.referenceImages,
       signal
     },
     onProgress
@@ -532,9 +523,6 @@ async function generateShotBoardUnversioned(shot: Shot, onProgress?: (msg: strin
     labels.push(bundle.labels[i])
   }
   const prompt = boardSendPrompt(shot, source)
-  if (!shot.boardPrompt?.trim() && project.current?.id === source.id) {
-    project.updateShot(shot.id, { boardPrompt: prompt })
-  }
   onProgress?.(blobs.length ? `画故事看板（${blobs.length} 张参考）...` : '画故事看板...')
   const aspectRatio = shotNodeAspect(source, shot.id, 'shotBoard')
   const size = imageGenSize('shot', aspectRatio)
@@ -554,7 +542,7 @@ async function generateShotBoardUnversioned(shot: Shot, onProgress?: (msg: strin
     onProgress
   )
   const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-    generation: result.generation,
+    generation: result.generation && { ...result.generation, promptReferences: bundle.ids.map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
     filename: `board_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt,
     projectId: source.id,
@@ -587,7 +575,7 @@ async function generateShotImageUnversioned(shot: Shot, onProgress?: (msg: strin
   } else {
     for (const sub of subjectsForShot(shot, project.current)) {
       const latest = (project.current.subjects ?? []).find((item) => item.id === sub.id) || sub
-      if (latest.designSheetAssetId) continue
+      if (castImage(shot, latest)) continue
       onProgress?.(`先补「${latest.name}」角色设计图…`)
       await generateSubjectSheet(latest, onProgress, signal)
       checkOwner()
@@ -618,13 +606,7 @@ async function generateShotImageUnversioned(shot: Shot, onProgress?: (msg: strin
     blobs.push(b)
     labels.push(bundle.labels[i])
   }
-  let prompt = shotImageSendPrompt(shot, source)
-  if (!videoRequiresStoryboard(source) && !/2\s*列|四宫格|正好\s*4\s*格/.test(prompt)) {
-    prompt = defaultShotImagePrompt(shot, source)
-  }
-  if (prompt !== (shot.imagePrompt || '') && project.current?.id === source.id) {
-    project.updateShot(shot.id, { imagePrompt: prompt })
-  }
+  const prompt = shotImageSendPrompt(shot, source)
   onProgress?.(blobs.length ? `画四宫格关键帧（${blobs.length} 张人物/场景参考）...` : '画四宫格关键帧...')
   const aspectRatio = shotNodeAspect(source, shot.id, 'shotImage')
   const size = imageGenSize('shot', aspectRatio)
@@ -644,7 +626,7 @@ async function generateShotImageUnversioned(shot: Shot, onProgress?: (msg: strin
     onProgress
   )
   const asset = await assets.add(result.blob, 'image', 'ai-generated', {
-    generation: result.generation,
+    generation: result.generation && { ...result.generation, promptReferences: bundle.ids.map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
     filename: `shot_${shot.index + 1}_${Date.now().toString(36)}`,
     prompt,
     projectId: source.id,
@@ -704,7 +686,7 @@ async function renderShotFrame(
   const assets = useAssetsStore()
   if (!project.current) throw new Error('没有打开的项目')
   const source = sourceOverride || resourceInputProject(project.current, { type: 'shotFrames', id: shot.id })
-  const prompt = shotFrameSendPrompt(shot, source, which)
+  const prompt = shotImagePromptDraft(shot, source, which === 'start' ? 'startFramePrompt' : 'endFramePrompt', referenceIds).text
   const look = lookFromScript(source.script)
   const frameNode = source.canvas?.nodes.find(n => n.type === 'shotFrames' && n.data.shotId === shot.id)
   const aspectRatio = frameNode ? canvasNodeAspect(frameNode, source.settings.aspectRatio)
@@ -785,7 +767,7 @@ async function generateShotFramePairUnversioned(
     } else {
       for (const sub of subjectsForShot(shot, project.current)) {
         const latest = (project.current.subjects ?? []).find((item) => item.id === sub.id) || sub
-        if (latest.designSheetAssetId) continue
+        if (castImage(shot, latest)) continue
         onProgress?.(`先补「${latest.name}」角色设计图…`)
         await generateSubjectSheet(latest, onProgress, signal)
         checkOwner()
@@ -816,7 +798,7 @@ async function generateShotFramePairUnversioned(
   const startBlobs = [...blobs]
   const startLabels = [...labels]
   const startIds = [...ids]
-  if (prevTailId) {
+  if (prevTailId && !ids.includes(prevTailId)) {
     const tail = await tryLoadRefImageBlob(prevTailId)
     if (tail) {
       startBlobs.push(tail)
@@ -859,7 +841,7 @@ async function regenerateShotFrameUnversioned(
   if (which === 'end') {
     const firstId = shot.firstFrameAssetId
     const first = firstId ? await tryLoadRefImageBlob(firstId) : undefined
-    if (first) {
+    if (first && !ids.includes(firstId!)) {
       blobs.push(first)
       ids.push(firstId!)
       labels.push('the first frame of this same shot; keep identical camera, lens, outfit and lighting')
@@ -869,7 +851,7 @@ async function regenerateShotFrameUnversioned(
     const pos = ordered.findIndex((item) => item.id === shot.id)
     const prevTailId = pos > 0 ? ordered[pos - 1]?.lastFrameAssetId : undefined
     const tail = prevTailId ? await tryLoadRefImageBlob(prevTailId) : undefined
-    if (tail) {
+    if (tail && !ids.includes(prevTailId!)) {
       blobs.push(tail)
       ids.push(prevTailId!)
       labels.push('the last frame of the previous shot; continue from this exact framing and lighting')
@@ -888,7 +870,7 @@ async function ensureShotVideoRefs(shot: Shot, onProgress?: (msg: string) => voi
   const checkOwner = () => { if (project.current?.id !== ownerId) throw new Error('已切换项目，请返回原项目继续生成') }
   for (const sub of subjectsForShot(shot, project.current)) {
     const latest = (project.current.subjects ?? []).find((item) => item.id === sub.id) || sub
-    if (latest.designSheetAssetId) continue
+    if (castImage(shot, latest)) continue
     onProgress?.(`先补「${latest.name}」角色设计图…`)
     await generateSubjectSheet(latest, onProgress, signal)
     checkOwner()
@@ -1180,7 +1162,7 @@ function sortNodeIdsByShotIndex(p: Project, ids: string[]): string[] {
  * 这张图可以当下一段的首帧、当参考图继续生图，也可以单独下载再加工。
  * 同一个视频重复截取时只刷新那一个节点，不会堆出一串重复节点。
  */
-export async function grabVideoLastFrameNode(
+async function grabVideoLastFrameNodeLocal(
   nodeId: string,
   onProgress?: (msg: string) => void
 ): Promise<ID> {
@@ -1349,7 +1331,10 @@ async function generateTrackedShotVideo(
   }
   const boundProfile = videoNode()?.data.videoProfileId || shot.videoProfileId
   if (boundProfile) shot = { ...shot, videoProfileId: boundProfile }
-  const audioInput = workflow?.mode === 'fl2va' ? {} : await videoReferenceAudioInput(videoNode())
+  const data = videoNode()?.data || {videoModel}
+  const inputs = shotVideoInputs(owner, shot, data, syncProfile)
+  if (!inputs.caps.modes.includes(inputs.mode)) throw Error(inputs.caps.reasons[inputs.mode] || '请重新选择当前模型支持的视频生成模式。')
+  const audioInput = await videoReferenceAudioInput(videoNode(), inputs.audios, inputs.caps.maxAudios)
   const cloudConfig = getVideoConfig(canvasVideoProfileForShot(shot, owner))
   if (audioSyncWorkflow) {
     const node = videoNode()
@@ -1373,15 +1358,20 @@ async function generateTrackedShotVideo(
     await publishGeneratedResource(asset.projectId!, { type: 'shotVideo', id: shot.id }, { output: asset.id }); await setTask()
     return asset
   }
-  if (videoModel !== 'wan-prime' && videoModel !== 'h3-v5' && isDashScopeEndpoint(cloudConfig) && !cloudConfig.adapter?.type) {
-    if (shot.h3GenMode === 'fl2va' || owner.settings.h3ShotChainMode === 'fl2va') throw new Error('百炼单张首帧接入请关闭 H3 首尾帧链模式')
-    const frameId = shot.firstFrameAssetId || shot.imageAssetId
-    const imageBlob = frameId ? await tryLoadRefImageBlob(frameId) : undefined
-    if (cloudConfig.workflowId.includes('i2v') && !imageBlob) throw new Error('请先生成或选用本镜单幅配图作为万相首帧')
+  const dashscope = videoModel !== 'wan-prime' && videoModel !== 'h3-v5' && isDashScopeEndpoint(cloudConfig) && !cloudConfig.adapter?.type
+  if (dashscope || inputs.mode === 'text' || inputs.mode === 'image') {
+    const ids = inputs.images
+    if (inputs.mode === 'first-last' && (!(shot.firstFrameAssetId || shot.imageAssetId) || !shot.lastFrameAssetId)) throw Error('首尾帧模式需要首帧和尾帧。')
+    if (inputs.mode === 'image' && !ids.length) throw Error('图生视频需要选择首帧图片。')
+    const blobs = await Promise.all(ids.map((id, i) => loadRefImageBlob(id, '参考图 ' + (i + 1))))
+    if (cloudConfig.workflowId.includes('i2v') && !blobs.length) throw new Error('请先生成或选用本镜单幅配图作为万相首帧')
     const result = await generateTrackedVideo(trace, {
       ...audioInput,
-      referenceBindings: videoReferenceBindings(frameId ? [frameId] : [], referenceAudioIds(videoNode()?.data), videoNode()?.data.videoReferenceOrder),
-      imageBlob: imageBlob || undefined, prompt: draft ?? '', promptAsIs: true,
+      referenceBindings: videoReferenceBindings(ids, inputs.audios, inputs.frames ? [] : data.videoReferenceOrder),
+      imageBlob: blobs[0], referenceImages: inputs.mode === 'first-last' ? [] : blobs.slice(1),
+      lastFrameBlob: inputs.mode === 'first-last' ? blobs[1] : undefined, videoGenerationMode: inputs.mode,
+      h3GenMode: inputs.mode === 'first-last' ? 'fl2va' : 'reference',
+      prompt: draft ?? '', promptAsIs: true,
       duration: shot.duration, width: videoSize.width, height: videoSize.height,
       aspectRatio, videoAspectAuto: videoNode()?.data.videoAspectAuto,
       videoModel, videoProfileId: canvasVideoProfileForShot(shot, owner), videoResolution: canvasVideoResolutionForShot(shot, videoModel, owner), ...requestSpeech, signal, resumeTaskId: shot.videoTaskId,
@@ -1399,11 +1389,11 @@ async function generateTrackedShotVideo(
     await setTask()
     return asset
   }
-  const chainFl2va =
+  const chainFl2va = !data.videoGenerationMode &&
     (!autodlWorkflowForProfile(cloudConfig) || autodlWorkflowForProfile(cloudConfig)?.mode === 'fl2va') &&
     videoModel !== 'wan-prime' &&
     (owner.settings.h3ShotChainMode || 'auto') === 'fl2va'
-  const perShotFl2va = shotUsesFl2va(shot, videoModel)
+  const perShotFl2va = inputs.mode === 'first-last' && !chainFl2va
   // 链模式凑不齐首尾帧时降级出片，但首帧（上一镜末帧）仍然要带进常规流程，
   // 否则「首尾帧链」一降级就断成互不相干的镜头。
   let chainFirstBlob: Blob | undefined
@@ -1491,7 +1481,7 @@ async function generateTrackedShotVideo(
       const result = await generateTrackedVideo(trace,
         {
           ...audioInput,
-          referenceBindings: videoReferenceBindings([shot.firstFrameAssetId || shot.imageAssetId!, shot.lastFrameAssetId!].filter(Boolean), []),
+          referenceBindings: videoReferenceBindings([firstSource!.assetId, lastSourceId!], []),
           imageBlob: firstBlob,
           lastFrameBlob: lastBlob,
           prompt: officialPrompt,
@@ -1658,7 +1648,7 @@ async function generateTrackedShotVideo(
   const result = await generateTrackedVideo(trace,
     {
       ...audioInput,
-      referenceBindings: videoReferenceBindings(packed.map(item => item.id), referenceAudioIds(videoNode()?.data), videoNode()?.data.videoReferenceOrder),
+      referenceBindings: videoReferenceBindings(packed.map(item => item.id), inputs.audios, videoNode()?.data.videoReferenceOrder),
       imageBlob: blobs[0],
       referenceImages: blobs.slice(1),
       prompt: officialPrompt,
@@ -1687,7 +1677,7 @@ async function generateTrackedShotVideo(
       videoResolution: canvasVideoResolutionForShot(shot, videoModel, owner),
       videoAudioEnabled: videoNode()?.data.videoAudioEnabled,
       h3GenMode: 'reference',
-      mode: 'R2VA',
+      mode: 'R2VA', videoGenerationMode: inputs.mode,
       ...requestSpeech, signal,
       resumeTaskId: shot.videoTaskId,
       onTaskSubmitted: taskId => setTask(taskId)
@@ -1711,7 +1701,7 @@ async function generateTrackedShotVideo(
 }
 
 /** 按本镜场记和章节剧本，用导演口吻重写视频内容表现。 */
-export async function rewriteShotPerformance(shot: Shot, signal?: AbortSignal): Promise<string> {
+async function rewriteShotPerformanceLocal(shot: Shot, signal?: AbortSignal): Promise<string> {
   const project = useProjectStore()
   if (!project.current) throw new Error('没有打开的项目')
   const shots = project.current.shots
@@ -1734,7 +1724,7 @@ export async function rewriteShotPerformance(shot: Shot, signal?: AbortSignal): 
 }
 
 /** 把节点上现有的提示词编成 H3 官方格式。以框里的原文为准，不拿空口播栏覆盖台词。 */
-export function optimizeShotVideoPrompt(shot: Shot, signal?: AbortSignal, skills?: readonly Skill[]): Promise<string> {
+function optimizeShotVideoPromptLocal(shot: Shot, signal?: AbortSignal, skills?: readonly Skill[]): Promise<string> {
   const nodeId = `shotVideo:${shot.id}`
   const selected = skills ?? selectedPromptSkills(nodeId)
   return optimizeCoachedCanvasPrompt(nodeId, selected, signal)
@@ -1933,7 +1923,7 @@ async function generateFreeformAudioUnversioned(nodeId: string, onProgress?: (ms
  * 把刚写好的剧本存成一份本地 Markdown，并登记进资源库的「剧本」。
  * 归档失败不能影响生成流程，所以这里只提示不抛错。
  */
-export async function archivePlayToScriptLibrary(
+async function archivePlayToScriptLibraryLocal(
   project: Project,
   options: {
     mode?: 'write' | 'continue'
@@ -1962,7 +1952,7 @@ function ensurePlayNode() {
 }
 
 /** Persist a finished draft verbatim. The caller must supply the user's confirmed text. */
-export async function runSavePlay(text: string, onProgress?: (message: string) => void, signal?: AbortSignal) {
+async function runSavePlayLocal(text: string, onProgress?: (message: string) => void, signal?: AbortSignal) {
   ensureNotCancelled(signal)
   const project = useProjectStore(), current = project.current
   const content = text.trim()
@@ -1986,7 +1976,7 @@ export async function runSavePlay(text: string, onProgress?: (message: string) =
   onProgress?.('已保存完整剧本原文，无需重新生成')
 }
 
-export async function runGeneratePlay(
+async function runGeneratePlayLocal(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
   model?: string,
@@ -2170,6 +2160,8 @@ function mergeSubjectAssets(next: Subject[], prev: Subject[]): Subject[] {
     propSheetAssetId: old.propSheetAssetId,
     propSheetHistoryIds: old.propSheetHistoryIds,
     referenceAssetIds: old.referenceAssetIds,
+    promptReferenceIds: old.promptReferenceIds,
+    referencePurposes: old.referencePurposes,
     propReferenceAssetIds: old.propReferenceAssetIds
   }))
 }
@@ -2185,6 +2177,8 @@ function mergeSceneAssets(next: Scene[], prev: Scene[]): Scene[] {
     propSheetAssetId: old.propSheetAssetId,
     propSheetHistoryIds: old.propSheetHistoryIds,
     referenceAssetIds: old.referenceAssetIds,
+    promptReferenceIds: old.promptReferenceIds,
+    referencePurposes: old.referencePurposes,
     propReferenceAssetIds: old.propReferenceAssetIds
   }))
 }
@@ -2194,7 +2188,7 @@ function mergeShotAssets(next: Shot[], prev: Shot[]): Shot[] {
 }
 
 /** 第二步：从完整剧本提炼人物 / 场景 / 分镜。可指定只重提其中一组，角色/场景按名字保留，分镜按原文身份与内容匹配素材。 */
-export async function runExtractStoryboard(
+async function runExtractStoryboardLocal(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
   model?: string,
@@ -2264,6 +2258,7 @@ export async function runExtractStoryboard(
   let expectedShotState = JSON.stringify(project.current.shots)
   const assertExtractionCurrent = () => {
     ensureNotCancelled(signal)
+    if (project.current?.id !== extractionProject.id) throw Error('项目已切换，旧提炼结果未写入当前项目；此前结果已保留。')
     if(extractStartAt === 'shots' && (project.current !== extractionProject || extractionState() !== baseExtractionState || JSON.stringify(project.current?.shots) !== expectedShotState)) {
       throw Error('提炼分镜期间剧本、资产、时长或已有分镜已变化；已保留当前修改，请重新提炼')
     }
@@ -2279,27 +2274,56 @@ export async function runExtractStoryboard(
           ? `${stage ? '重新提取分镜' : '继续拆分镜'}；发现 ${resumeCount} 个已完成镜头，将核对计划后续用…`
           : `${stage ? '重新提取分镜' : '人物和场景已保存；继续拆分镜'}；将按原文身份和内容匹配已有素材…`
   )
+  const cloneAssets = () => JSON.parse(JSON.stringify({subjects:project.current?.subjects||[],props:project.current?.props||[]}))
+  let assetBaseline = cloneAssets()
+  const initialPromptProject = JSON.parse(JSON.stringify(project.current))
   let finalStagePersisted = false
   const persistStage = async (
     done: ExtractStage,
     partial: import('@/services/ai/storyboard').StoryboardResult,
-    meta?: { partial?: boolean; completed?: number; total?: number }
+    meta?: { partial?: boolean; completed?: number; total?: number; phase?: 'roster' | 'design' }
   ) => {
     assertExtractionCurrent()
     if (!project.current) return
     if (done === 'subjects') {
       if (partial.assetArtDirection && project.current.script) project.setScript({...project.current.script,assetArtDirection:partial.assetArtDirection})
-      project.setSubjects(mergeSubjectAssets(partial.subjects ?? [], project.current.subjects ?? []))
-      if (partial.props?.length) {
-        const known = new Map((project.current.props ?? []).map(item => [item.name.trim(), item]))
-        for (const prop of partial.props) {
-          const existing = known.get(prop.name)
-          known.set(prop.name, existing
-            ? { ...existing, description:prop.description, visualDesign:prop.visualDesign, mentions: prop.mentions }
-            : { ...prop, id: `prop_${crypto.randomUUID()}` })
-        }
-        project.setProps([...known.values()])
+      if (partial.assetExtractionCheckpoint && project.current.script) {
+        project.setScript({...project.current.script,assetExtractionCheckpoint:partial.assetExtractionCheckpoint})
       }
+      // Resolve ids against the last published baseline, so renames/deletions made while
+      // the model runs cannot accidentally resurrect a second copy of an asset.
+      const subjects = mergeSubjectAssets(partial.subjects ?? [], assetBaseline.subjects)
+      const known = new Map<string, StoryProp>(assetBaseline.props.map((item:StoryProp) => [item.name.trim(), item]))
+      for (const prop of partial.props || []) {
+        const existing = known.get(prop.name.trim())
+        known.set(prop.name.trim(), existing ? {...existing,...prop,id:existing.id,
+          sheetPrompt:existing.sheetPrompt,referenceAssetIds:existing.referenceAssetIds,
+          designSheetAssetId:existing.designSheetAssetId,designSheetHistoryIds:existing.designSheetHistoryIds}
+          : {...prop,id:`prop_${crypto.randomUUID()}`})
+      }
+      const desired = {subjects,props:[...known.values()]}
+      if (meta?.phase !== 'roster') {
+        for (const kind of ['subject','prop'] as const) {
+          for (const asset of kind === 'subject' ? desired.subjects : desired.props) {
+            if (asset.visualDesignPending) continue
+            const old = (kind === 'subject' ? assetBaseline.subjects : assetBaseline.props).find((a:Subject|StoryProp)=>a.id===asset.id)
+            const original = (kind === 'subject' ? initialPromptProject.subjects : initialPromptProject.props || []).find((a:Subject|StoryProp)=>a.id===asset.id)
+            const oldDefault = original && rebuildGeneratePrompt(kind,initialPromptProject,original).sheetPrompt
+            const generated = asset.sheetPrompt == null || (old?.sheetPrompt && (old.sheetPrompt===old.visualDesignCache?.generatedSheetPrompt || old.sheetPrompt===oldDefault))
+            if (generated) {
+              const patch = rebuildGeneratePrompt(kind,project.current,asset)
+              if (patch) {
+                asset.sheetPrompt=patch.sheetPrompt
+                if (asset.visualDesignCache) asset.visualDesignCache={...asset.visualDesignCache,generatedSheetPrompt:patch.sheetPrompt}
+              }
+            }
+          }
+        }
+      }
+      const merged = mergeProjectChanges(assetBaseline,desired,cloneAssets())
+      project.setSubjects(merged.subjects)
+      project.setProps(merged.props)
+      assetBaseline = JSON.parse(JSON.stringify(desired))
     } else if (done === 'scenes') {
       project.setScenes(mergeSceneAssets(partial.scenes ?? [], project.current.scenes ?? []))
       if (project.current.script) {
@@ -2340,7 +2364,9 @@ export async function runExtractStoryboard(
     project.setCanvas(rebuildCanvasGraph(project.current, true))
     const landed =
       done === 'subjects'
-        ? `✓ 人物已上画布（${project.current.subjects?.length || 0} 个），本步完成`
+        ? meta?.phase === 'roster'
+          ? `名单已上画布：${partial.subjects?.length || 0} 个角色、${partial.props?.length || 0} 个道具，美术设定正在完善…`
+          : `✓ 角色与道具美术设定已保存，本步完成`
         : done === 'scenes'
           ? `✓ 场景已上画布（${project.current.scenes?.length || 0} 个），本步完成`
           : meta?.partial
@@ -2366,6 +2392,7 @@ export async function runExtractStoryboard(
       extractStopAfter: extractStartAt,
       existingSubjects: JSON.parse(JSON.stringify(project.current.subjects || [])),
       existingAssetArtDirection: project.current.script.assetArtDirection,
+      existingAssetExtraction: project.current.script.assetExtractionCheckpoint,
       existingProps: JSON.parse(JSON.stringify(project.current.props || [])),
       existingScenes: JSON.parse(JSON.stringify(project.current.scenes || [])),
       workflowMode: project.current.script.workflowMode,
@@ -2434,7 +2461,7 @@ function groupChildNodeIds(groupId: string): string[] {
 }
 
 /** 分组标题栏「一键生成」：并行跑这一组下面的全部出图节点。 */
-export async function runGenerateGroup(
+async function runGenerateGroupLocal(
   groupId: string,
   onProgress?: RunProgress,
   signal?: AbortSignal
@@ -2469,6 +2496,8 @@ export async function runGenerateGroup(
     const noun =
       groupId === 'group-subjects'
         ? '人物四视图'
+        : groupId === 'group-props'
+          ? '道具多角度图'
         : groupId === 'group-scenes'
           ? '场景锚点图'
           : groupId === 'group-videos'
@@ -2510,7 +2539,7 @@ export async function runGenerateGroup(
 }
 
 /** 分组标题栏「重新提取」：只重提这一组，不清空其它组。 */
-export async function runExtractGroup(
+async function runExtractGroupLocal(
   groupId: string,
   onProgress?: RunProgress,
   signal?: AbortSignal,
@@ -2545,7 +2574,7 @@ export async function runExtractGroup(
 }
 
 /** 剧本节点动作：默认只写剧本，提炼必须显式传入 extract */
-export async function runScriptNode(
+async function runScriptNodeLocal(
   kind: 'play' | 'extract' | 'continue' = 'play',
   onProgress?: RunProgress,
   signal?: AbortSignal,
@@ -2598,12 +2627,12 @@ export async function recoverExtractionTasks() {
 }
 
 /** @deprecated 兼容旧名：始终只走第一步写剧本，避免一步拆出全部节点 */
-export async function runStoryboard(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function runStoryboardLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   return runGeneratePlay(onProgress, signal)
 }
 
 /** 视频复刻：存参考视频 + 产品图 → 分析镜头 → 写剧本并提炼节点 */
-export async function runVideoRemake(
+async function runVideoRemakeLocal(
   input: {
     videoFile: File | Blob
     productFiles?: File[]
@@ -2704,7 +2733,7 @@ export async function runVideoRemake(
 }
 
 /** 用项目里已保存的参考视频和产品图重新分析 */
-export async function rerunVideoRemake(
+async function rerunVideoRemakeLocal(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
 ) {
@@ -2726,10 +2755,9 @@ export async function rerunVideoRemake(
   })
 }
 
-async function videoReferenceAudioInput(node?: CanvasNode) {
-  const ids = referenceAudioIds(node?.data)
+async function videoReferenceAudioInput(node?: CanvasNode, ids = referenceAudioIds(node?.data), max = 3) {
   if (!ids.length) return {}
-  if (ids.length > 3) throw new Error('H3最多支持3条参考声音，请减少声音素材。')
+  if (ids.length > max) throw new Error(`当前接入最多支持 ${max} 条参考声音，请在本镜移除多余音频。`)
   const assets = useAssetsStore(), library = useLibraryStore()
   const blobs: Blob[] = [], metadata: Array<{ assetId: string; filename: string }> = []
   for (const id of ids) {
@@ -2811,7 +2839,7 @@ async function generateTrackedFreeformImage(
 }
 
 /** Scene optimization shares history/stale-edit guards but uses environment-specific art direction. */
-export function optimizeScenePlatePrompt(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
+function optimizeScenePlatePromptLocal(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
   return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
     const p = useProjectStore().current
     const node = p?.canvas?.nodes.find(item => item.id === nodeId)
@@ -2825,13 +2853,14 @@ export function optimizeScenePlatePrompt(nodeId: string, signal?: AbortSignal, s
 }
 
 /** Explicit asset design optimization; history guards preserve edits made while the model runs. */
-export function optimizeAssetSheetPrompt(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
+function optimizeAssetSheetPromptLocal(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
   return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
     const p = useProjectStore().current
     const node = p?.canvas?.nodes.find(item => item.id === nodeId)
     const asset = node?.type === 'subject' ? p?.subjects?.find(item => item.id === node.data.subjectId)
       : node?.type === 'prop' ? p?.props?.find(item => item.id === node.data.propId) : undefined
     if (!p || !node || !asset) throw Error('请选择角色或道具节点')
+    if (asset.visualDesignPending) throw Error('美术设定尚未完成，请先重试提炼角色')
     const referenceIds = resolvedCanvasReferenceAssetIds(p,node)
     const slots = canvasReferenceSlotEntries(p,node)
     const context = {model:imageSettingsForNode(node).model || '当前图片模型',aspectRatio:'16:9',
@@ -2842,7 +2871,7 @@ export function optimizeAssetSheetPrompt(nodeId: string, signal?: AbortSignal, s
 }
 
 /** Optimize a still-image prompt without changing references, settings or submitting generation. */
-export function optimizeFreeformImagePrompt(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[], hint?: string) {
+function optimizeFreeformImagePromptLocal(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[], hint?: string) {
   return withPromptOptimization(nodeId, skills ?? selectedPromptSkills(nodeId), signal,
     (_draft, skillPrompt) => compileFreeformImagePrompt(nodeId, signal, skillPrompt, hint))
 }
@@ -2908,7 +2937,7 @@ async function generateTrackedFreeformVideo(
   const issue = videoNodeInputIssue(data, caps, allIds, allAudioIds)
   if (issue) throw new Error(issue)
   const audioIds = mode === 'omni' || caps.audioSync ? allAudioIds : []
-  const audioMeta = mode === 'omni' || caps.audioSync ? await videoReferenceAudioInput(node) : {}
+  const audioMeta = mode === 'omni' || caps.audioSync ? await videoReferenceAudioInput(node, audioIds, caps.maxAudios) : {}
   const audioInput = caps.audioSync ? { audioSync: true, audioBlob: audioMeta.referenceAudioBlob, referenceAudio: audioMeta.referenceAudio, referenceAudios: audioMeta.referenceAudios } : audioMeta
   const videoModel = normalizeVideoGenModel(data.videoModel)
   const useFl2va = mode === 'first-last'
@@ -2977,12 +3006,12 @@ async function generateTrackedFreeformVideo(
   return lastAsset!
 }
 
-export function optimizeFreeformVideoPrompt(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[]): Promise<string> {
+function optimizeFreeformVideoPromptLocal(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[]): Promise<string> {
   const selected = skills ?? selectedPromptSkills(nodeId)
   return optimizeCoachedCanvasPrompt(nodeId, selected, signal)
 }
 
-export function optimizeCoachedCanvasPrompt(nodeId: string, skills: readonly Skill[], signal?: AbortSignal, hint?: string, onProgress?: (msg: string) => void) {
+function optimizeCoachedCanvasPromptLocal(nodeId: string, skills: readonly Skill[], signal?: AbortSignal, hint?: string, onProgress?: (msg: string) => void) {
   return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
     const project = useProjectStore().current
     const node = project?.canvas?.nodes.find(item => item.id === nodeId)
@@ -3058,7 +3087,7 @@ async function compileFreeformVideoPrompt(nodeId: string, signal?: AbortSignal, 
   return compiled
 }
 
-export async function runCanvasNode(
+async function runCanvasNodeLocal(
   nodeId: string,
   onProgress?: RunProgress,
   signal?: AbortSignal,
@@ -3176,7 +3205,7 @@ export async function runCanvasNode(
   }, signal)
 }
 
-export async function generateMissingSheets(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingSheetsLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   const four = (p.subjects ?? [])
@@ -3185,7 +3214,7 @@ export async function generateMissingSheets(onProgress?: (msg: string) => void, 
   await mapPool(four, 3, (id) => runCanvasNode(id, (_nid, msg) => onProgress?.(msg), signal))
 }
 
-export async function generateMissingPropSheets(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingPropSheetsLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   const props = (p.scenes ?? [])
@@ -3194,7 +3223,7 @@ export async function generateMissingPropSheets(onProgress?: (msg: string) => vo
   await mapPool(props, 3, (id) => runCanvasNode(id, (_nid, msg) => onProgress?.(msg), signal))
 }
 
-export async function generateMissingBoards(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingBoardsLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   const boardIds = shotsMissingStoryboard(p).map((s) => `shotBoard:${s.id}`)
@@ -3204,14 +3233,14 @@ export async function generateMissingBoards(onProgress?: (msg: string) => void, 
   await generateMissingImages(onProgress, signal)
 }
 
-export async function generateMissingPlates(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingPlatesLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   const ids = (p.scenes ?? []).filter((s) => !s.plateAssetId).map((s) => `scene:${s.id}`)
   await mapPool(ids, 3, (id) => runCanvasNode(id, (_nid, msg) => onProgress?.(msg), signal))
 }
 
-export async function generateMissingImages(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingImagesLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   const ids = shotsMissingKeyframe(p).map((s) => `shotImage:${s.id}`)
@@ -3223,7 +3252,7 @@ export async function generateMissingImages(onProgress?: (msg: string) => void, 
  * 首尾帧模式下出片前的补帧：视频吃的就是这两张帧，缺了必须先按镜号画出来，
  * 否则整列首尾帧会被跳过，这个模式等于白开。画不成的镜头只记一笔、照常出片，绝不拦流程。
  */
-export async function ensureShotFrames(
+async function ensureShotFramesLocal(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal
 ): Promise<number> {
@@ -3248,7 +3277,7 @@ export async function ensureShotFrames(
   return done
 }
 
-export async function generateMissingVideos(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingVideosLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   await ensureShotFrames(onProgress, signal)
@@ -3263,66 +3292,66 @@ export async function generateMissingVideos(onProgress?: (msg: string) => void, 
   )
 }
 
-export async function generateMissingAudio(onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateMissingAudioLocal(onProgress?: (msg: string) => void, signal?: AbortSignal) {
   const p = useProjectStore().current
   if (!p) return
   const ids = p.shots.filter((s) => needsExternalTts(s, p) && !s.audioAssetId).map((s) => `audio:${s.id}`)
   await mapPool(ids, 3, (id) => runCanvasNode(id, (_nid, msg) => onProgress?.(msg), signal))
 }
 
-export async function generateSubjectSheet(sub: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateSubjectSheetLocal(sub: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'subject', id: sub.id }, signal, () => generateSubjectSheetUnversioned(sub, onProgress, signal))
 }
 
-export async function generatePropSheet(prop: StoryProp, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generatePropSheetLocal(prop: StoryProp, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'prop', id: prop.id }, signal, () => generatePropSheetUnversioned(prop, onProgress, signal))
 }
 
-export async function generateScenePropSheet(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateScenePropSheetLocal(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'sceneProps', id: scn.id }, signal, () => generateScenePropSheetUnversioned(scn, onProgress, signal))
 }
 
-export async function generateScenePlate(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateScenePlateLocal(scn: Scene, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'scene', id: scn.id }, signal, () => generateScenePlateUnversioned(scn, onProgress, signal))
 }
 
-export async function generateShotBoard(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateShotBoardLocal(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'shotBoard', id: shot.id }, signal, () => generateShotBoardUnversioned(shot, onProgress, signal))
 }
 
-export async function generateShotImage(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateShotImageLocal(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'shotImage', id: shot.id }, signal, () => generateShotImageUnversioned(shot, onProgress, signal))
 }
 
-export async function generateShotFramePair(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<{ first: Asset; last: Asset }> {
+async function generateShotFramePairLocal(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<{ first: Asset; last: Asset }> {
   return withResourceRun({ type: 'shotFrames', id: shot.id }, signal, () => generateShotFramePairUnversioned(shot, onProgress, signal))
 }
 
-export async function generateShotVideo(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateShotVideoLocal(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'shotVideo', id: shot.id }, signal, () => generateShotVideoUnversioned(shot, onProgress, signal))
 }
 
-export async function generateShotAudio(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateShotAudioLocal(shot: Shot, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'audio', id: shot.id }, signal, () => generateShotAudioUnversioned(shot, onProgress, signal))
 }
 
-export async function generateFreeformAudio(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateFreeformAudioLocal(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'audioGen', id: nodeId }, signal, () => generateFreeformAudioUnversioned(nodeId, onProgress, signal))
 }
 
-export async function generateFreeformImage(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateFreeformImageLocal(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'imageGen', id: nodeId }, signal, () => generateFreeformImageUnversioned(nodeId, onProgress, signal))
 }
 
-export async function generateFreeformVideo(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function generateFreeformVideoLocal(nodeId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'videoGen', id: nodeId }, signal, () => generateFreeformVideoUnversioned(nodeId, onProgress, signal))
 }
 
-export async function regenerateShotFrame(shot: Shot, which: 'start' | 'end', onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
+async function regenerateShotFrameLocal(shot: Shot, which: 'start' | 'end', onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Asset> {
   return withResourceRun({ type: 'shotFrames', id: shot.id }, signal, () => regenerateShotFrameUnversioned(shot, which, onProgress, signal))
 }
 
-export async function generateSubjectPropSheet(subject: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal) {
+async function generateSubjectPropSheetLocal(subject: Subject, onProgress?: (msg: string) => void, signal?: AbortSignal) {
   return withResourceRun({ type: 'subjectProps', id: subject.id }, signal, async () => {
     const live = useProjectStore().current
     if (!live) throw new Error('没有打开的项目')
@@ -3342,3 +3371,126 @@ export async function generateSubjectPropSheet(subject: Subject, onProgress?: (m
     return asset
   })
 }
+
+export const grabVideoLastFrameNode = (...args: Parameters<typeof grabVideoLastFrameNodeLocal>): ReturnType<typeof grabVideoLastFrameNodeLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.grabVideoLastFrameNode', args) : grabVideoLastFrameNodeLocal(...args)) as ReturnType<typeof grabVideoLastFrameNodeLocal>
+
+export const rewriteShotPerformance = (...args: Parameters<typeof rewriteShotPerformanceLocal>): ReturnType<typeof rewriteShotPerformanceLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.rewriteShotPerformance', args) : rewriteShotPerformanceLocal(...args)) as ReturnType<typeof rewriteShotPerformanceLocal>
+
+export const optimizeShotVideoPrompt = (...args: Parameters<typeof optimizeShotVideoPromptLocal>): ReturnType<typeof optimizeShotVideoPromptLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.optimizeShotVideoPrompt', args) : optimizeShotVideoPromptLocal(...args)) as ReturnType<typeof optimizeShotVideoPromptLocal>
+
+export const archivePlayToScriptLibrary = (...args: Parameters<typeof archivePlayToScriptLibraryLocal>): ReturnType<typeof archivePlayToScriptLibraryLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.archivePlayToScriptLibrary', args) : archivePlayToScriptLibraryLocal(...args)) as ReturnType<typeof archivePlayToScriptLibraryLocal>
+
+export const runSavePlay = (...args: Parameters<typeof runSavePlayLocal>): ReturnType<typeof runSavePlayLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runSavePlay', args) : runSavePlayLocal(...args)) as ReturnType<typeof runSavePlayLocal>
+
+export const runGeneratePlay = (...args: Parameters<typeof runGeneratePlayLocal>): ReturnType<typeof runGeneratePlayLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runGeneratePlay', args) : runGeneratePlayLocal(...args)) as ReturnType<typeof runGeneratePlayLocal>
+
+export const runExtractStoryboard = (...args: Parameters<typeof runExtractStoryboardLocal>): ReturnType<typeof runExtractStoryboardLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runExtractStoryboard', args) : runExtractStoryboardLocal(...args)) as ReturnType<typeof runExtractStoryboardLocal>
+
+export const runGenerateGroup = (...args: Parameters<typeof runGenerateGroupLocal>): ReturnType<typeof runGenerateGroupLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runGenerateGroup', args) : runGenerateGroupLocal(...args)) as ReturnType<typeof runGenerateGroupLocal>
+
+export const runExtractGroup = (...args: Parameters<typeof runExtractGroupLocal>): ReturnType<typeof runExtractGroupLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runExtractGroup', args) : runExtractGroupLocal(...args)) as ReturnType<typeof runExtractGroupLocal>
+
+export const runScriptNode = (...args: Parameters<typeof runScriptNodeLocal>): ReturnType<typeof runScriptNodeLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runScriptNode', args) : runScriptNodeLocal(...args)) as ReturnType<typeof runScriptNodeLocal>
+
+export const runStoryboard = (...args: Parameters<typeof runStoryboardLocal>): ReturnType<typeof runStoryboardLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runStoryboard', args) : runStoryboardLocal(...args)) as ReturnType<typeof runStoryboardLocal>
+
+export const runVideoRemake = (...args: Parameters<typeof runVideoRemakeLocal>): ReturnType<typeof runVideoRemakeLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runVideoRemake', args) : runVideoRemakeLocal(...args)) as ReturnType<typeof runVideoRemakeLocal>
+
+export const rerunVideoRemake = (...args: Parameters<typeof rerunVideoRemakeLocal>): ReturnType<typeof rerunVideoRemakeLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.rerunVideoRemake', args) : rerunVideoRemakeLocal(...args)) as ReturnType<typeof rerunVideoRemakeLocal>
+
+export const optimizeScenePlatePrompt = (...args: Parameters<typeof optimizeScenePlatePromptLocal>): ReturnType<typeof optimizeScenePlatePromptLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.optimizeScenePlatePrompt', args) : optimizeScenePlatePromptLocal(...args)) as ReturnType<typeof optimizeScenePlatePromptLocal>
+
+export const optimizeAssetSheetPrompt = (...args: Parameters<typeof optimizeAssetSheetPromptLocal>): ReturnType<typeof optimizeAssetSheetPromptLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.optimizeAssetSheetPrompt', args) : optimizeAssetSheetPromptLocal(...args)) as ReturnType<typeof optimizeAssetSheetPromptLocal>
+
+export const optimizeFreeformImagePrompt = (...args: Parameters<typeof optimizeFreeformImagePromptLocal>): ReturnType<typeof optimizeFreeformImagePromptLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.optimizeFreeformImagePrompt', args) : optimizeFreeformImagePromptLocal(...args)) as ReturnType<typeof optimizeFreeformImagePromptLocal>
+
+export const optimizeFreeformVideoPrompt = (...args: Parameters<typeof optimizeFreeformVideoPromptLocal>): ReturnType<typeof optimizeFreeformVideoPromptLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.optimizeFreeformVideoPrompt', args) : optimizeFreeformVideoPromptLocal(...args)) as ReturnType<typeof optimizeFreeformVideoPromptLocal>
+
+export const optimizeCoachedCanvasPrompt = (...args: Parameters<typeof optimizeCoachedCanvasPromptLocal>): ReturnType<typeof optimizeCoachedCanvasPromptLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.optimizeCoachedCanvasPrompt', args) : optimizeCoachedCanvasPromptLocal(...args)) as ReturnType<typeof optimizeCoachedCanvasPromptLocal>
+
+export const runCanvasNode = (...args: Parameters<typeof runCanvasNodeLocal>): ReturnType<typeof runCanvasNodeLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.runCanvasNode', args) : runCanvasNodeLocal(...args)) as ReturnType<typeof runCanvasNodeLocal>
+
+export const generateMissingSheets = (...args: Parameters<typeof generateMissingSheetsLocal>): ReturnType<typeof generateMissingSheetsLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingSheets', args) : generateMissingSheetsLocal(...args)) as ReturnType<typeof generateMissingSheetsLocal>
+
+export const generateMissingPropSheets = (...args: Parameters<typeof generateMissingPropSheetsLocal>): ReturnType<typeof generateMissingPropSheetsLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingPropSheets', args) : generateMissingPropSheetsLocal(...args)) as ReturnType<typeof generateMissingPropSheetsLocal>
+
+export const generateMissingBoards = (...args: Parameters<typeof generateMissingBoardsLocal>): ReturnType<typeof generateMissingBoardsLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingBoards', args) : generateMissingBoardsLocal(...args)) as ReturnType<typeof generateMissingBoardsLocal>
+
+export const generateMissingPlates = (...args: Parameters<typeof generateMissingPlatesLocal>): ReturnType<typeof generateMissingPlatesLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingPlates', args) : generateMissingPlatesLocal(...args)) as ReturnType<typeof generateMissingPlatesLocal>
+
+export const generateMissingImages = (...args: Parameters<typeof generateMissingImagesLocal>): ReturnType<typeof generateMissingImagesLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingImages', args) : generateMissingImagesLocal(...args)) as ReturnType<typeof generateMissingImagesLocal>
+
+export const ensureShotFrames = (...args: Parameters<typeof ensureShotFramesLocal>): ReturnType<typeof ensureShotFramesLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.ensureShotFrames', args) : ensureShotFramesLocal(...args)) as ReturnType<typeof ensureShotFramesLocal>
+
+export const generateMissingVideos = (...args: Parameters<typeof generateMissingVideosLocal>): ReturnType<typeof generateMissingVideosLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingVideos', args) : generateMissingVideosLocal(...args)) as ReturnType<typeof generateMissingVideosLocal>
+
+export const generateMissingAudio = (...args: Parameters<typeof generateMissingAudioLocal>): ReturnType<typeof generateMissingAudioLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateMissingAudio', args) : generateMissingAudioLocal(...args)) as ReturnType<typeof generateMissingAudioLocal>
+
+export const generateSubjectSheet = (...args: Parameters<typeof generateSubjectSheetLocal>): ReturnType<typeof generateSubjectSheetLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateSubjectSheet', args) : generateSubjectSheetLocal(...args)) as ReturnType<typeof generateSubjectSheetLocal>
+
+export const generatePropSheet = (...args: Parameters<typeof generatePropSheetLocal>): ReturnType<typeof generatePropSheetLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generatePropSheet', args) : generatePropSheetLocal(...args)) as ReturnType<typeof generatePropSheetLocal>
+
+export const generateScenePropSheet = (...args: Parameters<typeof generateScenePropSheetLocal>): ReturnType<typeof generateScenePropSheetLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateScenePropSheet', args) : generateScenePropSheetLocal(...args)) as ReturnType<typeof generateScenePropSheetLocal>
+
+export const generateScenePlate = (...args: Parameters<typeof generateScenePlateLocal>): ReturnType<typeof generateScenePlateLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateScenePlate', args) : generateScenePlateLocal(...args)) as ReturnType<typeof generateScenePlateLocal>
+
+export const generateShotBoard = (...args: Parameters<typeof generateShotBoardLocal>): ReturnType<typeof generateShotBoardLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateShotBoard', args) : generateShotBoardLocal(...args)) as ReturnType<typeof generateShotBoardLocal>
+
+export const generateShotImage = (...args: Parameters<typeof generateShotImageLocal>): ReturnType<typeof generateShotImageLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateShotImage', args) : generateShotImageLocal(...args)) as ReturnType<typeof generateShotImageLocal>
+
+export const generateShotFramePair = (...args: Parameters<typeof generateShotFramePairLocal>): ReturnType<typeof generateShotFramePairLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateShotFramePair', args) : generateShotFramePairLocal(...args)) as ReturnType<typeof generateShotFramePairLocal>
+
+export const generateShotVideo = (...args: Parameters<typeof generateShotVideoLocal>): ReturnType<typeof generateShotVideoLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateShotVideo', args) : generateShotVideoLocal(...args)) as ReturnType<typeof generateShotVideoLocal>
+
+export const generateShotAudio = (...args: Parameters<typeof generateShotAudioLocal>): ReturnType<typeof generateShotAudioLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateShotAudio', args) : generateShotAudioLocal(...args)) as ReturnType<typeof generateShotAudioLocal>
+
+export const generateFreeformAudio = (...args: Parameters<typeof generateFreeformAudioLocal>): ReturnType<typeof generateFreeformAudioLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateFreeformAudio', args) : generateFreeformAudioLocal(...args)) as ReturnType<typeof generateFreeformAudioLocal>
+
+export const generateFreeformImage = (...args: Parameters<typeof generateFreeformImageLocal>): ReturnType<typeof generateFreeformImageLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateFreeformImage', args) : generateFreeformImageLocal(...args)) as ReturnType<typeof generateFreeformImageLocal>
+
+export const generateFreeformVideo = (...args: Parameters<typeof generateFreeformVideoLocal>): ReturnType<typeof generateFreeformVideoLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateFreeformVideo', args) : generateFreeformVideoLocal(...args)) as ReturnType<typeof generateFreeformVideoLocal>
+
+export const regenerateShotFrame = (...args: Parameters<typeof regenerateShotFrameLocal>): ReturnType<typeof regenerateShotFrameLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.regenerateShotFrame', args) : regenerateShotFrameLocal(...args)) as ReturnType<typeof regenerateShotFrameLocal>
+
+export const generateSubjectPropSheet = (...args: Parameters<typeof generateSubjectPropSheetLocal>): ReturnType<typeof generateSubjectPropSheetLocal> =>
+  (shouldDelegate() ? remoteWorkflow('runner.generateSubjectPropSheet', args) : generateSubjectPropSheetLocal(...args)) as ReturnType<typeof generateSubjectPropSheetLocal>

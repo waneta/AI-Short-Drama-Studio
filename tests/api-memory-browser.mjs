@@ -7,6 +7,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 const require=createRequire(import.meta.url),{chromium}=require(process.env.JULIU_PLAYWRIGHT_PATH||'playwright')
+process.env.JULIU_EXECUTOR_DISABLED='1'
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'juliu-api-memory-'))
 process.env.JULIU_WORKSPACE_DIR=path.join(temp,'workspaces');process.env.JULIU_AGENT_DATA_DIR=path.join(temp,'agent')
 const source='【原文锁定】干将抱着莫邪，共同挥出双剑（两柄）。王昭君冰封二人，自己仍能说话，结尾原句：两位，冷静一下。'

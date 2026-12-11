@@ -19,6 +19,8 @@ export const VIDEO_GENERATION_MODES: Array<{ value: VideoGenerationMode; label: 
 const RATIOS: AspectRatio[] = ['16:9', '9:16', '1:1', '4:3', '3:4']
 export function videoNodeCapabilities(data: CanvasNode['data'], profile?: Partial<VideoEndpoint>) {
   let modes: VideoGenerationMode[] = [], maxImages = 9, min = 1, max = data.videoModel === 'h3-v5' ? 10 : 15
+  const wanReferences = data.videoModel !== 'wan-prime' && data.videoModel !== 'h3-v5' && !!profile && isDashScopeEndpoint(profile) && !profile.adapter?.type && isWan3VideoModel(profile.workflowId)
+  const maxAudios = wanReferences ? 5 : 3
   let durations: number[] | undefined, ratios = [...RATIOS], audio = false, audioOutput = false, aspectControl = true, adaptiveAspect = false, durationControl = true, note = ''
   const reasons: Partial<Record<VideoGenerationMode, string>> = {}
   const autodlWorkflow = data.videoModel === 'wan-prime' ? undefined : autodlWorkflowForProfile(profile)
@@ -57,7 +59,7 @@ export function videoNodeCapabilities(data: CanvasNode['data'], profile?: Partia
     reasons.text = '当前H3工作流需要图片或参考声音，暂不支持纯文字生成。'
   } else if (data.videoModel !== 'h3-v5' && isDashScopeEndpoint(profile) && !profile.adapter?.type) {
     const id = profile.workflowId || ''
-    if (isWan3VideoModel(id)) { modes = ['text', 'image', 'reference', 'first-last']; maxImages = 10; min = 2; max = 30; ratios = [...WAN3_VIDEO_RATIOS]; adaptiveAspect = true }
+    if (isWan3VideoModel(id)) { modes = ['text', 'image', 'reference', 'first-last', 'omni']; audio = true; maxImages = 10; min = 2; max = 30; ratios = [...WAN3_VIDEO_RATIOS]; adaptiveAspect = true }
     else if (/^(wan2\.6-|happyhorse-1\.1-)/.test(id)) {
       modes = id.includes('t2v') ? ['text'] : id.endsWith('r2v') ? ['reference'] : ['image']
       maxImages = modes[0] === 'image' ? 1 : 9
@@ -95,7 +97,7 @@ export function videoNodeCapabilities(data: CanvasNode['data'], profile?: Partia
   for (const option of VIDEO_GENERATION_MODES) {
     if (!modes.includes(option.value) && !reasons[option.value]) reasons[option.value] = note || '当前模型或接入不支持此生成模式，请切换模型。'
   }
-  return { modes, reasons, maxImages, min, max, durations, ratios, audio, audioOutput, aspectControl, durationControl, native, adaptiveAspect, note, audioSync, autodlWorkflow, nativeReferences: native || !!autodlWorkflow?.maxAudios }
+  return { modes, reasons, maxImages, maxAudios, min, max, durations, ratios, audio, audioOutput, aspectControl, durationControl, native, adaptiveAspect, note, audioSync, autodlWorkflow, nativeReferences: wanReferences ? 'wan' as const : native || !!autodlWorkflow?.maxAudios }
 }
 export type VideoNodeCapabilities = ReturnType<typeof videoNodeCapabilities>
 export function videoNodeMode(data: CanvasNode['data'], capabilities: VideoNodeCapabilities): VideoGenerationMode {
@@ -126,7 +128,7 @@ export function videoNodeInputIssue(data: CanvasNode['data'], caps: VideoNodeCap
     return ''
   }
   if (imageIds.length > caps.maxImages) return `当前模型最多支持${caps.maxImages}张参考图，请移除多余图片。`
-  if (mode === 'omni' && audioIds.length > 3) return '最多支持3条参考声音，请移除多余音频。'
+  if (mode === 'omni' && audioIds.length > caps.maxAudios) return `最多支持${caps.maxAudios}条参考声音，请移除多余音频。`
   if (!imageIds.length && caps.autodlWorkflow) return '当前AutoDL工作流至少需要一张参考图片'
   if (!imageIds.length && !(mode === 'omni' && caps.audio && audioIds.length)) return mode === 'omni' ? '请添加参考图片或声音' : '请添加至少一张参考图片'
   return ''

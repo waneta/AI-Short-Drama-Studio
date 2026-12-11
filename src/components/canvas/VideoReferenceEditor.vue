@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { mediaBindings } from '@/services/canvas/assetBindings'
 import { stopNodeDragFromControls } from '@/utils/nodeDrag'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useReferenceReorder } from '@/composables/useReferenceReorder'
@@ -6,15 +7,15 @@ import { useAssetsStore, useLibraryStore, useProjectStore, useSettingsStore, use
 import { isNodeRunning } from '@/services/canvas/jobs'
 import { referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
 import { canvasReferenceImageOrder, resolvedCanvasReferenceAssetIds } from '@/services/canvas/references'
-import { videoRefSlots } from '@/utils/consistency'
+import { shotVideoImageIds } from '@/utils/consistency'
 import { bindLegacyVideoReferences, videoReferenceParts, videoReferenceToken } from '@/services/ai/videoReferenceTokens'
-import { videoNodeCapabilities } from '@/services/ai/videoNodeCapabilities'
+import { videoNodeCapabilities, videoNodeMode } from '@/services/ai/videoNodeCapabilities'
 import { normalizeVideoGenModel, videoMaxRefImages } from '@/types'
 import { openLightbox } from '@/composables/useLightbox'
 import { pickLocalFiles } from '@/utils/pickLocalFiles'
 import AssetPicker from '@/components/common/AssetPicker.vue'
 
-const props = defineProps<{ nodeId: string; modelValue?: string; disabled?: boolean; audioOnly?: boolean; referencesOnly?: boolean; allowAudio?: boolean; audioSync?: boolean; maxAudios?: number; maxImages?: number; hideActions?: boolean; draggableBackground?: boolean; imageAssetIds?: string[]; audioAssetIds?: string[]; hideReferences?: boolean; placeholder?: string }>()
+const props = withDefaults(defineProps<{ nodeId: string; modelValue?: string; disabled?: boolean; audioOnly?: boolean; referencesOnly?: boolean; allowAudio?: boolean; audioSync?: boolean; maxAudios?: number; maxImages?: number; hideActions?: boolean; draggableBackground?: boolean; imageAssetIds?: string[]; audioAssetIds?: string[]; hideReferences?: boolean; placeholder?: string; editorLabel?: string }>(), { allowAudio: true })
 function onPointerStart(event: Event) {
   stopNodeDragFromControls(event, !props.draggableBackground)
 }
@@ -22,23 +23,40 @@ const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 const project = useProjectStore(), assets = useAssetsStore(), library = useLibraryStore()
 const settings = useSettingsStore(), toast = useToastStore()
 const node = computed(() => project.current?.canvas?.nodes.find(item => item.id === props.nodeId))
-const shot = computed(() => project.current?.shots.find(item => item.id === node.value?.data.shotId))
+const shot = computed(() => node.value?.type === 'shotVideo' ? project.current?.shots.find(item => item.id === node.value?.data.shotId) : undefined)
 const audioIds = computed(() => props.audioAssetIds ?? referenceAudioIds(node.value?.data))
 const imageIds = computed(() => {
   if (props.imageAssetIds) return props.imageAssetIds
   if (props.audioOnly) return []
   const p = project.current, n = node.value
   if (!p || !n) return []
-  return n.type === 'shotVideo' && shot.value ? videoRefSlots(shot.value, p).map(item => item.id) : resolvedCanvasReferenceAssetIds(p, n)
+  if (n.type !== 'shotVideo' || !shot.value) return resolvedCanvasReferenceAssetIds(p, n)
+  const profileId = n.data.videoProfileId || shot.value.videoProfileId
+  const profile = profileId ? settings.config.videos.find(item => item.id === profileId) : settings.config.video
+  return shotVideoImageIds(shot.value, p, profile)
 })
 const urls = ref<Record<string, string>>({}), activeAudio = ref<string>(), uploading = ref(false)
 const busy = computed(() => !!props.disabled || uploading.value || isNodeRunning(props.nodeId))
 const pickerKind = ref<'image' | 'audio'>('image'), pickerOpen = ref(false), pickerTab = ref<'page' | 'library'>('page')
 const bindings = computed(() => videoReferenceBindings(imageIds.value, audioIds.value, props.hideReferences ? [] : node.value?.data.videoReferenceOrder))
+const canBindAudio = computed(() => {
+  const n = node.value, p = project.current
+  if (!p || !n || !props.allowAudio) return false
+  if (props.audioSync) return true
+  const profile = n.data.videoProfileId ? settings.config.videos?.find(item => item.id === n.data.videoProfileId) : settings.config.video
+  const caps = videoNodeCapabilities(n.data, profile)
+  if (!caps.audio || caps.audioSync) return false
+  if (n.type === 'videoGen') return videoNodeMode(n.data, caps) === 'omni'
+  if (n.data.videoGenerationMode) return n.data.videoGenerationMode === 'omni'
+  return shot.value?.h3GenMode !== 'fl2va' && (caps.autodlWorkflow || p.settings.h3ShotChainMode !== 'fl2va')
+    && !(p.pipelineMode === 'smart-speech' && p.speechWorkflow?.mode === 'digital-human')
+})
 const refs = computed(() => {
-  return [...bindings.value].sort((a, b) => a.number! - b.number!).map(item => {
+  const rows = project.current ? mediaBindings(project.current, node.value, bindings.value, !props.hideReferences) : []
+  return rows.sort((a, b) => a.number! - b.number!).map(item => {
     const meta = assets.getMeta(item.id) || library.getMeta(item.id)
-    return { ...item, number: item.number!, label: `${item.kind === 'audio' ? '音频' : '图片'} ${item.number}`, filename: meta?.filename || item.id, duration: meta && 'duration' in meta ? meta.duration : 0 }
+    const speaker = item.kind === 'audio' ? project.current?.subjects?.find(s => s.voiceRefAssetId === item.id)?.name : undefined
+    return { ...item, speaker, number: item.number!, label: `${item.kind === 'audio' ? '音频' : '图片'} ${item.number}`, filename: meta?.filename || item.id, duration: meta && 'duration' in meta ? meta.duration : 0 }
   })
 })
 const referenceSort = useReferenceReorder({
@@ -51,7 +69,8 @@ const referenceSort = useReferenceReorder({
     // Bind numeric mentions against the OLD strip before its slot numbers change.
     const text = bindLegacyVideoReferences(props.referencesOnly ? n.data.prompt || '' : props.modelValue || '', bindings.value)
     const images = ids.filter(id => imageIds.value.includes(id))
-    const audios = ids.filter(id => audioIds.value.includes(id))
+    const manual = referenceAudioIds(n.data)
+    const audios = ids.filter(id => manual.includes(id))
     project.patchCanvasNode(n.id, {
       prompt: text, videoTaskId: undefined, videoReferenceOrder: ids,
       referenceAudioAssetIds: audios, referenceAudioAssetId: audios[0],
@@ -73,6 +92,17 @@ const issue = computed(() => {
   if (n?.type === 'shotVideo' && project.current?.pipelineMode === 'smart-speech' && project.current.speechWorkflow?.mode === 'digital-human') return '数字人口播模式使用口播音频，请改用普通H3参考图模式。'
   return ''
 })
+const voiceChoices = computed(() => {
+  const p = project.current
+  if (!p || !canBindAudio.value || props.audioOnly || props.hideReferences || props.audioSync) return []
+  return (p.subjects || []).filter(s => s.voiceRefAssetId && !audioIds.value.includes(s.voiceRefAssetId))
+})
+async function selectVoice(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const subject = voiceChoices.value.find(item => item.id === select.value)
+  select.value = ''
+  if (subject?.voiceRefAssetId) await add([subject.voiceRefAssetId], 'audio', undefined, subject.name + '的音色参考')
+}
 let loadSeq = 0
 watch(() => refs.value.map(item => item.id).join(','), async () => {
   const seq = ++loadSeq, next: Record<string, string> = {}
@@ -80,11 +110,11 @@ watch(() => refs.value.map(item => item.id).join(','), async () => {
   if (seq === loadSeq) urls.value = next
 }, { immediate: true })
 function saveOrder(newIds: string[]) { return [...new Set([...refs.value.map(item => item.id), ...newIds])] }
-async function add(ids: string[], kind: 'image' | 'audio', uploadFiles?: File[]) {
+async function add(ids: string[], kind: 'image' | 'audio', uploadFiles?: File[], purpose?: string) {
   const n = node.value, p = project.current
   if (!n || !p || busy.value) return
   const old = kind === 'audio' ? audioIds.value : imageIds.value
-  if (kind === 'audio' && props.allowAudio === false) { toast.warn('当前模式仅使用图片参考，请切换到全能参考添加声音。'); return }
+  if (kind === 'audio' && !canBindAudio.value) { toast.warn('当前模式仅使用图片参考，请切换到全能参考添加声音。'); return }
   const limit = kind === 'audio' ? props.maxAudios ?? 3 : props.maxImages ?? videoMaxRefImages(normalizeVideoGenModel(n.data.videoModel))
   const unique = [...new Set(ids)].filter(id => !old.includes(id))
   const count = uploadFiles?.length ?? unique.length
@@ -100,8 +130,10 @@ async function add(ids: string[], kind: 'image' | 'audio', uploadFiles?: File[])
     }
     if (node.value?.id !== n.id || project.current?.id !== p.id) return
     if (kind === 'audio') {
-      const merged = [...new Set([...old, ...added])]
-      project.patchCanvasNode(n.id, { referenceAudioAssetIds: merged, referenceAudioAssetId: merged[0], videoTaskId: undefined, videoReferenceOrder: saveOrder(added) })
+      const purposePatch = purpose && added[0] ? { referencePurposes: { ...n.data.referencePurposes, [added[0]]: purpose } } : {}
+      const merged = [...new Set([...referenceAudioIds(n.data), ...added])]
+      if (shot.value) project.updateShot(shot.value.id,{omittedVoiceAssetIds:(shot.value.omittedVoiceAssetIds || []).filter(id => !added.includes(id))})
+      project.patchCanvasNode(n.id, { ...purposePatch, referenceAudioAssetIds: merged, referenceAudioAssetId: merged[0], videoTaskId: undefined, videoReferenceOrder: saveOrder(added) })
     } else if (n.type === 'shotVideo' && shot.value) {
       project.updateShot(shot.value.id, { referenceAssetIds: [...new Set([...(shot.value.referenceAssetIds || []), ...added])], omittedRefAssetIds: (shot.value.omittedRefAssetIds || []).filter(id => !added.includes(id)), videoTaskId: undefined })
       project.patchCanvasNode(n.id, { videoReferenceOrder: saveOrder(added), videoTaskId: undefined })
@@ -114,7 +146,7 @@ async function add(ids: string[], kind: 'image' | 'audio', uploadFiles?: File[])
 async function upload() {
   if (busy.value) return
   try {
-    const files = (await pickLocalFiles({ kind: props.audioOnly ? 'audio' : props.allowAudio === false ? 'image' : 'media', multiple: true })).filter(file => file.type.startsWith('image/') || file.type.startsWith('audio/'))
+    const files = (await pickLocalFiles({ kind: props.audioOnly ? 'audio' : !canBindAudio.value ? 'image' : 'media', multiple: true })).filter(file => file.type.startsWith('image/') || file.type.startsWith('audio/'))
     // Validate the whole selection before importing any files.
     if (audioIds.value.length + files.filter(f => f.type.startsWith('audio/')).length > (props.maxAudios ?? 3)) { toast.warn(`最多支持${props.maxAudios ?? 3}条声音，请减少音频素材。`); return }
     if (imageIds.value.length + files.filter(f => f.type.startsWith('image/')).length > (props.maxImages ?? videoMaxRefImages(normalizeVideoGenModel(node.value?.data.videoModel)))) { toast.warn('参考图超出模型上限，请减少图片。'); return }
@@ -127,7 +159,8 @@ async function remove(id: string, kind: 'image' | 'audio') {
   // Pin any legacy numeric references before removing a slot can change their meaning.
   if (!props.referencesOnly) commit(bindLegacyVideoReferences(props.modelValue || '', bindings.value))
   if (kind === 'audio') {
-    const next = audioIds.value.filter(item => item !== id)
+    const next = referenceAudioIds(n.data).filter(item => item !== id)
+    if (shot.value && !props.audioSync) project.updateShot(shot.value.id,{omittedVoiceAssetIds:[...new Set([...(shot.value.omittedVoiceAssetIds || []),id])]})
     project.patchCanvasNode(n.id, { referenceAudioAssetIds: next, referenceAudioAssetId: next[0], videoTaskId: undefined })
   } else if (n.type === 'shotVideo' && shot.value) project.updateShot(shot.value.id, { referenceAssetIds: (shot.value.referenceAssetIds || []).filter(item => item !== id), omittedRefAssetIds: [...new Set([...(shot.value.omittedRefAssetIds || []), id])], videoTaskId: undefined })
   else project.removeCanvasNodeRef(n.id, id)
@@ -136,7 +169,7 @@ async function remove(id: string, kind: 'image' | 'audio') {
   if (activeAudio.value === id) activeAudio.value = undefined
   await project.save()
 }
-function pick(kind: 'image' | 'audio', tab: 'page' | 'library' = 'page') { if (busy.value || (kind === 'audio' && props.allowAudio === false)) return; pickerKind.value = kind; pickerTab.value = tab; pickerOpen.value = true }
+function pick(kind: 'image' | 'audio', tab: 'page' | 'library' = 'page') { if (busy.value || (kind === 'audio' && !canBindAudio.value)) return; pickerKind.value = kind; pickerTab.value = tab; pickerOpen.value = true }
 function preview(id: string, kind: 'image' | 'audio') {
   if (kind === 'audio') activeAudio.value = activeAudio.value === id ? undefined : id
   else if (urls.value[id]) openLightbox(urls.value[id], 'image')
@@ -195,7 +228,7 @@ function render() {
     if (!part.token) { el.append(document.createTextNode(part.text || '')); continue }
     const item = refs.value.find(item => item.id === part.id && item.kind === part.kind)
     const chip = document.createElement('span'); chip.className = `reference-chip${item ? '' : ' missing'}`; chip.contentEditable = 'false'; chip.dataset.referenceToken = part.token
-    chip.title = item?.filename || '参考素材已移除，请删除标签或重新选择'
+    chip.title = item ? item.filename : '参考素材已移除，请删除标签或重新选择'
     if (item?.kind === 'image' && urls.value[item.id]) { const img = document.createElement('img'); img.src = urls.value[item.id]; img.alt = ''; chip.append(img) }
     chip.append(document.createTextNode(item ? `${item.kind === 'audio' ? '♫ ' : ''}${item.label}` : '失效参考')); el.append(chip)
   }
@@ -207,9 +240,9 @@ watch([() => refs.value.map(item => `${item.id}:${item.number}`).join(','), urls
 watch(editor, () => render())
 const options = computed(() => {
   const query = menu.value?.query || ''
-  return refs.value.filter(item => (props.allowAudio !== false || item.kind !== 'audio')).filter(item => /^\d+$/.test(query)
+  return refs.value.filter(item => (canBindAudio.value || item.kind !== 'audio')).filter(item => /^\d+$/.test(query)
     ? item.number === Number(query)
-    : !query || `${item.label} ${item.filename}`.toLowerCase().includes(query.toLowerCase()))
+    : !query || `${item.label} ${item.filename} ${item.purpose}`.toLowerCase().includes(query.toLowerCase()))
 })
 const undo: string[] = [], redo: string[] = []
 watch(() => props.nodeId, () => {
@@ -282,13 +315,19 @@ defineExpose({ upload, pick, focus: () => editor.value?.focus() })
     <div v-if="!hideActions" class="reference-actions">
       <button type="button" :disabled="busy" @click="upload">＋ {{ uploading ? '上传中…' : '上传' }}</button>
       <button v-if="!audioOnly" type="button" :disabled="busy" @click="pick('image')">▧ 选图片</button>
-      <button v-if="allowAudio !== false" type="button" :disabled="busy" @click="pick('audio')">♫ 选声音</button>
-      <span class="limit">{{ audioOnly ? '' : `${imageIds.length} 图 · ` }}{{ audioIds.length }}/3 音频</span>
+      <button v-if="canBindAudio" type="button" :disabled="busy" @click="pick('audio')">♫ 选声音</button>
+      <span class="limit">{{ audioOnly ? '' : `${imageIds.length} 图 · ` }}{{ audioIds.length }}/{{ maxAudios ?? 3 }} 音频</span>
     </div>
+    <label v-if="voiceChoices.length" class="voice-choice">引用角色音色
+      <select :disabled="busy" aria-label="引用角色音色" @change="selectVoice">
+        <option value="">选择角色</option>
+        <option v-for="sub in voiceChoices" :key="sub.id" :value="sub.id">{{ sub.name }}</option>
+      </select>
+    </label>
     <div v-if="!hideReferences" class="reference-strip" role="list" aria-label="参考素材，可拖拽排序">
       <div v-for="item in refs" :key="item.id" class="reference-tile nodrag nopan" role="listitem" tabindex="0"
         :draggable="!busy" :aria-label="`${item.label}，拖拽或按 Alt 加左右方向键排序`"
-        :class="[item.kind, { inactive: item.kind === 'audio' && allowAudio === false, 'ref-dragging': referenceSort.dragging.value === item.id, 'ref-drop-before': referenceSort.target.value === item.id && !referenceSort.after.value, 'ref-drop-after': referenceSort.target.value === item.id && referenceSort.after.value }]"
+        :class="[item.kind, { inactive: item.kind === 'audio' && !canBindAudio, 'ref-dragging': referenceSort.dragging.value === item.id, 'ref-drop-before': referenceSort.target.value === item.id && !referenceSort.after.value, 'ref-drop-after': referenceSort.target.value === item.id && referenceSort.after.value }]"
         :title="`${item.filename} · 拖拽排序；Alt + ← / → 调整顺序`"
         @dragstart.stop="referenceSort.start($event, item.id)" @dragover.stop="referenceSort.over($event, item.id)" @dragleave.stop="referenceSort.leave" @drop.stop="referenceSort.drop($event, item.id)" @dragend.stop="referenceSort.end" @keydown="referenceSort.key($event, item.id)">
         <button type="button" class="reference-preview" :aria-label="`${item.kind === 'audio' ? '试听' : '预览'} ${item.label}`" @click="preview(item.id, item.kind)">
@@ -296,13 +335,13 @@ defineExpose({ upload, pick, focus: () => editor.value?.focus() })
           <span class="reference-number">{{ item.number }}</span><span v-if="item.kind === 'audio'" class="reference-duration">{{ item.duration.toFixed(1) }}s</span>
         </button>
         <button type="button" class="reference-remove" :aria-label="`移除 ${item.label}`" :disabled="busy" @click="remove(item.id, item.kind)">×</button>
-        <button type="button" class="reference-insert" :title="item.filename" :disabled="busy || referencesOnly || (item.kind === 'audio' && allowAudio === false)" @pointerdown.prevent @click="insert(item)">{{ item.label }}</button>
+        <button type="button" class="reference-insert" :title="item.filename" :disabled="busy || referencesOnly || (item.kind === 'audio' && !canBindAudio)" @pointerdown.prevent @click="insert(item)">{{ item.label }}{{ item.speaker ? ' · ' + item.speaker : '' }}</button>
       </div>
       <p v-if="!refs.length" class="reference-empty">{{ audioOnly ? '上传或选用参考声音' : '添加图片、声音，在提示词中指定各自的用途' }}</p>
     </div>
     <div v-if="activeAudio && urls[activeAudio]" class="audio-audition"><span>{{ refs.find(item => item.id === activeAudio)?.filename }}</span><audio :key="activeAudio" :src="urls[activeAudio]" controls autoplay preload="metadata" /></div>
     <template v-if="!referencesOnly">
-      <div ref="editor" class="reference-prompt" :contenteditable="!busy" role="textbox" aria-multiline="true" aria-label="视频提示词" :data-placeholder="placeholder || '描述动作、镜头和声音；输入 @ 选择图片或音频参考…'"
+      <div ref="editor" class="reference-prompt" :contenteditable="!busy" role="textbox" aria-multiline="true" :aria-label="editorLabel || '视频提示词'" :data-placeholder="placeholder || '描述动作、镜头和声音；输入 @ 选择图片或音频参考…'"
         @input="changed" @blur="blur" @click="remember" @keyup="event => { if (!['ArrowDown','ArrowUp','Enter','Escape'].includes(event.key)) remember() }" @keydown="keydown" @copy="copy($event)" @cut="copy($event, true)" @paste="paste" @compositionstart="composing = true" @compositionend="composing = false; changed()" />
       <div v-if="menu && options.length" class="reference-menu" role="listbox" aria-label="选择图片或音频引用">
         <button v-for="(item, i) in options" :key="item.id" type="button" role="option" :aria-selected="i === menuIndex" :class="{ active: i === menuIndex }" @pointerdown.prevent @click="insert(item)"><img v-if="item.kind === 'image' && urls[item.id]" :src="urls[item.id]" alt="" /><span v-else>♫</span><b>{{ item.label }}</b><span>{{ item.filename }}</span></button>

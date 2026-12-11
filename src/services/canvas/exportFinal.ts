@@ -1,3 +1,4 @@
+import { shouldDelegate, remoteWorkflow } from '@/services/executor/client'
 import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from './resourceVersionActions'
 import { resourceInputProject } from './resourceVersions'
 /**
@@ -204,8 +205,11 @@ async function generateFinalCutUnversioned(onProgress?: (msg: string) => void, f
   return asset
 }
 
-export async function generateFinalCut(onProgress?: (msg: string) => void, format: 'mp4' | 'webm' = 'mp4') {
+async function generateFinalCutLocal(onProgress?: (msg: string) => void, format: 'mp4' | 'webm' = 'mp4') {
   const p = useProjectStore().current
   if (!p) throw new Error('没有打开的项目')
   return withResourceRun({ type: 'final', id: p.id }, undefined, () => generateFinalCutUnversioned(onProgress, format))
 }
+
+export const generateFinalCut = (...args: Parameters<typeof generateFinalCutLocal>): ReturnType<typeof generateFinalCutLocal> =>
+  (shouldDelegate() ? remoteWorkflow('final.generateFinalCut',args) : generateFinalCutLocal(...args)) as ReturnType<typeof generateFinalCutLocal>

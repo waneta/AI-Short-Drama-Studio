@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { backgroundTasks,cancelBackgroundTask } from '@/services/executor/client'
+import { executorEnabled,TERMINAL } from '@/services/executor/protocol'
+import { beginOperation } from '@/services/taskActivity'
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import AssistantQuestionCard from './AssistantQuestionCard.vue'
 import { decisionSummary, type DecisionRecord, type AssistantQuestion, type AssistantAnswer } from '@/services/assistant/decision'
@@ -60,7 +63,9 @@ const messages = computed<AgentMessage[]>(() =>
     .map((item) => ({ role: item.role, content: item.content }))
 )
 const input = ref('')
-const busy = ref(false)
+const localBusy = ref(false)
+const remoteChatTask=computed(()=>executorEnabled()?backgroundTasks.value.find(task=>task.operation==='assistant.runAssistantTurn'&&task.projectId===project.current?.id&&task.conversationId===(project.current?.agentState?.activeConversationId||'legacy')&&!TERMINAL.includes(task.status)):undefined)
+const busy=computed(()=>localBusy.value||!!remoteChatTask.value)
 const approval = ref<{ text: string; resolve: (accepted: boolean) => void } | null>(null)
 function requestToolApproval(text: string, toolSignal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve, reject) => {
@@ -467,7 +472,7 @@ const conversationOpen = ref(false), changingConversation = ref(false)
 const conversations = computed(() => agentConversations(project.current?.agentState))
 const conversationId = computed(() => project.current?.agentState?.activeConversationId || 'legacy')
 watch([conversationId, chatEndpoint, () => settings.config.assistantEngine], () => {
-  if (pendingQuestion.value) controller?.abort()
+  if (pendingQuestion.value && !executorEnabled()) controller?.abort()
 }, {flush:'sync'})
 const usageEndpoint = ref<string>()
 const liveUsage = ref<ContextUsage>()
@@ -969,7 +974,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   messageScroll.stop()
   referenceScroll.stop()
-  controller?.abort()
+  if(!executorEnabled()) controller?.abort()
   if (msgTimer) clearTimeout(msgTimer)
   window.removeEventListener('pointerdown', onDocPointer, true)
   window.removeEventListener('resize', placePrefPanel)
@@ -1292,8 +1297,9 @@ async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRec
   const attachOptions = [...savedAttachments, ...referenceMaterials(savedReferences)]
   const pendingId = `u-${Date.now()}`
   if (!restored) feed.value.push({ id: pendingId, type: 'msg', role: 'user', content: display })
+  const finishOperation = beginOperation('AI 对话与工具执行',executorEnabled())
   let runNext = false
-  busy.value = true
+  localBusy.value = true
   thinking.value = true
   log.value = restored ? '正在重新连接刷新前的任务…' : attachedNames.length ? `读取附件 ${attachedNames.join('、')}…` : '开始…'
   trace.value = [{ key: 'think', kind: 'think', label: '在想怎么做…', status: 'running' }]
@@ -1307,8 +1313,8 @@ async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRec
     if (inConversation() && endpoint === chatEndpoint() && !usesCodex.value) liveUsage.value = usage
   })
   let origin: Pick<Awaited<ReturnType<typeof appendAgentMessage>>, 'engine' | 'model' | 'chatEndpoint'> | undefined
-  await scrollToEnd(true)
   try {
+    await scrollToEnd(true)
     const message = restored ? getAgentState().messages.find(m => m.id === restored.currentMessageId) : await appendAgentMessage('user', display, undefined, savedAttachments.filter(file => !file.imageUrl))
     if (!message) throw Error('原任务的用户消息已不存在，未重新提交请求')
     if (!inConversation()) return
@@ -1331,6 +1337,7 @@ async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRec
         const answer = await askUser(question, questionSignal)
         questionSignal.throwIfAborted()
         if (!inConversation() || endpoint !== chatEndpoint()) throw Error('对话或接入已切换')
+        if (executorEnabled()) return answer
         const decision = {question,answer}
         const content = answer.skipped ? decisionSummary(question,answer)
           : '关于「' + (question.title || question.question) + '」\n' + decisionSummary(question,answer)
@@ -1360,7 +1367,7 @@ async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRec
       return receipt.projectId === projectId ? receipt.receipts || [] : []
     })
     feed.value.push({ id: `a-${Date.now()}`, type: 'msg', role: 'assistant', content: result.reply, canvasResults })
-    await appendAgentMessage('assistant', result.reply, canvasResults, undefined, origin, classicCodex.value ? undefined : {taskId:result.taskId,trace:JSON.parse(JSON.stringify(trace.value)),tokenUsage:liveUsage.value ?? result.tokenUsage})
+    if (!result.storedAssistantMessageId) await appendAgentMessage('assistant', result.reply, canvasResults, undefined, origin, classicCodex.value ? undefined : {taskId:result.taskId,trace:JSON.parse(JSON.stringify(trace.value)),tokenUsage:liveUsage.value ?? result.tokenUsage})
     if (result.taskId) await patchAgentTask(result.taskId,{resume:undefined})
     if (!classicCodex.value && inConversation()) restoreFeed()
     chips.value = result.chips
@@ -1383,19 +1390,24 @@ async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRec
     await appendAgentMessage('assistant', content, undefined, undefined, origin, classicCodex.value ? undefined : {trace:JSON.parse(JSON.stringify(stopped)),tokenUsage:liveUsage.value})
     if (!classicCodex.value && inConversation()) restoreFeed()
   } finally {
-    busy.value = false
+    localBusy.value = false
     thinking.value = false
     trace.value = []
     controller = null
     stopMeter?.()
     liveUsage.value = undefined
-    if (runNext && inConversation() && queue.value.length) void runQueued()
-    else await scrollToEnd()
+    try {
+      if (runNext && inConversation() && queue.value.length) void runQueued()
+      else await scrollToEnd()
+    } finally { finishOperation() }
   }
 }
 
+let restoringChat = false
 async function resumePendingChat() {
-  if (busy.value || usesCodex.value || isDesktop()) return
+  if (executorEnabled() || restoringChat || busy.value || usesCodex.value || isDesktop()) return
+  restoringChat = true
+  try {
   const state = getAgentState(), conversation = state.activeConversationId || 'legacy'
   const task = [...state.tasks].reverse().find(t => t.engine === 'api' && t.resume?.conversationId === conversation && ['running','success'].includes(t.status))
   if (!task?.resume) return
@@ -1406,10 +1418,13 @@ async function resumePendingChat() {
     await patchAgentTask(task.id,{resume:undefined}); restoreFeed(); return
   }
   await sendText(task.resume.text,undefined,task)
+  } finally { restoringChat = false }
 }
 watch([conversationId, () => project.current?.id], () => { void nextTick().then(resumePendingChat) })
+watch(()=>project.current?.agentState?.messages,()=>{if(executorEnabled()&&!localBusy.value&&!classicCodex.value)void nextTick().then(restoreFeed)})
 
 function cancel() {
+  if(remoteChatTask.value)void cancelBackgroundTask(remoteChatTask.value.id)
   controller?.abort()
   log.value = '正在停止…'
 }

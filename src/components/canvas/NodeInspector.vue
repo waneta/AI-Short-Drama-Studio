@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ShotImagePromptEditor from './ShotImagePromptEditor.vue'
 import PromptHistoryControl from './PromptHistoryControl.vue'
 import { selectedPromptSkills } from '@/services/canvas/promptHistory'
 
@@ -14,21 +15,15 @@ import { videoRequiresStoryboard } from '@/utils/storyboardGate'
 import { stillModeForShot } from '@/utils/videoStill'
 import { needsPlayReview, PLAY_GATE_MSG } from '@/services/canvas/playGate'
 import { isPlayReady } from '@/services/ai'
-import { shotFrameSendPrompt } from '@/utils/nodePrompt'
 import { scriptFromImportedPlay } from '@/utils/scriptMarkdown'
 import { pickPlayMarkdownFile } from '@/utils/pickPlayFile'
 import { friendlyAiError, shouldToastAiError } from '@/services/ai/abort'
 import ImageModelSelect from '@/components/settings/ImageModelSelect.vue'
 import VideoModelSelect from '@/components/settings/VideoModelSelect.vue'
 import GenerationDetails from '@/components/common/GenerationDetails.vue'
-import VideoReferenceEditor from '@/components/canvas/VideoReferenceEditor.vue'
-import AudioReferenceControl from '@/components/canvas/AudioReferenceControl.vue'
+import VideoNodeInputs from '@/components/canvas/VideoNodeInputs.vue'
 import NativeH3VideoControls from '@/components/common/NativeH3VideoControls.vue'
 import VideoGenerationModeSelect from '@/components/settings/VideoGenerationModeSelect.vue'
-import AutoDlVideoInputs from '@/components/canvas/AutoDlVideoInputs.vue'
-import { autodlWorkflowForProfile } from '@/services/ai/autodl'
-import H3GenModeSelect from '@/components/settings/H3GenModeSelect.vue'
-import FramePairSlots from '@/components/canvas/FramePairSlots.vue'
 import TtsModelSelect from '@/components/settings/TtsModelSelect.vue'
 import GradientButton from '@/components/common/GradientButton.vue'
 import AspectRatioSeg from '@/components/common/AspectRatioSeg.vue'
@@ -44,7 +39,7 @@ import {
 import { VISUAL_STYLE_LABEL } from '@/utils/visualStyle'
 import { resolvedCanvasReferenceAssetIds } from '@/services/canvas/references'
 import ShotRefStrip from '@/components/canvas/ShotRefStrip.vue'
-import { normalizeH3GenMode, normalizeVideoGenModel, normalizeVideoResolution, videoAllows1080p, videoMaxSeconds, videoMinSeconds, type AspectRatio, type CanvasNode, type H3VideoGenMode, type ID, type ShotAudioMode, type VideoGenModel, type VideoResolution, type VisualStyle } from '@/types'
+import { normalizeVideoGenModel, normalizeVideoResolution, videoAllows1080p, videoMaxSeconds, videoMinSeconds, type AspectRatio, type CanvasNode, type ID, type ShotAudioMode, type VideoGenModel, type VideoResolution, type VisualStyle } from '@/types'
 
 const props = defineProps<{
   node: CanvasNode | null
@@ -304,62 +299,10 @@ const isH3Video = computed(
     (props.node?.type === 'shotVideo' || props.node?.type === 'videoGen') &&
     videoModel.value !== 'wan-prime'
 )
-const h3GenMode = computed({
-  get: () =>
-    props.node?.type === 'videoGen'
-      ? normalizeH3GenMode(props.node.data.h3GenMode)
-      : normalizeH3GenMode(shot.value?.h3GenMode),
-  set: (v: H3VideoGenMode) => {
-    if (props.node?.type === 'videoGen') {
-      project.patchCanvasNode(props.node.id, { h3GenMode: v })
-    } else if (shot.value) {
-      project.updateShot(shot.value.id, { h3GenMode: v })
-    }
-  }
-})
-const firstFrameId = computed({
-  get: () =>
-    props.node?.type === 'videoGen'
-      ? props.node.data.firstFrameAssetId
-      : shot.value?.firstFrameAssetId,
-  set: (v: ID | undefined) => {
-    if (props.node?.type === 'videoGen') {
-      project.patchCanvasNode(props.node.id, { firstFrameAssetId: v })
-    } else if (shot.value) {
-      project.updateShot(shot.value.id, { firstFrameAssetId: v })
-    }
-  }
-})
-const lastFrameId = computed({
-  get: () =>
-    props.node?.type === 'videoGen'
-      ? props.node.data.lastFrameAssetId
-      : shot.value?.lastFrameAssetId,
-  set: (v: ID | undefined) => {
-    if (props.node?.type === 'videoGen') {
-      project.patchCanvasNode(props.node.id, { lastFrameAssetId: v })
-    } else if (shot.value) {
-      project.updateShot(shot.value.id, { lastFrameAssetId: v })
-    }
-  }
-})
-const autodlWorkflow = computed(() => { const id = props.node?.data.videoProfileId; return autodlWorkflowForProfile(id ? settings.config.videos.find(p => p.id === id) : settings.config.video) })
-const isAutodlAudioSync = computed(() => autodlWorkflow.value?.mode === 'audio-sync')
-const isH3Fl2va = computed(() => isH3Video.value && h3GenMode.value === 'fl2va')
+const isH3Fl2va = computed(() => isH3Video.value && (props.node?.data.videoGenerationMode === 'first-last' || (!props.node?.data.videoGenerationMode && shot.value?.h3GenMode === 'fl2va')))
 /** 项目级「首尾帧链」：整条片按镜号首尾相接，不需要逐镜手动选帧 */
 const fl2vaChain = computed(() => isH3Video.value && isFl2vaChainActive(project.current))
 
-/** 首尾帧节点：两张帧各自的画面词 */
-const startFramePromptValue = computed(() => {
-  const s = shot.value
-  if (!s || !project.current) return ''
-  return s.startFramePrompt?.trim() || shotFrameSendPrompt(s, project.current, 'start')
-})
-const endFramePromptValue = computed(() => {
-  const s = shot.value
-  if (!s || !project.current) return ''
-  return s.endFramePrompt?.trim() || shotFrameSendPrompt(s, project.current, 'end')
-})
 async function redrawFrame(which: 'start' | 'end') {
   const s = shot.value
   if (!s || running.value) return
@@ -434,9 +377,6 @@ const historyIds = computed(() => {
   return []
 })
 
-const videoPromptPlaceholder = computed(() =>
-  '这里完全由你编辑。清空后不会回填；可自己填写，或主动点“优化提示词 / 按分镜重铺”。'
-)
 
 watch(
   [
@@ -664,9 +604,9 @@ function rebuildPrompt() {
   } else if (t === 'sceneProps' && scene.value) {
     project.updateScene(scene.value.id, rebuildGeneratePrompt('sceneProps', p, scene.value))
   } else if (t === 'shotBoard' && shot.value) {
-    project.updateShot(shot.value.id, rebuildGeneratePrompt('shotBoard', p, shot.value))
+    project.updateShot(shot.value.id, { ...rebuildGeneratePrompt('shotBoard', p, shot.value), imagePromptInputs: { ...shot.value.imagePromptInputs, boardPrompt: undefined } })
   } else if (t === 'shotImage' && shot.value) {
-    project.updateShot(shot.value.id, rebuildGeneratePrompt('shotImage', p, shot.value))
+    project.updateShot(shot.value.id, { ...rebuildGeneratePrompt('shotImage', p, shot.value), imagePromptInputs: { ...shot.value.imagePromptInputs, imagePrompt: undefined } })
   } else if (t === 'shotVideo' && shot.value) {
     project.updateShot(shot.value.id, rebuildGeneratePrompt('shotVideo', p, shot.value))
   } else {
@@ -929,12 +869,7 @@ async function optimizeVideoPrompt() {
           <p class="hint">框里是什么就发什么。</p>
           <button class="link" type="button" @click="rebuildPrompt">按这个画风重铺</button>
         </div>
-        <textarea
-          rows="16"
-          :value="shot.boardPrompt ?? ''"
-          placeholder="故事看板怎么画。改完点生成。"
-          @input="project.updateShot(shot.id, { boardPrompt: ($event.target as HTMLTextAreaElement).value })"
-        />
+        <ShotImagePromptEditor :shot="shot" field="boardPrompt" :node-id="node.id" :disabled="running" />
       </template>
 
       <template v-else-if="node.type === 'shotImage' && shot">
@@ -943,12 +878,7 @@ async function optimizeVideoPrompt() {
           <button class="link" type="button" @click="rebuildPrompt">按这个画风重铺</button>
         </div>
         <p class="hint">下面就是发给出图接口的全文。改完原样发送。</p>
-        <textarea
-          rows="16"
-          :value="shot.imagePrompt ?? ''"
-          placeholder="2×2 四宫格，正好四格。左上到右下是这一镜的事件。"
-          @input="project.updateShot(shot.id, { imagePrompt: ($event.target as HTMLTextAreaElement).value })"
-        />
+        <ShotImagePromptEditor :shot="shot" field="imagePrompt" :node-id="node.id" :disabled="running" />
       </template>
 
       <template v-else-if="node.type === 'shotFrames' && shot">
@@ -960,22 +890,12 @@ async function optimizeVideoPrompt() {
           <label>起始帧画面词</label>
           <button class="link" type="button" :disabled="running" @click="redrawFrame('start')">重画这一张</button>
         </div>
-        <textarea
-          rows="9"
-          :value="startFramePromptValue"
-          placeholder="留空则按分镜描述与连续性自动拼"
-          @input="project.updateShot(shot.id, { startFramePrompt: ($event.target as HTMLTextAreaElement).value })"
-        />
+        <ShotImagePromptEditor :shot="shot" field="startFramePrompt" :node-id="node.id" :disabled="running" />
         <div class="lab-row">
           <label>结束帧画面词</label>
           <button class="link" type="button" :disabled="running" @click="redrawFrame('end')">重画这一张</button>
         </div>
-        <textarea
-          rows="9"
-          :value="endFramePromptValue"
-          placeholder="留空则按「起始 → 末态」里的末态自动拼"
-          @input="project.updateShot(shot.id, { endFramePrompt: ($event.target as HTMLTextAreaElement).value })"
-        />
+        <ShotImagePromptEditor :shot="shot" field="endFramePrompt" :node-id="node.id" :disabled="running" />
       </template>
 
       <template v-else-if="node.type === 'shotVideo' && shot">
@@ -997,14 +917,7 @@ async function optimizeVideoPrompt() {
         <p class="hint">
           优化按这个框里的原文改写成 H3 格式。你写的台词会进 &lt;d&gt;，口播栏为空也不会删掉。
         </p>
-        <AutoDlVideoInputs v-if="isAutodlAudioSync" :node-id="node.id" :disabled="running" />
-        <VideoReferenceEditor v-else-if="!isH3Fl2va" :node-id="node.id" :model-value="shot.compiledVideoPrompt ?? ''" :disabled="running || optimizingPrompt" @update:model-value="value => project.setShotVideoPrompt(shot!.id, value)" />
-        <textarea v-else
-          rows="16"
-          :value="shot.compiledVideoPrompt ?? ''"
-          :placeholder="videoPromptPlaceholder"
-          @input="project.setShotVideoPrompt(shot.id, ($event.target as HTMLTextAreaElement).value)"
-        />
+        <VideoNodeInputs :node-id="node.id" :model-value="shot.compiledVideoPrompt ?? ''" :disabled="running || optimizingPrompt" @update:model-value="value => project.setShotVideoPrompt(shot!.id, value)" />
         <label>运镜</label>
         <select
           :value="shot.cameraMovement"
@@ -1018,11 +931,11 @@ async function optimizeVideoPrompt() {
           <option value="orbit">环绕</option>
         </select>
         <p
-          v-if="shot && project.current && stillModeForShot(shot, project.current) === 'storyboard' && !isH3Fl2va && !shot.boardAssetId"
+          v-if="shot && project.current && stillModeForShot(shot, project.current) === 'storyboard' && !['text','image','audio-sync'].includes(node.data.videoGenerationMode || '') && !isH3Fl2va && !shot.boardAssetId"
           class="err"
         >这一镜还没有故事看板，先生成看板再出视频。</p>
         <p
-          v-else-if="shot && project.current && stillModeForShot(shot, project.current) === 'keyframe' && !isH3Fl2va && !shot.imageAssetId"
+          v-else-if="shot && project.current && stillModeForShot(shot, project.current) === 'keyframe' && !['text','image','audio-sync'].includes(node.data.videoGenerationMode || '') && !isH3Fl2va && !shot.imageAssetId"
           class="err"
         >这一镜还没有四宫格关键帧，当前模型需要关键帧后再出视频。</p>
         <p v-else-if="isH3Fl2va && !shot.lastFrameAssetId" class="err">
@@ -1033,15 +946,8 @@ async function optimizeVideoPrompt() {
         </p>
       </template>
 
-      <H3GenModeSelect v-if="isH3Video && !autodlWorkflow" v-model="h3GenMode" />
-      <FramePairSlots
-        v-if="isH3Fl2va"
-        v-model:first-id="firstFrameId"
-        v-model:last-id="lastFrameId"
-        :first-hint="node.type === 'shotVideo' && shot?.imageAssetId ? '空则用本镜配图' : ''"
-      />
       <ShotRefStrip
-        v-else-if="shot && (node.type === 'shotBoard' || node.type === 'shotImage')"
+        v-if="shot && (node.type === 'shotBoard' || node.type === 'shotImage')"
         :shot="shot"
         :mode="node.type === 'shotBoard' ? 'board' : 'image'"
       />
@@ -1063,14 +969,7 @@ async function optimizeVideoPrompt() {
           </button>
         </div>
         <p class="hint">优化按这个框里的原文改写成 H3 格式。只有真正台词进 &lt;d&gt;。</p>
-        <AutoDlVideoInputs v-if="isAutodlAudioSync" :node-id="node.id" :disabled="running" />
-        <VideoReferenceEditor v-else-if="!isH3Fl2va" :node-id="node.id" :model-value="node.data.prompt ?? ''" :disabled="running || optimizingPrompt" @update:model-value="value => project.setCanvasNodePrompt(node!.id, value)" />
-        <textarea v-else
-          rows="12"
-          :value="node.data.prompt ?? ''"
-          placeholder="写视频提示词，描述动作、镜头和声音。"
-          @input="project.setCanvasNodePrompt(node.id, ($event.target as HTMLTextAreaElement).value)"
-        />
+        <VideoNodeInputs :node-id="node.id" :model-value="node.data.prompt ?? ''" :disabled="running || optimizingPrompt" @update:model-value="value => project.setCanvasNodePrompt(node!.id, value)" />
       </template>
       <div v-if="node.type === 'imageGen'" class="insp-refs">
         <div class="lab-row"><label>参考图</label><PromptHistoryControl :node-id="node.id" :disabled="running" /></div>
@@ -1142,7 +1041,6 @@ async function optimizeVideoPrompt() {
         </div>
       </div>
 
-      <AudioReferenceControl v-if="isVideoNode && isH3Fl2va" :node-id="node.id" />
       <GenerationDetails v-if="isImageNode || isVideoNode || node.type === 'imageGen'" :asset-id="currentAssetId" :label="node.type === 'shotFrames' ? '首帧结果参数' : '本次结果参数'" />
       <GenerationDetails v-if="node.type === 'shotFrames' && shot?.lastFrameAssetId && shot.lastFrameAssetId !== shot.firstFrameAssetId" :asset-id="shot.lastFrameAssetId" label="尾帧结果参数" />
       <div v-if="isImageNode || isVideoNode || node.type === 'imageGen'" class="insp-params">
@@ -1154,7 +1052,7 @@ async function optimizeVideoPrompt() {
           :profile-id="node.data.videoProfileId"
           @select-profile="onSelectVideoProfile"
         />
-        <VideoGenerationModeSelect v-if="isVideoNode && autodlWorkflow" :node-id="node.id" />
+        <VideoGenerationModeSelect v-if="isVideoNode" :node-id="node.id" />
         <NativeH3VideoControls v-if="isVideoNode" :node-id="node.id" />
       </div>
       <template v-if="node.type === 'script' && isPlayReady(project.current?.script)">

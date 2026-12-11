@@ -102,6 +102,8 @@ export type AspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '21:9' | '1:2' | '2:
 
 /** 单个分镜 */
 export interface Shot {
+  omittedVoiceAssetIds?: ID[]
+  promptReferenceIds?: ID[]
   /** Stable source identity and audit data from whole-film shot planning. */
   sourceKey?: string
   sourceBeatIds?: string[]
@@ -164,6 +166,8 @@ export interface Shot {
   boardHistoryIds?: ID[]
   /** 看板专用提示词。为空时用 visualPrompt */
   boardPrompt?: string
+  /** Input order when each editable image prompt was saved. */
+  imagePromptInputs?: Partial<Record<ShotImagePromptField, ID[]>>
   /** 关联的素材 */
   imageAssetId?: ID
   videoAssetId?: ID
@@ -213,6 +217,8 @@ export interface Shot {
   omittedRefAssetIds?: ID[]
   /** 本镜出场的主体（人物/动物），对应 Project.subjects */
   subjectIds?: ID[]
+  /** Adopted image for each cast member in this shot. Later look edits keep this version. */
+  subjectLooks?: Record<ID, { groupId: ID; label: string; assetId: ID }>
   /** 本镜所在场景，对应 Project.scenes */
   sceneId?: ID
   /** 字幕样式覆盖 */
@@ -301,6 +307,7 @@ export interface Script {
   /** 独立制作手册；电影章节与普通短视频、视频复刻互不串线 */
   workflowMode?: 'film-chapter'
   assetArtDirection?: AssetArtDirection
+  assetExtractionCheckpoint?: AssetExtractionCheckpoint
   /**
    * 项目级整体氛围（中文，1-2 段）
    * 例如：「武侠电影感，典雅东方气质，暖黄灯笼光切开冷雨薄雾……」
@@ -471,6 +478,23 @@ export interface AssetArtDirection {
   rendering: string
 }
 
+/** Facts are saved before art refinement, so retrying a failed design need not extract the roster again. */
+export interface AssetExtractionCheckpoint {
+  version: 1
+  inputKey: string
+  referenceAnalysis?: string
+  subjects: Subject[]
+  props: StoryProp[]
+}
+export interface AssetDesignCache {
+  version: 1
+  inputKey: string
+  sourceDescription: string
+  outputDescription: string
+  appearanceOverride?: string
+  generatedSheetPrompt?: string
+}
+
 /** 原文依据与美术补全分开记录，结构用于稳定跨视图和跨镜头外观。 */
 export interface AssetVisualDesign {
   sourceFacts: string[]
@@ -498,10 +522,14 @@ export interface StoryProp {
   /** 实际发给出图接口的多角度全文 */
   sheetPrompt?: string
   visualDesign?: AssetVisualDesign
+  visualDesignPending?: boolean
+  visualDesignCache?: AssetDesignCache
 }
 
 /** 整片锁定的主体（人物 / 动物 / 关键物体），先出多角度人设图再配分镜 */
 export interface Subject {
+  promptReferenceIds?: ID[]
+  referencePurposes?: Record<ID, string>
   id: ID
   name: string
   kind: 'person' | 'animal' | 'other'
@@ -529,6 +557,8 @@ export interface Subject {
   /** 实际发给出图接口的四视图全文。框里有字就原样发送。 */
   sheetPrompt?: string
   visualDesign?: AssetVisualDesign
+  visualDesignPending?: boolean
+  visualDesignCache?: AssetDesignCache
   /** 角色音色描述（可选，自然语言）：TTS 语气指令与支持文字描述人声的模型会用 */
   voicePrompt?: string
   /** 参考音频资产（可选）。仅支持声音复刻的模型（百炼 Qwen3-TTS-VC）会使用 */
@@ -553,6 +583,8 @@ export interface SceneVisualDesign {
 }
 
 export interface Scene {
+  promptReferenceIds?: ID[]
+  referencePurposes?: Record<ID, string>
   id: ID
   name: string
   /** 环境锁定（中文）：地点、时间、天气、光线、材质 */
@@ -643,3 +675,5 @@ export interface Project {
   createdAt: number
   updatedAt: number
 }
+
+export type ShotImagePromptField = 'boardPrompt' | 'imagePrompt' | 'startFramePrompt' | 'endFramePrompt'

@@ -20,9 +20,15 @@ export function isArkChatApiUrl(url: URL): boolean {
 
 export const TOKEN_PLAN_ORIGIN = 'https://token-plan.cn-beijing.maas.aliyuncs.com'
 
+export function isDashscopeUploadHost(url: URL) {
+  return isAlibabaResultUrl(url) && /^dashscope-(?:file|instant)-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/i.test(url.hostname)
+    && url.pathname === '/' && !url.search && !url.hash
+}
+
 export function isTokenPlanApiUrl(url: URL): boolean {
   return url.origin === TOKEN_PLAN_ORIGIN && !url.username && !url.password &&
-    /^(?:\/compatible-mode\/v1\/chat\/completions|\/api\/v1\/(?:services\/(?:audio\/tts\/SpeechSynthesizer|aigc\/(?:multimodal-generation\/generation|video-generation\/video-synthesis))|tasks\/[a-zA-Z0-9_-]+))$/.test(url.pathname)
+    ((url.pathname === '/api/v1/uploads' && url.searchParams.get('action') === 'getPolicy' && /^wan3\.0-video(?:-prime)?$/.test(url.searchParams.get('model') || '')) ||
+    /^(?:\/compatible-mode\/v1\/chat\/completions|\/api\/v1\/(?:services\/(?:audio\/tts\/SpeechSynthesizer|aigc\/(?:multimodal-generation\/generation|video-generation\/video-synthesis))|tasks\/[a-zA-Z0-9_-]+))$/.test(url.pathname))
 }
 
 export function isAlibabaResultUrl(url: URL): boolean {

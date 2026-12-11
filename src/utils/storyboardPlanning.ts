@@ -70,7 +70,7 @@ export function extractStoryBeats(script:string,subjects:Subject[],scenes:Scene[
     const directSpeech=speech.length===1&&/^([^：:\n]{1,24})[：:]/.test(clean(trimmed))
     const spokenPieces=directSpeech && speech[0].text.length>40
       ? speech[0].text.match(/[^。！？!?；;]+[。！？!?；;]?/g) || [speech[0].text] : undefined
-    const pieces=spokenPieces || splitNarrative(trimmed)
+    const pieces=spokenPieces || (directSpeech ? [trimmed] : splitNarrative(trimmed))
     let offset=0
     for(const piece of pieces) {
       const found=raw.indexOf(piece,offset);offset=Math.max(offset,found+piece.length)
@@ -123,6 +123,7 @@ export function normalizeStoryboardPlan(raw:any,beats:StoryBeat[],assets:{subjec
   if(!Array.isArray(raw?.shots)||!raw.shots.length||raw.shots.length>500)throw Error('全片规划必须包含完整 shots 数组')
   const subjectIds=new Set(assets.subjects.map(s=>s.id)),sceneIds=new Set(assets.scenes.map(s=>s.id)),propIds=new Set(assets.props.map(p=>p.id)),beatIds=new Set(beats.map(b=>b.id))
   const covered:string[]=[],titles=new Set<string>()
+  let previous:PlannedShot|undefined
   const shots:PlannedShot[]=raw.shots.map((row:any,index:number)=>{
     const sourceBeatIds=ids(row.sourceBeatIds,beatIds,'原文条目');if(!sourceBeatIds.length)throw Error('每镜必须对应原文条目')
     covered.push(...sourceBeatIds)
@@ -139,9 +140,17 @@ export function normalizeStoryboardPlan(raw:any,beats:StoryBeat[],assets:{subjec
     if(!['push','pull','pan','tilt','static','orbit'].includes(row.cameraMovement))throw Error('运镜类型无效')
     if(!['continuous','time-jump','scene-change'].includes(row.transition))throw Error('切镜衔接类型无效')
     const sourceKey=storyHash(JSON.stringify([sourceBeatIds,row.sceneId,[...subjects].sort(),[...props].sort()]))
-    return {id:`plan_${sourceKey}`,sourceKey,sourceBeatIds,title,purpose:text(row.purpose,'戏剧任务'),cutReason:text(row.cutReason,'切镜理由'),transition:row.transition,
-      duration,sceneId:row.sceneId,subjectIds:subjects,propIds:props,shotSize:text(row.shotSize,'景别'),cameraMovement:row.cameraMovement,
-      startState:state(row.startState,{subjectIds:subjects,propIds:props},subjectIds,`第${index+1}镜起始`),endState:state(row.endState,{subjectIds:subjects,propIds:props},subjectIds,`第${index+1}镜结束`)}
+    // Explicit inheritance is expanded locally; contradictory states still fail validation.
+    let startRaw=row.startState
+    if(startRaw==='inherit') {
+      if(!previous || row.transition!=='continuous' || previous.sceneId!==row.sceneId)throw Error('只有同场连续镜头可以继承前镜末态')
+      startRaw={positions:Object.fromEntries(subjects.map(id=>[id,previous!.endState.positions[id]])),gaze:Object.fromEntries(subjects.map(id=>[id,previous!.endState.gaze[id]])),propOwners:Object.fromEntries(props.map(id=>[id,previous!.endState.propOwners[id]])),environment:previous.endState.environment}
+    }
+    const startState=state(startRaw,{subjectIds:subjects,propIds:props},subjectIds,`第${index+1}镜起始`)
+    const endState=state(row.endState==='unchanged'?startState:row.endState,{subjectIds:subjects,propIds:props},subjectIds,`第${index+1}镜结束`)
+    previous={id:`plan_${sourceKey}`,sourceKey,sourceBeatIds,title,purpose:text(row.purpose,'戏剧任务'),cutReason:text(row.cutReason,'切镜理由'),transition:row.transition,
+      duration,sceneId:row.sceneId,subjectIds:subjects,propIds:props,shotSize:text(row.shotSize,'景别'),cameraMovement:row.cameraMovement,startState,endState}
+    return previous
   })
   if(covered.length!==beats.length||new Set(covered).size!==beats.length||beats.some(b=>!covered.includes(b.id)))throw Error('全片规划遗漏或重复拍摄原文条目，禁止截断剧情')
   if(covered.some((id,i)=>id!==beats[i].id))throw Error('全片规划改变了剧本事件顺序')

@@ -1,3 +1,4 @@
+import { withOperation } from '@/services/taskActivity'
 /**
  * 视频导出
  *
@@ -66,7 +67,7 @@ function even(n: number): number {
   return v % 2 === 0 ? v : v - 1
 }
 
-export async function exportVideo(input: ExportInput): Promise<Blob> {
+async function exportVideoInternal(input: ExportInput): Promise<Blob> {
   const ffmpeg = await getFFmpeg(input.onProgress)
   const format = input.format ?? 'mp4'
   const mimeType = `video/${format}`
@@ -929,3 +930,6 @@ function guessExt(mime: string, kind?: 'video' | 'image' | 'audio'): string {
   if (kind === 'audio') return 'mp3'
   return 'mp4'
 }
+
+export const exportVideo = (...args: Parameters<typeof exportVideoInternal>) =>
+  withOperation('视频导出', () => exportVideoInternal(...args))

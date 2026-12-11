@@ -1,5 +1,8 @@
 import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import * as vueCompiler from 'vue/compiler-sfc'
+import { executorBridge } from './scripts/executor/bridge'
+import { maintenanceBridge } from './scripts/maintenance'
 import { fileURLToPath, URL } from 'node:url'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
@@ -28,6 +31,7 @@ function stripMachineEnvOnPack(): Plugin {
 // https://vitejs.dev/config/
 export default defineConfig(async ({ command, mode }) => {
   const web = mode === 'web'
+  const executor = web && process.env.JULIU_EXECUTOR_DISABLED !== '1'
   // Explicit local deployment only; never bake machine profiles into packaged builds.
   const startupVideoProfileFile = command === 'serve' && web ? process.env.JULIU_VIDEO_PROFILE_FILE : ''
   const startupVideoProfile = startupVideoProfileFile
@@ -67,6 +71,7 @@ export default defineConfig(async ({ command, mode }) => {
   } : undefined
   return {
     define: {
+      'import.meta.env.VITE_TASK_EXECUTOR': JSON.stringify(executor ? 'true' : 'false'),
       'import.meta.env.VITE_COMFY_PROXY_TARGET': JSON.stringify(web ? comfyTarget.origin : ''),
       'import.meta.env.VITE_COMFY_REMOTE_IMAGE_PROXY_TARGET': JSON.stringify(web ? comfyRemoteImageTarget?.origin || '' : ''),
       'import.meta.env.VITE_COMFY_IMAGE_PROXY_TARGET': JSON.stringify(web ? comfyImageTarget?.origin || '' : ''),
@@ -83,8 +88,9 @@ export default defineConfig(async ({ command, mode }) => {
     },
     plugins: [
       stripMachineEnvOnPack(),
-      vue(),
-      ...(web ? [tokenPlanWebProxy(), autodlWebProxy(), volcTtsWebProxy(), codexBridge(), workspaceBridge(), piAgentBridge()] : []),
+      // Runtime files can change during configureServer, before plugin-vue buildStart.
+      vue({ compiler: vueCompiler }),
+      ...(web ? [maintenanceBridge(), ...(executor ? [executorBridge()] : []), tokenPlanWebProxy(), autodlWebProxy(), volcTtsWebProxy(), codexBridge(), workspaceBridge(), piAgentBridge()] : []),
       ...(web ? [] : [(await import('vite-plugin-electron/simple')).default({
         main: {
           entry: 'electron/main.ts',
@@ -121,6 +127,13 @@ export default defineConfig(async ({ command, mode }) => {
       port: 5173,
       host: web ? '127.0.0.1' : '0.0.0.0',
       strictPort: web,
+      // Project saves, task logs and embedded browser profiles are runtime data.
+      watch: { ignored: [
+        '**/data/**',
+        ...[process.env.JULIU_WORKSPACE_DIR, process.env.JULIU_EXECUTOR_DIR, process.env.JULIU_AGENT_DATA_DIR]
+          .filter((dir): dir is string => Boolean(dir))
+          .map(dir => path.resolve(dir).replace(/\\/g, '/') + '/**')
+      ] },
       proxy,
       // FFmpeg.wasm 需要 cross-origin isolation 启用 SharedArrayBuffer
       headers: {
@@ -128,7 +141,7 @@ export default defineConfig(async ({ command, mode }) => {
         'Cross-Origin-Embedder-Policy': 'require-corp'
       },
       fs: {
-        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/juliu-codex-private/**', '**/juliu-agent-private/**', '**/data/workspaces/**', path.resolve(process.env.JULIU_WORKSPACE_DIR || 'data/workspaces').replace(/\\/g,'/')+'/**', ...(process.env.JULIU_AGENT_DATA_DIR ? [path.resolve(process.env.JULIU_AGENT_DATA_DIR).replace(/\\/g,'/')+'/**'] : [])],
+        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/juliu-codex-private/**', '**/juliu-agent-private/**', '**/data/workspaces/**', '**/data/juliu-executor/**', ...(process.env.JULIU_EXECUTOR_DIR ? [path.resolve(process.env.JULIU_EXECUTOR_DIR).replace(/\\/g,'/')+'/**'] : []), path.resolve(process.env.JULIU_WORKSPACE_DIR || 'data/workspaces').replace(/\\/g,'/')+'/**', ...(process.env.JULIU_AGENT_DATA_DIR ? [path.resolve(process.env.JULIU_AGENT_DATA_DIR).replace(/\\/g,'/')+'/**'] : [])],
         // Deny rules only apply with strict enabled. Keep private bridge files off HTTP.
         strict: web,
         allow: [__dirname]

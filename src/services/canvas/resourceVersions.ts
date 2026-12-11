@@ -5,7 +5,7 @@ export const activeResourceRuns = new Set<string>()
 export const resourceId = () => crypto.randomUUID()
 export const resourceKey = (target: ResourceTarget) => `${target.type === 'export' ? 'final' : target.type}:${target.id}`
 export function nodeResourceTarget(project: Project, node: CanvasNode): ResourceTarget | undefined {
-  if (node.type === 'script' || node.type === 'groupFrame') return
+  if (node.type === 'script' || node.type === 'groupFrame' || node.type === 'directorStage' || node.type === 'trumanMap') return
   const id = ['subject', 'subjectProps'].includes(node.type) ? node.data.subjectId
     : node.type === 'prop' ? node.data.propId
     : ['scene', 'sceneProps'].includes(node.type) ? node.data.sceneId

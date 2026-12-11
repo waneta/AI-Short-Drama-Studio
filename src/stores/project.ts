@@ -1,3 +1,4 @@
+import { executorEnabled,executorWorker } from '@/services/executor/protocol'
 import { extractionRuns } from '@/services/assistant/runRecovery'
 import { activeResourceRuns, assignResourceOutputs, ensureResourceHistory, nodeResourceTarget, resourceOutputs, resourceKey, resourcePinKey } from '@/services/canvas/resourceVersions'
 import type { NodePromptHistory } from '@/types/promptHistory'
@@ -10,9 +11,10 @@ import type { NodePromptHistory } from '@/types/promptHistory'
  */
 
 import { defineStore } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { ref, shallowRef, computed, watch, watchEffect, nextTick } from 'vue'
 import { useSettingsStore } from './settings'
 import { normalizeProjectSkills } from '@/skills/projectSkills'
+import { syncProjectReferencePrompts } from '@/services/canvas/assetBindings'
 import { pinCanvasGenerationSettings } from '@/services/canvas/nodeGeneration'
 import {
   saveProject,
@@ -23,6 +25,7 @@ import {
   setActiveProjectDir,
   loadProjectFromDir
 } from '@/services/storage'
+import { createProjectInFolder } from '@/services/storage/web'
 import { isDesktop, desktop } from '@/services/desktop'
 import { emptyCanvas, normalizeH3GenMode, normalizeVideoGenModel } from '@/types/canvas'
 import { pushHistory } from '@/utils/shot'
@@ -43,6 +46,7 @@ import type {
   StoryProp,
   Scene,
   CanvasGraph,
+  CanvasViewport,
   CanvasNode,
   ShotAudioMode
 } from '@/types'
@@ -126,6 +130,14 @@ export const useProjectStore = defineStore('project', () => {
   }, { immediate: true, flush: 'sync' })
   const allProjects = ref<Project[]>([])
   const dirty = ref(false)
+  let editVersion = 0, contentVersion = 0
+  const editRevision = shallowRef(0), historyRevision = shallowRef(0)
+  watchEffect(() => {
+    const p = current.value
+    if (!p) return
+    const settings = useSettingsStore()
+    if (syncProjectReferencePrompts(p, id => id ? settings.config.videos.find(v => v.id === id) : settings.config.video)) touch()
+  })
   const lastSavedAt = ref<number | null>(null)
   /** 首次从 项目文件 恢复完成，视图据此避免「还没加载就当成空项目」 */
   const hydrated = ref(false)
@@ -143,9 +155,22 @@ export const useProjectStore = defineStore('project', () => {
     }
   }
 
-  /** 加载项目列表 */
-  async function refreshList() {
-    allProjects.value = await listProjects()
+  let listPromise: Promise<void> | undefined
+  let listRefreshedAt = 0
+  /** Share reads across startup and the home view; saves update their own row locally. */
+  function refreshList(): Promise<void> {
+    if (listPromise) return listPromise
+    listPromise = listProjects().then(items => {
+      allProjects.value = items
+      listRefreshedAt = Date.now()
+    }).finally(() => { listPromise = undefined })
+    return listPromise
+  }
+  function ensureListLoaded(): Promise<void> {
+    return listRefreshedAt && Date.now() - listRefreshedAt < 15_000 ? Promise.resolve() : refreshList()
+  }
+  function updateSavedProject(p: Project) {
+    allProjects.value = [p, ...allProjects.value.filter(item => item.id !== p.id)].sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
   /**
@@ -209,13 +234,13 @@ export const useProjectStore = defineStore('project', () => {
           ...p.canvas,
           nodes: p.canvas.nodes.map((n) =>
             n.status === 'running' || n.status === 'pending'
-              ? recoveringNodes.has(n.id) ? n : { ...n, status: 'failed', error: '上次执行因页面关闭或刷新而中断；已保存结果保留，请核对后重试。' }
+              ? (executorEnabled() || executorWorker() || recoveringNodes.has(n.id)) ? n : { ...n, status: 'failed', error: '上次执行因页面关闭或刷新而中断；已保存结果保留，请核对后重试。' }
               : n
           )
         }
       }
       for (const [key, history] of Object.entries(p.resourceHistories || {})) {
-        if (activeResourceRuns.has(`${p.id}/${key}`)) continue
+        if (executorEnabled() || executorWorker() || activeResourceRuns.has(`${p.id}/${key}`)) continue
         for (const attempt of history.attempts) if (attempt.status === 'pending') { attempt.status = 'cancelled'; attempt.finishedAt = Date.now(); attempt.error = '应用重新打开，任务已中断；已保存的结果仍保留，需要时手动重试。' }
       }
       p.agentState = {
@@ -226,7 +251,7 @@ export const useProjectStore = defineStore('project', () => {
         conversations: p.agentState?.conversations,
         skills: normalizeProjectSkills(p.agentState?.skills),
         tasks: (p.agentState?.tasks ?? []).map((t) =>
-          t.status === 'running' && !(t.engine === 'api' && t.resume) ? { ...t, status: 'cancelled' as const, error:'上次执行已中断，已保存结果保留。', finishedAt: Date.now() } : t
+          t.status === 'running' && !executorEnabled() && !executorWorker() && !(t.engine === 'api' && t.resume) ? { ...t, status: 'cancelled' as const, error:'上次执行已中断，已保存结果保留。', finishedAt: Date.now() } : t
         ),
         callBudget: p.agentState?.callBudget ?? 24
       }
@@ -267,6 +292,19 @@ export const useProjectStore = defineStore('project', () => {
     }
     await save()
     return p
+  }
+
+  /** Prepare a Web project without switching away from the current one until disk creation succeeds. */
+  async function createInWorkspaceFolder(folderName: string, createFolder: boolean): Promise<Project> {
+    if (isDesktop()) throw Error('请使用桌面项目目录选择器')
+    if (current.value && dirty.value) await save()
+    const p = newProject()
+    p.name = folderName
+    p.pipelineMode = 'standard'
+    p.script = { id: 's_' + Date.now().toString(36), topic: folderName, content: '', keywords: [], style: 'cinematic', aspectRatio: '16:9', shotDuration: 5, createdAt: Date.now() }
+    const saved = await createProjectInFolder(folderName, createFolder, p)
+    await refreshList()
+    return saved
   }
 
   async function openFromFolder(dir: string) {
@@ -630,6 +668,7 @@ export const useProjectStore = defineStore('project', () => {
         label: `${type === 'imageGen' ? '图片' : type === 'audioGen' ? '音频' : '视频'} ${count}`,
         prompt: src.data.prompt || '',
         referenceAssetIds: [...(src.data.referenceAssetIds ?? [])],
+        referencePurposes: src.data.referencePurposes && { ...src.data.referencePurposes },
         referenceSourceNodeIds: [...(src.data.referenceSourceNodeIds ?? [])],
         referenceImageOrder: src.data.referenceImageOrder ? [...src.data.referenceImageOrder] : undefined,
         duration: src.data.duration ?? 8,
@@ -717,6 +756,12 @@ export const useProjectStore = defineStore('project', () => {
     touch()
   }
 
+  function setCanvasViewport(viewport: CanvasViewport) {
+    if (!current.value?.canvas) return
+    current.value.canvas.viewport = viewport
+    touch(false)
+  }
+
   function setCanvas(canvas: CanvasGraph) {
     if (!current.value) return
     current.value.canvas = canvas
@@ -746,10 +791,13 @@ export const useProjectStore = defineStore('project', () => {
     touch()
   }
 
-  function touch() {
+  function touch(contentChanged = true) {
     if (!current.value) return
     current.value.updatedAt = Date.now()
+    editVersion++
     dirty.value = true
+    editRevision.value = editVersion
+    if (contentChanged) historyRevision.value = ++contentVersion
   }
 
   /** 自动保存（watch） */
@@ -758,15 +806,15 @@ export const useProjectStore = defineStore('project', () => {
   function startAutoSave() {
     if (stopWatch) return
     stopWatch = watch(
-      current,
-      (p) => {
-        if (!p || !dirty.value) return
+      [editRevision, current],
+      () => {
+        if (!current.value || !dirty.value) return
         if (saveTimer) clearTimeout(saveTimer)
         saveTimer = setTimeout(() => {
-          save().catch((e) => console.warn('[project] autosave failed', e))
+          saveTimer = null
+          if (dirty.value) flushForUpdate().catch((e) => console.warn('[project] autosave failed', e))
         }, 200)
       },
-      { deep: true }
     )
   }
 
@@ -788,19 +836,37 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   async function persist(p: Project) {
-    const stamp = p.updatedAt
+    const version = editVersion
     await saveProject(p)
     if (current.value === p) {
       lastSavedAt.value = Date.now()
-      if (p.updatedAt === stamp) dirty.value = false
+      if (editVersion === version) dirty.value = false
     }
-    await refreshList()
+    updateSavedProject(p)
   }
 
   async function save() {
     return enqueueSave(async () => {
       if (current.value) await persist(current.value)
     })
+  }
+
+  /** Flush queued writes without overwriting a newer revision from another idle tab. */
+  let flushPromise: Promise<void> | undefined
+  function flushForUpdate(): Promise<void> {
+    if (flushPromise) return flushPromise
+    flushPromise = (async () => {
+      const target = current.value
+      do {
+        await nextTick()
+        if (saveTimer) { clearTimeout(saveTimer); saveTimer = null }
+        await saveChain
+        if (current.value !== target || !dirty.value) break
+        await save()
+      } while (current.value === target && dirty.value)
+      await saveChain
+    })().finally(() => { flushPromise = undefined })
+    return flushPromise
   }
 
   function editPromptHistory(p: Project, nodeId: string, edit: (history: NodePromptHistory) => void) {
@@ -857,10 +923,12 @@ export const useProjectStore = defineStore('project', () => {
     shotCount,
     totalDuration,
     refreshList,
+    ensureListLoaded,
     ensureLoaded,
     load,
     create,
     createNamed,
+    createInWorkspaceFolder,
     openFromFolder,
     setScript,
     setChapters,
@@ -896,6 +964,7 @@ export const useProjectStore = defineStore('project', () => {
     patchAgentState,
     setAssetOrganization,
     setCanvas,
+    setCanvasViewport,
     patchCanvasNode,
     setCanvasNodePrompt,
     editPromptHistory,
@@ -911,6 +980,9 @@ export const useProjectStore = defineStore('project', () => {
     setAspectRatio,
     setPlayApproved,
     save,
+    flushForUpdate,
+    markDirty: touch,
+    historyRevision,
     remove,
     startAutoSave,
     stopAutoSave,

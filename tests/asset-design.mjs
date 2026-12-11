@@ -34,3 +34,36 @@ for(const prompt of [human,pair,animal]) {
 }
 assert.equal(m.assetStyleBrief({content:'林川说：“水彩风格”。'}),'')
 console.log('PASS 美术原文证据/补全、完整名单与字段校验、保留外貌事实、人物/动物/成套道具模板、明确媒介与中性白底')
+
+const context={style:'真人实拍',direction}
+const readySubject=await m.completeAssetDesign(subject,result.designs.get('subject:s'),context)
+const readyProp=await m.completeAssetDesign(prop,result.designs.get('prop:p'),context)
+let prepared=await m.prepareAssetDesigns([{...subject,id:'new-s'}],[{...prop,id:'new-p'}],[readySubject],[readyProp],context,script.content)
+assert.equal(prepared.pending.length,0,'generated ids do not invalidate unchanged design')
+assert.equal(prepared.reused.length,2)
+prepared=await m.prepareAssetDesigns([subject],[prop],[{...readySubject,description:'用户指定保留长发'}],[readyProp],context,script.content)
+assert.equal(prepared.pending.length,1);assert.equal(prepared.pending[0].name,'林川');assert.equal(prepared.pending[0].appearanceOverride,'用户指定保留长发')
+const overridden=await m.completeAssetDesign(subject,result.designs.get('subject:s'),context,{...readySubject,description:'用户指定保留长发'})
+prepared=await m.prepareAssetDesigns([subject],[prop],[overridden],[readyProp],context,script.content)
+assert.equal(prepared.pending.length,0,'retained override must not invalidate on every retry')
+for(const changedContext of [{...context,style:'水彩'},{...context,direction:{...direction,palette:'蓝色'}}]){
+ prepared=await m.prepareAssetDesigns([subject],[prop],[readySubject],[readyProp],changedContext,script.content)
+ assert.equal(prepared.pending.length,2,'shared style/direction changes invalidate all assets')
+ assert.equal(prepared.subjects[0].description,readySubject.description,'keep previous completed appearance while pending')
+}
+for(const patch of [{referenceAssetIds:['new-image']},{description:'手工改外观'}]){
+ prepared=await m.prepareAssetDesigns([subject],[prop],[{...readySubject,...patch}],[readyProp],context,script.content)
+ assert.equal(prepared.pending.length,1);assert.equal(prepared.reused[0].name,'双剑')
+}
+prepared=await m.prepareAssetDesigns([{...subject,stateVariants:'披风'}],[prop],[readySubject],[readyProp],context,script.content)
+assert.equal(prepared.pending.length,1,'visual states are design inputs')
+prepared=await m.prepareAssetDesigns([subject],[prop],[{...readySubject,visualDesign:undefined}],[readyProp],context,script.content)
+assert.equal(prepared.pending.length,1,'cache without complete design cannot be reused')
+prepared=await m.prepareAssetDesigns([subject],[prop],[readySubject],[readyProp],context,'双剑是成对银色直剑。林川穿黑色长袍。')
+assert.equal(prepared.pending.length,1,'removed source evidence invalidates the affected design')
+assert.equal(await m.assetInputKey({a:1,b:{c:2,d:3}}),await m.assetInputKey({b:{d:3,c:2},a:1}))
+console.log('PASS 逐资产缓存：跨生成ID复用、手改外貌和参考图只重做受影响资产、风格方向变更、原文证据失效与不完整缓存')
+
+prepared=await m.prepareAssetDesigns([subject],[prop],[{...readySubject,description:'用户指定外貌请保留'}],[readyProp],{...context,style:'水彩'},script.content)
+assert.equal(prepared.subjects[0].description,'用户指定外貌请保留','failed design must not erase an existing manual override')
+console.log('PASS 待完善期间保留既有外貌和用户修改，失败后重试可继续使用')

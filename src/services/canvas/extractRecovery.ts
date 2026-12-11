@@ -1,14 +1,15 @@
+import { executorWorker } from '@/services/executor/protocol'
 import { useProjectStore, useSettingsStore } from '@/stores'
 import { isDesktop } from '@/services/desktop'
 import { getAIMode } from '@/services/ai/client'
 import { chatEndpointId } from '@/services/ai/runtime'
 import { agentServiceInstance, bindExtractionRun, toolRecoveryOwner, extractionRuns, removeExtractionRun, saveExtractionRun, type ExtractRun } from '@/services/assistant/runRecovery'
-import { withNodeJob } from './jobs'
+import { withNodeJob, restoreNodeJobStart } from './jobs'
 
 const active = new Map<string, Promise<unknown>>()
 export async function withRecoverableExtraction<T>(nodeId: string, params: Pick<ExtractRun,'stage'|'model'|'group'>, fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   const p = useProjectStore().current
-  if (!p || isDesktop() || getAIMode() !== 'real' || useSettingsStore().config.assistantEngine === 'codex') return withNodeJob(nodeId, fn, signal)
+  if (executorWorker() || !p || isDesktop() || getAIMode() !== 'real' || useSettingsStore().config.assistantEngine === 'codex') return withNodeJob(nodeId, fn, signal)
   const owner = toolRecoveryOwner(signal)
   const key = p.id + '/' + nodeId
   if (active.has(key)) return active.get(key) as Promise<T>
@@ -23,7 +24,8 @@ export async function withRecoverableExtraction<T>(nodeId: string, params: Pick<
       if (record && (record.serviceInstance !== serviceInstance || record.endpoint !== endpoint)) throw Error('原提炼任务因本机服务重启或模型接入变化而中断；已保存结果保留，请确认后重新点击提炼。')
       if (record && (record.stage !== params.stage || !!record.group !== !!params.group)) throw Error('这个节点有尚未完成的提炼任务，请等待恢复或先停止。')
       record ??= { ...params, owner, id:crypto.randomUUID(), projectId:p.id, nodeId, serviceInstance, endpoint, startedAt:Date.now() }
-      saveExtractionRun(record); bindExtractionRun(jobSignal, record)
+      saveExtractionRun(record); bindExtractionRun(jobSignal, record, () => { if (useProjectStore().current?.id !== p.id) throw Error('项目已切换，旧提炼任务已停止；未向新项目提交后续请求') }); restoreNodeJobStart(nodeId,record.startedAt)
+      if (useProjectStore().current?.id !== p.id) throw Error('项目已切换，旧提炼任务未重新提交')
       const result = await fn(jobSignal)
       if (owner) { record.done = true; record.result = result; saveExtractionRun(record) }
       return result

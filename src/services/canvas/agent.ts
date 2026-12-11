@@ -66,6 +66,7 @@ export type AgentProgress = (ev: AgentEvent) => void
 const MAX_ACTIONS_PER_TURN = 12
 
 export interface AgentTurnResult {
+  storedAssistantMessageId?: string
   taskId?: string
   tokenUsage?: { input:number; output:number }
   reply: string

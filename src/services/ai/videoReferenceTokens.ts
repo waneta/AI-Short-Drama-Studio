@@ -20,7 +20,7 @@ export function videoReferenceParts(prompt: string): Array<{ text?: string; toke
   return out
 }
 /** Stable asset IDs prevent a deleted/reordered reference from silently changing identity. */
-export function compileVideoReferenceTokens(prompt: string, refs: VideoReferenceBinding[], nativeH3: boolean): string {
+export function compileVideoReferenceTokens(prompt: string, refs: VideoReferenceBinding[], nativeH3: boolean | 'wan'): string {
   return videoReferenceParts(bindLegacyVideoReferences(prompt, refs)).map(part => {
     if (!part.token) {
       const missing = refs.length ? /@(\d+)/.exec(part.text || '') : null
@@ -30,6 +30,7 @@ export function compileVideoReferenceTokens(prompt: string, refs: VideoReference
     const items = refs.filter(item => item.kind === part.kind)
     const index = items.findIndex(item => item.id === part.id)
     if (index < 0) throw new Error(`提示词中的${part.kind === 'audio' ? '音频' : '图片'}参考已移除或不在本次输入中，请删除失效标签或重新选择素材。`)
+    if (nativeH3 === 'wan') return (part.kind === 'audio' ? '音频 ' : '图 ') + (index + 1)
     if (part.kind === 'audio' && !nativeH3) throw new Error('当前视频模型不支持音频参考标签，请选择原生H3参考图模式。')
     return nativeH3 ? `<${part.kind === 'audio' ? 'Audio' : 'Picture'} ${index + 1}>` : `参考图${index + 1}`
   }).join('')

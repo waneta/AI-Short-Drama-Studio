@@ -1,3 +1,5 @@
+import { syncPrompt } from '@/services/canvas/referencePrompt'
+import { resourceInputProject } from '@/services/canvas/resourceVersions'
 import { compileAssetSheetPrompt } from './assetSheetPrompt'
 import { shotUsesFrames, shotVideoNode } from '@/utils/videoStill'
 /**
@@ -15,14 +17,16 @@ import {
 } from '@/services/ai/consistency'
 import { spokenTextOnly } from '@/services/ai/dialogue'
 import { buildH3ImageSlots, pictureIdentityBlock, composeH3VideoPrompt, type H3PromptInput } from '@/services/ai/h3Prompt'
-import type { Project, Scene, StoryProp, Shot, Subject } from '@/types'
+import type { Project, Scene, StoryProp, Shot, ShotImagePromptField, Subject } from '@/types'
 import {
   collectShotRefIds,
   collectShotVideoEntries,
   composeShotImagePrompt,
   packVideoRefEntries,
   sceneForShot,
-  shotRefRoster,
+  shotRefOwner,
+  castImage,
+  collectShotBoardRefIds,
   subjectsForShot
 } from '@/utils/consistency'
 import { resolveShotPlace } from '@/utils/shotPlace'
@@ -33,7 +37,7 @@ import { getVideoConfig, autodlVideoProfileId } from '@/services/ai/runtime'
 import { VIDEO_H3_V5_10S_WORKFLOW_ID } from '@/services/ai/env'
 import { videoNodeCapabilities, videoNodeDuration } from '@/services/ai/videoNodeCapabilities'
 import { isH3WritingProfile } from '@/services/ai/nativeH3VideoSettings'
-import { referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
+import { shotVideoInputs, referenceAudioIds, videoReferenceBindings } from '@/services/canvas/videoReferences'
 import { compileVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
 import { shotSpeechPolicy, videoPromptWithSpeechPolicy } from '@/services/ai/videoSpeechPolicy'
 import { useSettingsStore } from '@/stores'
@@ -49,16 +53,15 @@ export function shotH3PromptInput(shot: Shot, project: Project, prompt: string):
   if (!isH3WritingProfile(profile)) return
   const caps = videoNodeCapabilities({ ...data, videoModel, label: data?.label || '' }, profile)
   if (caps.audioSync) return
-  const frames = caps.modes.length === 1 ? caps.modes[0] === 'first-last' : shotUsesFrames(shot, project)
-  const entries = frames ? [] : packVideoRefEntries(collectShotVideoEntries(shot, project), 9, data?.videoReferenceOrder)
-  const images = frames ? [shot.firstFrameAssetId, shot.lastFrameAssetId].filter((id): id is string => !!id) : entries.map(item => item.id)
-  const audios = frames ? [] : referenceAudioIds(data)
+  const inputs = shotVideoInputs(project, shot, data || {videoModel}, profile)
+  const {images, audios, frames, mode} = inputs
+  const entries = frames || mode === 'text' ? [] : packVideoRefEntries(collectShotVideoEntries(shot, project), 9, data?.videoReferenceOrder)
   const bindings = videoReferenceBindings(images, audios, frames ? [] : data?.videoReferenceOrder)
   const policy = shotSpeechPolicy(shot, project)
   return {
     prompt: compileVideoReferenceTokens(prompt, bindings, true),
     duration: videoNodeDuration(shot.duration, caps),
-    mode: frames ? 'FL2VA' : 'R2VA',
+    mode: mode === 'first-last' ? 'FL2VA' : mode === 'image' ? 'I2VA' : mode === 'text' ? 'T2VA' : 'R2VA',
     imageSlots: buildH3ImageSlots(entries),
     audioReferenceCount: audios.length,
     voiceMode: policy?.mode === 'h3-dialogue' ? 'dialogue' : policy?.mode === 'h3-voiceover' ? 'voiceover' : 'none',
@@ -70,7 +73,13 @@ export function previewShotVideoPrompt(shot: Shot, project: Project, policy = sh
   const source = shot.compiledVideoPrompt || ''
   if (!source.trim()) return ''
   const input = shotH3PromptInput(shot, project, source)
-  if (!input) return videoPromptWithSpeechPolicy(source, policy)
+  if (!input) {
+    const data = shotVideoNode(project,shot.id)?.data || {}
+    const profile = getVideoConfig(data.videoProfileId || shot.videoProfileId)
+    const refs = shotVideoInputs(project,shot,data,profile)
+    const bindings = videoReferenceBindings(refs.images,refs.audios,refs.frames ? [] : data.videoReferenceOrder)
+    return videoPromptWithSpeechPolicy(compileVideoReferenceTokens(source,bindings,refs.caps.nativeReferences), policy)
+  }
   return composeH3VideoPrompt(input)
 }
 
@@ -96,7 +105,7 @@ export function defaultSubjectPropPrompt(subject: Subject, project: Project): st
 
 export function defaultBoardPrompt(shot: Shot, project: Project): string {
   const look = lookFromScript(project.script)
-  return shotBoardPrompt(shot, look.style, look, {
+  return shotBoardPrompt({ ...shot, boardPrompt: undefined }, look.style, look, {
     filmChapter:
       project.pipelineMode !== 'remake' && project.script?.workflowMode === 'film-chapter',
     aspectRatio: project.settings.aspectRatio
@@ -233,11 +242,11 @@ export function scenePropSendPrompt(scene: Scene, project: Project): string {
 }
 
 export function boardSendPrompt(shot: Shot, project: Project): string {
-  return shot.boardPrompt?.trim() || defaultBoardPrompt(shot, project)
+  return shotImagePromptDraft(shot, project, 'boardPrompt').text
 }
 
 export function shotImageSendPrompt(shot: Shot, project: Project): string {
-  return shot.imagePrompt?.trim() || defaultShotImagePrompt(shot, project)
+  return shotImagePromptDraft(shot, project, 'imagePrompt').text
 }
 
 /** 运镜对结束帧构图的影响：结束帧不是把开场画面复制一遍，要走到运镜的落点 */
@@ -274,27 +283,6 @@ export function defaultShotFramePrompts(shot: Shot, project: Project): { start: 
   const place = resolveShotPlace(shot, scene)
   const cast = subjectsForShot(shot, project)
   const { start, end } = splitShotContinuity(shot)
-  // 参考图编号对照：起始帧比结束帧多带一张（上一镜末帧 / 本镜起始帧），编号要跟着走
-  const refIds = collectShotRefIds(shot, project).ids
-  const orderedShots = [...(project.shots ?? [])].sort((a, b) => a.index - b.index)
-  const pos = orderedShots.findIndex((item) => item.id === shot.id)
-  const prevTail = pos > 0 ? orderedShots[pos - 1]?.lastFrameAssetId : undefined
-  const startRoster = shotRefRoster(
-    shot,
-    project,
-    refIds,
-    prevTail
-      ? `图${refIds.length + 1}：上一镜的结束帧——从这一格的构图、机位和光线接着走，只是衔接参考，不要照抄成新画面。`
-      : ''
-  )
-  const endRoster = shotRefRoster(
-    shot,
-    project,
-    refIds,
-    shot.firstFrameAssetId
-      ? `图${refIds.length + 1}：本镜的起始帧——保持同一机位、同一焦段、同一服装、同一光线，只把动作走到结束状态。`
-      : ''
-  )
   const ar = project.settings?.aspectRatio || '16:9'
   const visual = String(shot.visualPrompt || '').trim()
   const performance = String(shot.videoPrompt || '')
@@ -314,7 +302,6 @@ export function defaultShotFramePrompts(shot: Shot, project: Project): { start: 
   ].filter(Boolean)
   const still = '只输出一张完整的单画面剧照：不要宫格、不要拼贴、不要编号、不要任何文字和对白字幕。'
   const startPrompt = [
-    startRoster,
     `这是第 ${shot.index + 1} 镜「${shot.title || '本镜'}」的起始帧，镜头开始的第一格画面，动作还没发生。`,
     start ? `开场状态：${start}。` : '',
     visual ? `画面依据：${visual}。` : '',
@@ -325,13 +312,12 @@ export function defaultShotFramePrompts(shot: Shot, project: Project): { start: 
     .filter(Boolean)
     .join('\n')
   const endPrompt = [
-    endRoster,
     `这是第 ${shot.index + 1} 镜「${shot.title || '本镜'}」的结束帧：同一个镜头、同一批人物、同一处场景、同一种光线，只是动作已经走完，停在结束状态。`,
     end ? `结束状态（末态）：${end}。` : '',
     performance && performance !== visual ? `这一镜的动作过程：${performance}。` : '',
     ...common,
     CAMERA_END_TEXT[shot.cameraMovement || 'static'] || CAMERA_END_TEXT.static,
-    '参考图里有本镜的起始帧：必须和它保持同一机位、同一焦段、同一服装、同一光线，只允许人物动作、位置、表情、道具状态和环境细节往前推进；不要换场景、不要换人、不要改变时间。',
+    shot.firstFrameAssetId && '参考图里有本镜的起始帧：必须和它保持同一机位、同一焦段、同一服装、同一光线，只允许人物动作、位置、表情、道具状态和环境细节往前推进；不要换场景、不要换人、不要改变时间。',
     still
   ]
     .filter(Boolean)
@@ -344,8 +330,52 @@ export function shotFrameSendPrompt(
   project: Project,
   which: 'start' | 'end'
 ): string {
-  if (which === 'start') return shot.startFramePrompt?.trim() || defaultShotFramePrompts(shot, project).start
-  return shot.endFramePrompt?.trim() || defaultShotFramePrompts(shot, project).end
+  return shotImagePromptDraft(shot, project, which === 'start' ? 'startFramePrompt' : 'endFramePrompt').text
+}
+
+/** Resolve pinned inputs for the editor just as the renderer does when it takes its snapshot. */
+export function shotPromptSource(project: Project, shot: Shot, field: ShotImagePromptField) {
+  const type = field === 'boardPrompt' ? 'shotBoard' : field === 'imagePrompt' ? 'shotImage' : 'shotFrames'
+  if (!project.resourcePins?.[type + ':' + shot.id]) return { project, shot }
+  const source = resourceInputProject(project, { type, id: shot.id })
+  return { project: source, shot: source.shots.find(item => item.id === shot.id)! }
+}
+
+export function shotImagePromptDraft(shot: Shot, project: Project, field: ShotImagePromptField, actualIds?: string[]) {
+  const bundle = field === 'boardPrompt' ? collectShotBoardRefIds(shot, project) : collectShotRefIds(shot, project)
+  let continuity: string | undefined
+  if (field === 'startFramePrompt') {
+    const ordered = [...project.shots].sort((a, b) => a.index - b.index)
+    continuity = ordered[ordered.findIndex(item => item.id === shot.id) - 1]?.lastFrameAssetId
+  } else if (field === 'endFramePrompt') continuity = shot.firstFrameAssetId
+  const ids = actualIds ?? (continuity && !bundle.ids.includes(continuity) ? [...bundle.ids, continuity] : bundle.ids)
+  const rows = ids.map((id, i) => {
+    const owner = shotRefOwner(id, shot, project)
+    let purpose: string
+    if (id === continuity) purpose = field === 'startFramePrompt' ? '衔接上一镜结束时的构图、机位和光线' : '保持本镜首帧的机位、服装和光线'
+    else if (owner.kind === 'character') {
+      const subject = project.subjects!.find(item => castImage(shot, item) === id)!
+      const name = shot.subjectLooks?.[subject.id]?.label || subject.name
+      purpose = name + (subject.kind === 'animal' ? '的体型、毛色与外观参考' : '的外观与本镜造型参考')
+    } else if (owner.kind === 'scene') purpose = owner.name + '的空间布局与光线参考'
+    else if (owner.kind === 'prop') purpose = owner.name + '的道具形状、材质与配色参考'
+    else if (owner.kind === 'board' || owner.kind === 'keyframe') purpose = owner.name + '的构图、站位与动作顺序参考'
+    else if (bundle.labels[i]?.includes('user product photo')) purpose = '产品外形、包装、标识与颜色参考'
+    else purpose = '补充画面细节与风格参考'
+    return { id, number: i + 1, kind: 'image' as const, purpose }
+  })
+  const previous = shot.imagePromptInputs?.[field]
+  let text = shot[field] ?? (field === 'boardPrompt' ? defaultBoardPrompt(shot, project)
+    : field === 'imagePrompt' ? defaultShotImagePrompt(shot, project)
+    : defaultShotFramePrompts(shot, project)[field === 'startFramePrompt' ? 'start' : 'end'])
+  // Replace the former generated roster on first open, keeping the rest of a saved draft.
+  if (!previous) text = text.replace(/^参考图对照（严格按这个编号理解；这些图只做身份和空间锁定，不是要照抄的成片）：\n(?:图\d+：[^\n]*(?:\n|$))+/m, '')
+  syncPrompt({ promptReferenceIds: previous }, rows, false, () => text, value => { text = value }, ids, false)
+  return { text, ids }
+}
+
+export function shotImagePromptEdit(shot: Shot, field: ShotImagePromptField, text: string, ids: string[]) {
+  return { [field]: text, imagePromptInputs: { ...shot.imagePromptInputs, [field]: ids } }
 }
 
 function hasStoredPrompt(value: string | undefined): boolean {
@@ -389,11 +419,13 @@ export function fillEmptyGeneratePrompt(
 ): Record<string, string> | null {
   if (kind === 'subject') {
     const subject = target as Subject
+    if (subject.visualDesignPending) return null
     if (hasStoredPrompt(subject.sheetPrompt)) return null
     return { sheetPrompt: defaultSubjectSheetPrompt(subject, project) }
   }
   if (kind === 'prop') {
     const prop = target as StoryProp
+    if (prop.visualDesignPending) return null
     if (hasStoredPrompt(prop.sheetPrompt)) return null
     return { sheetPrompt: defaultPropSheetPrompt(prop, project) }
   }

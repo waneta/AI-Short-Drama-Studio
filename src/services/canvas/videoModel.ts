@@ -90,6 +90,7 @@ export function configureVideoNode(project: Project, node: CanvasNode, model: Vi
     const shot = project.shots.find((s) => s.id === shotId)
     if (shot) {
       const wfCaps = videoNodeCapabilities(node.data, selectedProfile || settings.config.video)
+      if (node.data.videoGenerationMode && !wfCaps.modes.includes(node.data.videoGenerationMode)) node.data.videoGenerationMode = undefined
       if (autodlWorkflow) Object.assign(node.data, { h3GenMode: autodlWorkflow.mode === 'fl2va' ? 'fl2va' : 'reference', videoGenerationMode: wfCaps.modes[0], firstFrameAssetId: node.data.firstFrameAssetId || shot.firstFrameAssetId || shot.imageAssetId, aspectRatio: wfCaps.ratios.includes(node.data.aspectRatio || project.settings.aspectRatio || '16:9') ? node.data.aspectRatio || project.settings.aspectRatio || '16:9' : wfCaps.ratios[0] })
       Object.assign(shot, {
         duration: videoNodeDuration(shot.duration || min, wfCaps),

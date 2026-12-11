@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { useProjectStore, useToastStore } from '@/stores'
-import { groupGenerateJobId, runExtractGroup, runGenerateGroup } from '@/services/canvas/runner'
+import { runCanvasNode, groupGenerateJobId, runExtractGroup, runGenerateGroup } from '@/services/canvas/runner'
 import { isNodeRunning } from '@/services/canvas/jobs'
 import { isPlayReady } from '@/services/ai'
 import { friendlyAiError, shouldToastAiError } from '@/services/ai/abort'
@@ -13,6 +13,7 @@ const props = defineProps<{
   selected?: boolean
   data: {
     label?: string
+    lookSubjectId?: string
     kind?: string
   }
 }>()
@@ -44,6 +45,25 @@ function nameKey(event: KeyboardEvent) {
   if (event.key === 'Escape') { event.preventDefault(); renaming.value = false }
 }
 
+const fillingLook = ref(false)
+const lookNodes = computed(() => project.current?.canvas?.nodes.filter(n => n.parentGroupId === props.id && n.data.lookRole) ?? [])
+const anchorsReady = computed(() => ['portrait', 'body'].every(role => lookNodes.value.some(n => n.data.lookRole === role && n.data.outputAssetId)))
+const missingSheets = computed(() => lookNodes.value.filter(n => (n.data.lookRole === 'expression' || n.data.lookRole === 'turnaround') && !n.data.outputAssetId))
+const lookBusy = computed(() => fillingLook.value || lookNodes.value.some(n => isNodeRunning(n.id)))
+async function fillLook() {
+  if (lookBusy.value || !anchorsReady.value) return
+  const ownerId = project.current?.id
+  fillingLook.value = true
+  try {
+    for (const node of [...missingSheets.value]) {
+      if (project.current?.id !== ownerId) break
+      if (missingSheets.value.some(n => n.id === node.id) && !isNodeRunning(node.id)) await runCanvasNode(node.id)
+    }
+  } catch (error) {
+    if (shouldToastAiError(error)) toast.error(friendlyAiError(error))
+  } finally { fillingLook.value = false }
+}
+
 const extractable = computed(() => {
   if (props.data.kind === 'subject' || props.data.kind === 'scene' || props.data.kind === 'shot') return true
   return props.data.kind === 'video' && !project.current?.canvas?.nodes.some((n) => n.id === 'group-shots')
@@ -65,6 +85,7 @@ const playReady = computed(
 )
 const hasItems = computed(() => {
   if (props.data.kind === 'subject') return Boolean(project.current?.subjects?.length)
+  if (props.data.kind === 'prop') return Boolean(project.current?.props?.length)
   if (props.data.kind === 'scene') return Boolean(project.current?.scenes?.length)
   return Boolean(project.current?.shots.length)
 })
@@ -159,6 +180,11 @@ async function generateAll(ev: Event) {
         <input v-if="renaming" ref="titleInput" v-model="draft" class="group-name-input nodrag nopan nokey" aria-label="组合名称" @pointerdown.stop @mousedown.stop @click.stop @dblclick.stop @keydown.stop="nameKey" @blur="saveName" />
         <template v-else>{{ title }}</template>
       </span>
+      <div v-if="data.lookSubjectId" class="gframe-actions nodrag nopan">
+        <button type="button" class="gframe-btn gen" :disabled="lookBusy || !anchorsReady || !missingSheets.length" @pointerdown.stop @mousedown.stop @click.stop="fillLook">
+          {{ lookBusy ? '生成中' : !anchorsReady ? '先选定头像和全身图' : missingSheets.length ? '生成缺少的表情图和转身图' : lookNodes.length === 4 ? '造型图已齐备' : '组内图片已就绪' }}
+        </button>
+      </div>
       <div v-if="extractable || generatable" class="gframe-actions nodrag nopan">
         <button
           v-if="extractable"

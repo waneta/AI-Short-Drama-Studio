@@ -3,7 +3,7 @@ import https from 'node:https'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Plugin } from 'vite'
-import { isAlibabaResultUrl, isTokenPlanApiUrl, TOKEN_PLAN_ORIGIN, ARK_IMAGE_ORIGIN, isArkChatApiUrl, isArkImageApiUrl, OPENAI_IMAGE_ORIGIN, isOpenAIImageApiUrl } from '../src/services/ai/tokenPlanWebProxy'
+import { isDashscopeUploadHost, isAlibabaResultUrl, isTokenPlanApiUrl, TOKEN_PLAN_ORIGIN, ARK_IMAGE_ORIGIN, isArkChatApiUrl, isArkImageApiUrl, OPENAI_IMAGE_ORIGIN, isOpenAIImageApiUrl } from '../src/services/ai/tokenPlanWebProxy'
 
 /** Test-only overrides are passed in code; browser requests cannot change the upstream. */
 export function tokenPlanWebProxy(options: { apiOrigin?: string; mediaOrigin?: string; arkOrigin?: string; openaiOrigin?: string } = {}): Plugin {
@@ -48,14 +48,14 @@ export function tokenPlanWebProxy(options: { apiOrigin?: string; mediaOrigin?: s
       } else if (raw.startsWith('/token-plan-api/')) {
         target = new URL(raw.slice('/token-plan-api'.length), TOKEN_PLAN_ORIGIN)
         if (!isTokenPlanApiUrl(target)) return fail(403, '仅支持已配置的 Token Plan 模型接口')
-        const poll = target.pathname.startsWith('/api/v1/tasks/')
+        const poll = target.pathname.startsWith('/api/v1/tasks/') || target.pathname === '/api/v1/uploads'
         if (req.method !== (poll ? 'GET' : 'POST')) return fail(405, '不支持此请求方法')
       } else {
         media = true
         const query = new URL(raw, 'http://localhost').searchParams
         target = new URL(query.get('url') || '')
         if (!isAlibabaResultUrl(target)) return fail(403, '仅允许阿里云 OSS 媒体下载地址')
-        if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, '媒体只支持读取')
+        if (req.method !== 'GET' && req.method !== 'HEAD' && !(req.method === 'POST' && isDashscopeUploadHost(target))) return fail(405, '媒体只支持读取')
       }
     } catch { return fail(400, '无效的转发地址') }
 
@@ -63,7 +63,9 @@ export function tokenPlanWebProxy(options: { apiOrigin?: string; mediaOrigin?: s
     const override = media ? options.mediaOrigin : openai ? options.openaiOrigin : ark ? options.arkOrigin : options.apiOrigin
     if (override) target = new URL(target.pathname + target.search, override)
     const headers: Record<string, string> = { Accept: media ? '*/*' : 'application/json' }
+    if (media && req.method === 'POST') headers['Content-Type'] = String(req.headers['content-type'] || '')
     if (!media) {
+      if (!ark && !openai && req.headers['x-dashscope-ossresourceresolve'] === 'enable') headers['X-DashScope-OssResourceResolve'] = 'enable'
       if (req.headers.authorization) headers.Authorization = req.headers.authorization
       if (req.headers['content-type']) headers['Content-Type'] = String(req.headers['content-type'])
       if (!ark && !openai && req.headers['x-dashscope-async']) headers['X-DashScope-Async'] = String(req.headers['x-dashscope-async'])

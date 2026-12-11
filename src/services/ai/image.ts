@@ -1,3 +1,4 @@
+import { workerStep } from '@/services/executor/workerRuntime'
 import { ensureOpaqueWhiteBackground } from './imageBackground'
 import { ensureAssetSheetWhiteBackground } from '@/utils/assetSheetBackground'
 import { isSeedream5ImageModel, seedream5OutputSize } from './seedream5ImageSize'
@@ -737,7 +738,7 @@ async function generateMockWithReferences(
   )
 }
 
-export async function generateImage(input: ImageGenInput, onProgress?: (msg: string) => void): Promise<ImageGenOutput> {
+async function generateImageLocal(input: ImageGenInput, onProgress?: (msg: string) => void): Promise<ImageGenOutput> {
   const startedAt = performance.now()
   const cfg: ReturnType<typeof getImageConfig> = JSON.parse(JSON.stringify(imageConfig(input)))
   const graph = (() => { try { return JSON.parse(cfg.adapter?.workflowTemplate || '{}') } catch { return {} } })()
@@ -788,3 +789,5 @@ export async function generateImage(input: ImageGenInput, onProgress?: (msg: str
       elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)) } }
   } finally { resolvedImageConfigs.delete(request) }
 }
+
+export const generateImage = (...args: Parameters<typeof generateImageLocal>): ReturnType<typeof generateImageLocal> => workerStep('image',args[0],(_id,_submitted,signal) => generateImageLocal({...args[0],signal},args[1]),{paid:true,journal:true,signal:args[0].signal})

@@ -14,3 +14,16 @@ export interface ImportPlan {
   projects: Record<string, string>; assets: Record<string, string>; scripts: Record<string, string>
 }
 export interface AssetUpload { id: string; meta: Asset; bytes: number; thumbBytes?: number }
+
+export interface WorkspaceProjectFolder {
+  name: string
+  path: string
+  empty: boolean
+  projectId?: string
+  projectName?: string
+  unavailableReason?: string
+}
+export interface WorkspaceProjectFolders {
+  root: string
+  folders: WorkspaceProjectFolder[]
+}

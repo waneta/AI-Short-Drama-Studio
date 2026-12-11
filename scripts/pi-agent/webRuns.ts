@@ -1,3 +1,4 @@
+import { holdServerTask } from '../maintenance'
 import { randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import type { PiEvent, PiRunInput } from '../../src/services/assistant/piProtocol'
@@ -13,6 +14,7 @@ interface Run {
 export class WebAgentRuns {
   readonly instanceId = randomUUID()
   private runs = new Map<string, Run>()
+  private expired = new Set<string>()
   constructor(private runtime: PiAgentRuntime) {}
   private key(input: PiRunInput) { return JSON.stringify([input.clientId, input.projectId, input.requestId]) }
   start(input: PiRunInput): Run {
@@ -20,9 +22,14 @@ export class WebAgentRuns {
     if (!input.requestId || !/^[\w:.-]{1,200}$/.test(input.requestId)) throw Error('缺少有效任务请求标识')
     const key = this.key(input), existing = this.runs.get(key)
     if (existing) return existing
+    if (this.expired.has(key)) throw Error('原任务的重连记录已过期；已保存结果保留，请确认后手动重试。')
     // Keep completed results for reconnects, with bounded local memory. Never evict live tasks.
-    for (const [id, run] of this.runs) if (run.finished && Date.now() - run.updatedAt > 24 * 3600_000) this.runs.delete(id)
-    if (this.runs.size >= 200) throw Error('本机任务记录已满，请完成现有任务后重启服务')
+    for (const [id, run] of this.runs) if (run.finished && Date.now() - run.updatedAt > 24 * 3600_000) { this.expired.add(id); this.runs.delete(id) }
+    if (this.runs.size >= 200) {
+      const oldest = [...this.runs].find(([,run]) => run.finished)
+      if (!oldest) throw Error('本机任务繁忙，请稍后重试')
+      this.expired.add(oldest[0]); this.runs.delete(oldest[0])
+    }
     const run: Run = { key, events: [], pending: new Set(), subscribers: new Set(), finished: false, updatedAt: Date.now(), bytes: 0 }
     this.runs.set(key, run)
     const emit = (value: PiEvent) => {
@@ -32,10 +39,11 @@ export class WebAgentRuns {
       if (event.type === 'tool_cancel') run.pending.delete(event.callId)
       for (const res of run.subscribers) if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + '\n')
     }
+    const release = holdServerTask()
     void this.runtime.run(input, emit).catch(error => emit({ type:'error', message:error instanceof Error ? error.message : String(error) })).finally(() => {
       run.finished = true; run.updatedAt = Date.now()
       for (const res of run.subscribers) if (!res.writableEnded) res.end()
-      run.subscribers.clear()
+      run.subscribers.clear(); release()
     })
     return run
   }

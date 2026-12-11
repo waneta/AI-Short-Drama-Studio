@@ -17,11 +17,12 @@ function metadataOf(source: string, name: string): Metadata {
 export class ToolManager {
   directory: string
   private settingsFile: string
-  constructor(readonly root: string, readonly bundledTools: string) {
-    this.directory = privateDirectory(path.join(root, 'tools'))
-    this.settingsFile = path.join(root, 'tools.json')
+  constructor(readonly root: string, readonly bundledTools: string, readonly pinned?: { directory: string; settingsFile: string }) {
+    this.directory = pinned?.directory || privateDirectory(path.join(root, 'tools'))
+    this.settingsFile = pinned?.settingsFile || path.join(root, 'tools.json')
   }
   async initialize() {
+    if (this.pinned) return
     await writeFile(path.join(this.directory, 'package.json'), '{"type":"module"}\n', { mode: 0o600 })
     const names = await readdir(this.bundledTools).catch(() => [])
     for (const name of names.filter(name => /^[a-z][a-zA-Z0-9]*\.tool\.js$/.test(name))) {
@@ -41,6 +42,7 @@ export class ToolManager {
     return result
   }
   async configure(name: string, update: { enabled?: boolean; config?: Record<string, unknown> }) {
+    if (this.pinned) throw Error('后台任务的工具版本已固定，请在主页面修改后提交新任务')
     if (!namePattern.test(name) || !update || (update.enabled !== undefined && typeof update.enabled !== 'boolean') ||
       (update.config !== undefined && (!update.config || Array.isArray(update.config) || typeof update.config !== 'object'))) throw Error('工具配置无效')
     const item = (await this.list()).find(item => item.name === name)
@@ -54,6 +56,7 @@ export class ToolManager {
     atomicJson(this.settingsFile, settings)
   }
   async install(fileName: string, source: string) {
+    if (this.pinned) throw Error('后台任务的工具版本已固定，请在主页面安装后提交新任务')
     if (!/^[a-z][a-zA-Z0-9]*\.tool\.js$/.test(fileName) || typeof source !== 'string' || Buffer.byteLength(source) > 2 * 1024 * 1024) throw Error('请选择不超过 2 MB 的 .tool.js 插件')
     const metadata = metadataOf(source, fileName.slice(0, -8))
     const temp = path.join(this.directory, '.' + randomUUID() + '.mjs')

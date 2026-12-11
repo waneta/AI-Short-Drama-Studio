@@ -1,3 +1,4 @@
+import { workerStep } from '@/services/executor/workerRuntime'
 /**
  * 口播 TTS：按分镜字幕生成人声
  *
@@ -344,7 +345,7 @@ function mockSpeechWav(text: string): Blob {
   return new Blob([buf], { type: 'audio/wav' })
 }
 
-export async function generateSpeech(input: TTSInput): Promise<TTSOutput> {
+async function generateSpeechLocal(input: TTSInput): Promise<TTSOutput> {
   const text = normalizeForSpeech(clipText(spokenTextOnly(input.text || '')))
   if (!text) throw new Error('没有口播文案，无法配音')
 
@@ -424,3 +425,5 @@ export async function generateSpeech(input: TTSInput): Promise<TTSOutput> {
 export function voicesForModel(model: string) {
   return ttsVoicesForModel(model).filter(v => compatibleVoice(model, v.id) === v.id)
 }
+
+export const generateSpeech = (...args: Parameters<typeof generateSpeechLocal>): ReturnType<typeof generateSpeechLocal> => workerStep('speech',args[0],(_id,_submitted,signal) => generateSpeechLocal({...args[0],signal}),{paid:true,journal:true,signal:args[0].signal})

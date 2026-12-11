@@ -52,7 +52,7 @@ try {
   pass('初次使用保持原有ChatGPT接入及网络代理')
   const imported = await (await get('/cli-provider')).json(); assert.equal(imported.baseUrl, cfg.baseUrl); assert.equal(imported.envKey, 'OPENAI_API_KEY'); assert(imported.hasEnvironmentKey); assert(!JSON.stringify(imported).includes('secret'))
   pass('从CLI只读导入有效接口模型与环境变量名，不返回其他配置')
-  for (const patch of [{ baseUrl: 'file:///tmp/x' }, { baseUrl: 'http://user:pass@host/v1' }, { proxy: 'http://host/path' }, { model: '' }, { envKey: 'X\nY' }]) assert.equal((await post('/config', { ...cfg, ...patch })).status, 400)
+  for (const patch of [{ baseUrl: 'file:///tmp/x' }, { baseUrl: 'http://user:test-pass@host/v1' }, { proxy: 'http://host/path' }, { model: '' }, { envKey: 'X\nY' }]) assert.equal((await post('/config', { ...cfg, ...patch })).status, 400)
   pass('无效地址协议和凭证模型字段被拒绝')
   const response = await post('/config', cfg); assert.equal(response.status, 200); const saved = await response.json(); assert(saved.hasApiKey); assert(!JSON.stringify(saved).includes(cfg.apiKey))
   assert.equal((await fs.stat(process.env.JULIU_CODEX_CONFIG_FILE)).mode & 0o777, 0o600)

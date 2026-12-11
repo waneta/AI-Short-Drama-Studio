@@ -142,7 +142,7 @@ export function nextFreeformPosition(
       pos = { x: 120, y: 120 }
     }
   }
-  const taken = nodes.filter(n => ['imageGen', 'videoGen', 'audioGen'].includes(n.type))
+  const taken = nodes.filter(n => ['imageGen', 'videoGen', 'audioGen', 'directorStage', 'trumanMap'].includes(n.type))
   let guard = 0
   while (
     guard < 24 &&
@@ -518,6 +518,13 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
       data: {
         shotId: shot.id,
         label: `${i + 1}. ${shot.title}`,
+        videoGenerationMode: prevVid?.data.videoGenerationMode,
+        firstFrameAssetId: prevVid?.data.firstFrameAssetId,
+        lastFrameAssetId: prevVid?.data.lastFrameAssetId,
+        referencePurposes: prevVid?.data.referencePurposes,
+        referenceAudioAssetIds: prevVid?.data.referenceAudioAssetIds,
+        referenceAudioAssetId: prevVid?.data.referenceAudioAssetId,
+        videoReferenceOrder: prevVid?.data.videoReferenceOrder,
         generationSeed: prevVid?.data.generationSeed,
         videoModel: prevVid?.data.videoModel ?? defaultVideoModelPref(),
         videoProfileId: prevVid?.data.videoProfileId ?? shot.videoProfileId,
@@ -653,7 +660,7 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
   }
 
   // 固定流程是模板层；用户追加的自由生图/视频节点属于创作层，重整布局时不能覆盖。
-  const freeNodes = prevList.filter((node) => node.type === 'imageGen' || node.type === 'videoGen' || node.type === 'audioGen')
+  const freeNodes = prevList.filter((node) => node.type === 'imageGen' || node.type === 'videoGen' || node.type === 'audioGen' || node.type === 'directorStage' || node.type === 'trumanMap')
   const freeIds = new Set(freeNodes.map((node) => node.id))
   for (const node of freeNodes) {
     if (!nodes.some((item) => item.id === node.id)) {
@@ -676,6 +683,11 @@ export function rebuildCanvasGraph(project: Project, preservePositions = true): 
 
   for (const frame of customFrames) groups.push({ id: frame.id, label: frame.data.label || '组合', nodeIds: nodes.filter(n => n.parentGroupId === frame.id).map(n => n.id) })
 
+  // Rebuilding the graph on reload must retain the reason an existing task was interrupted.
+  for (const node of nodes) {
+    const previous = prevAny.get(node.id)
+    if (node.status === 'failed' && previous?.error) node.error = previous.error
+  }
   const viewport = project.canvas?.viewport ?? emptyCanvas().viewport
   return { nodes, edges, groups, viewport }
 }

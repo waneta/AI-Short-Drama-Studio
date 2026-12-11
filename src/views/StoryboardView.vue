@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import ShotLookSelect from '@/components/canvas/ShotLookSelect.vue'
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProjectStore, useToastStore, useAssetsStore } from '@/stores'
+import { shouldDelegate,remoteWorkflow } from '@/services/executor/client'
 import { generateStoryboard, storyboardToShots } from '@/services/ai'
 import { blobToChatImageUrl } from '@/services/ai/client'
 import { lookFromScript } from '@/utils/visualStyle'
@@ -111,7 +113,7 @@ async function generate() {
       toast.info(`已附带 ${productImages.length} 张产品图给多模态模型`, 2000)
     }
     const look = lookFromScript(project.current.script)
-    const runResult = await generateStoryboard(
+    const runResult = await (shouldDelegate()?((...args:any[])=>remoteWorkflow<any>('legacy.generateStoryboard',args)):generateStoryboard)(
       {
         topic: project.current.script.topic,
         content: project.current.script.content,
@@ -125,6 +127,7 @@ async function generate() {
       (msg) => toast.info(msg, 2000)
     )
     const newShots = storyboardToShots(runResult.result)
+    if(!shouldDelegate()){
     project.setShots(newShots)
     project.setSubjects(runResult.result.subjects ?? [])
     project.setScenes(runResult.result.scenes ?? [])
@@ -140,6 +143,7 @@ async function generate() {
         ...(r.colorPalette ? { colorPalette: r.colorPalette } : {}),
         ...(r.lightingNote ? { lightingNote: r.lightingNote } : {})
       })
+    }
     }
     toast.success(
       `已生成 ${newShots.length} 个分镜 · ${runResult.result.subjects?.length ?? 0} 个主体 · ${runResult.result.scenes?.length ?? 0} 个场景`
@@ -443,6 +447,7 @@ function movementLabel(m: Shot['cameraMovement']): string {
           </div>
         </div>
 
+        <ShotLookSelect :shot="s" />
         <div class="shot-body">
           <label class="shot-field">
             <span>画面描述（中文详细）</span>

@@ -47,7 +47,7 @@ const cfg = { mode: 'custom', baseUrl: 'http://192.168.18.216:8310/v1', apiKey: 
 
 const checks = [], pass = name => { checks.push({ name, passed: true }); console.log(name) }
 try {
-  const response = await post('/config', { mode:'existing',baseUrl:'',model:'',proxy:'',apiKey:'old-manual-key-must-not-be-used',keySource:'stored',envKey:'OPENAI_API_KEY' })
+  const response = await post('/config', { mode:'existing',baseUrl:'',model:'',proxy:'',apiKey:'test-old-manual-key-must-not-be-used',keySource:'stored',envKey:'OPENAI_API_KEY' })
   assert.equal(response.status,200); pass('已有配置模式无需重新填写地址模型和Key')
   const status = await(await get('/status')).json();assert(status.authenticated);assert.equal(status.authType,'existing');assert.equal(status.native.provider,'cliproxyapi');assert.equal(status.native.model,'fixture-proxy');assert(!JSON.stringify(status).includes('never-return'));assert(!JSON.stringify(status).includes('fixture-environment-secret'))
   pass('原生预设只展示安全摘要，复用现有环境凭证且不泄露静态授权头')

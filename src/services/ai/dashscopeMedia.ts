@@ -1,4 +1,6 @@
 /** Native DashScope media protocols used by the Ubuntu cloud tutorial. */
+import { probeMedia } from '@/services/ffmpeg/probe'
+import { isDashscopeUploadHost } from './tokenPlanWebProxy'
 import { isWan3VideoModel, normalizeWan3VideoResolution, wan3VideoRatio } from './wan3VideoSettings'
 import { wan27ImageSizeIssue } from './wan27ImageSize'
 import { providerHttp } from './adapters'
@@ -23,11 +25,11 @@ function apiRoot(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '').replace(/\/compatible-mode\/v1$/i, '/api/v1').replace(/\/api\/v1$/i, '') + '/api/v1'
 }
 
-async function jsonRequest(ep: Endpoint, path: string, body?: unknown, signal?: AbortSignal, asyncTask = false) {
+async function jsonRequest(ep: Endpoint, path: string, body?: unknown, signal?: AbortSignal, asyncTask = false, resolveOss = false) {
   if (!ep.apiKey.trim()) throw new Error('[百炼] 当前接入没有 API Key，请在对应的生图或视频设置中填写')
   const res = await providerHttp(apiRoot(ep.baseUrl) + path, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { Authorization: `Bearer ${ep.apiKey.trim()}`, 'Content-Type': 'application/json', ...(asyncTask ? { 'X-DashScope-Async': 'enable' } : {}) },
+    headers: { Authorization: `Bearer ${ep.apiKey.trim()}`, 'Content-Type': 'application/json', ...(asyncTask ? { 'X-DashScope-Async': 'enable' } : {}), ...(resolveOss ? { 'X-DashScope-OssResourceResolve':'enable' } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal, timeoutMs: 180_000
   })
   let data: any
@@ -90,8 +92,40 @@ export async function dashscopeImage(ep: Endpoint & { model: string }, input: {
   return { ...await download(String(url || ''), 'image', input.signal), prompt: input.prompt }
 }
 
+async function uploadWanVoices(ep: Endpoint & { workflowId:string }, clips: Blob[], signal?:AbortSignal) {
+  if (clips.length > 5) throw Error('Wan 全能参考最多支持 5 段音频。')
+  let duration = 0
+  const extensions: string[] = []
+  for (const [i, blob] of clips.entries()) {
+    const header = await blob.slice(0,12).text()
+    const ext = header.startsWith('RIFF') && header.endsWith('WAVE') ? 'wav' : /mp3|mpeg/.test(blob.type) || header.startsWith('ID3') ? 'mp3' : ''
+    if (!ext || blob.size > 15*1024*1024) throw Error(`音频 ${i+1} 需要 WAV 或 MP3，大小不超过 15 MB。`)
+    const seconds = (await probeMedia(blob)).duration
+    if (!seconds || seconds < 1 || seconds > 15) throw Error(`音频 ${i+1} 的时长需要在 1–15 秒之间。`)
+    duration += seconds
+    extensions.push(ext)
+  }
+  if (duration > 15) throw Error('Wan 参考音频总时长超过 15 秒，请移除或缩短音频。')
+  const {data} = await jsonRequest(ep, '/uploads?action=getPolicy&model=' + encodeURIComponent(ep.workflowId), undefined, signal)
+  if (!data?.upload_host || !isDashscopeUploadHost(new URL(data.upload_host)) || !data.upload_dir || !data.signature || !data.policy || !data.oss_access_key_id) throw Error('百炼未返回有效的临时上传凭证。')
+  const media = []
+  for (const [i, blob] of clips.entries()) {
+    const filename = crypto.randomUUID() + '.' + extensions[i]
+    const key = data.upload_dir + '/' + filename
+    const form = new FormData()
+    for (const [field, value] of Object.entries({OSSAccessKeyId:data.oss_access_key_id, Signature:data.signature, policy:data.policy, key,
+      'x-oss-object-acl':data.x_oss_object_acl, 'x-oss-forbid-overwrite':data.x_oss_forbid_overwrite, success_action_status:'200'})) form.append(field,String(value))
+    form.append('file',blob,filename)
+    const response = await providerHttp(data.upload_host,{method:'POST',body:form,signal})
+    if (!response.ok) throw Error(`参考音频 ${i+1} 上传百炼临时存储失败（HTTP ${response.status}）。`)
+    media.push({type:'reference_audio',url:'oss://' + key})
+  }
+  return media
+}
+
 export async function dashscopeVideo(ep: Endpoint & { workflowId: string }, input: {
   prompt: string; imageBlob?: Blob; lastFrameBlob?: Blob; referenceImages?: Blob[]; aspectRatio?: string; duration: number; signal?: AbortSignal;
+  referenceAudioBlobs?: Blob[]; referenceAudioBlob?: Blob;
   videoResolution?: import('@/types').VideoResolution; videoAspectAuto?: boolean;
   videoGenerationMode?: import('@/types').VideoGenerationMode; h3GenMode?: 'reference' | 'fl2va';
   resumeTaskId?: string; onTaskSubmitted?: (id: string) => void | Promise<void>
@@ -114,6 +148,8 @@ export async function dashscopeVideo(ep: Endpoint & { workflowId: string }, inpu
     } else if (input.lastFrameBlob) {
       throw new Error('[百炼] 尾帧图片需要选择首尾帧模式，不能作为普通参考图提交')
     }
+    const voices = input.referenceAudioBlobs ?? (input.referenceAudioBlob ? [input.referenceAudioBlob] : [])
+    if (voices.length && (!wan3 || firstLast || input.videoGenerationMode !== 'omni')) throw Error('Wan 参考音频需要全能参考模式。')
     const i2v = model.includes('i2v')
     const r2v = model.endsWith('-r2v')
     if (i2v && !input.imageBlob) throw new Error('[百炼] 图生视频需要一张分镜首帧')
@@ -130,14 +166,15 @@ export async function dashscopeVideo(ep: Endpoint & { workflowId: string }, inpu
       const media = firstLast ? [input.imageBlob!, input.lastFrameBlob!] : wan3 ? refs : r2v ? refs : i2v ? [input.imageBlob!] : []
       if (media.length) requestInput.media = await Promise.all(media.map(async (blob, index) => ({
         type: firstLast ? index === 0 ? 'first_frame' : 'last_frame'
-          : r2v || (wan3 && (input.videoGenerationMode === 'reference' || media.length > 1 || !input.imageBlob)) ? 'reference_image' : 'first_frame',
+          : r2v || (wan3 && (input.videoGenerationMode === 'reference' || input.videoGenerationMode === 'omni' || media.length > 1 || !input.imageBlob)) ? 'reference_image' : 'first_frame',
         url: await dataUrl(blob)
       })))
+      if (voices.length) requestInput.media = [...(requestInput.media as Array<{type:string;url:string}> || []), ...await uploadWanVoices(ep, voices, input.signal)]
       Object.assign(parameters, { resolution: wan3 ? normalizeWan3VideoResolution(input.videoResolution).toUpperCase() : '720P' }, i2v ? {} : { ratio: wan3 ? wan3VideoRatio(input.videoAspectAuto ? 'adaptive' : input.aspectRatio ?? (input.videoGenerationMode !== 'reference' && (firstLast || media.length === 1) && input.imageBlob ? 'adaptive' : undefined)) : ratio }, wan3 ? { prompt_extend: false } : {})
     }
     const data = await jsonRequest(ep, '/services/aigc/video-generation/video-synthesis', {
       model, input: requestInput, parameters
-    }, input.signal, true)
+    }, input.signal, true, voices.length > 0)
     id = String(data.output?.task_id || '')
     if (!id) throw new Error('[百炼] 提交响应缺少 task_id')
     await input.onTaskSubmitted?.(id)

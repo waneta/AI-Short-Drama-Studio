@@ -1,3 +1,4 @@
+import { workerStep } from '@/services/executor/workerRuntime'
 /** Qwen3-TTS 声音复刻与非实时合成。复用设置页中的百炼 TTS 地址和 API Key。 */
 import { getTtsConfig } from './runtime'
 import { normalizeForSpeech } from './tts'
@@ -73,7 +74,7 @@ export interface CloneVoiceOutput {
   fallbackReason?: string
 }
 
-export async function cloneVoiceFromSample(
+async function cloneVoiceFromSampleLocal(
   sample: Blob,
   preferredName: string,
   signal?: AbortSignal
@@ -103,7 +104,7 @@ export async function cloneVoiceFromSample(
   }
 }
 
-export async function synthesizeClonedSpeech(
+async function synthesizeClonedSpeechLocal(
   text: string,
   voiceId: string,
   model = VOICE_CLONE_MODEL,
@@ -121,3 +122,7 @@ export async function synthesizeClonedSpeech(
   return downloadAudio(url, signal)
 }
 
+
+export const cloneVoiceFromSample = (...args:Parameters<typeof cloneVoiceFromSampleLocal>):ReturnType<typeof cloneVoiceFromSampleLocal> => workerStep('voice-clone',args,(_id,_submitted,signal)=>{const next=[...args] as Parameters<typeof cloneVoiceFromSampleLocal>;next[2]=signal;return cloneVoiceFromSampleLocal(...next)},{paid:true,journal:true,signal:args[2]})
+
+export const synthesizeClonedSpeech = (...args:Parameters<typeof synthesizeClonedSpeechLocal>):ReturnType<typeof synthesizeClonedSpeechLocal> => workerStep('cloned-speech',args,(_id,_submitted,signal)=>{const next=[...args] as Parameters<typeof synthesizeClonedSpeechLocal>;next[3]=signal;return synthesizeClonedSpeechLocal(...next)},{paid:true,journal:true,signal:args[3]})

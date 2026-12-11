@@ -66,10 +66,11 @@ export function piAgentMiddleware(runtime: PiAgentRuntime) {
     }
   }
 }
-export function piAgentBridge(): Plugin {
+export function piAgentBridge(options:{bundledTools?:string;pinnedTools?:{directory:string;settingsFile:string};extraWorkspace?:(input:any)=>Promise<string|undefined>}={}): Plugin {
   let runtime: PiAgentRuntime
   const setup = (server: any) => {
-    runtime ??= new PiAgentRuntime({ root: process.env.JULIU_AGENT_DATA_DIR || path.resolve('data/juliu-agent-private'), bundledTools: path.resolve('build/tools'), resolveWorkspace:async input=>{
+    runtime ??= new PiAgentRuntime({ root: process.env.JULIU_AGENT_DATA_DIR || path.resolve('data/juliu-agent-private'), bundledTools: options.bundledTools || path.resolve('build/tools'), pinnedTools: options.pinnedTools, resolveWorkspace:async input=>{
+      const extra=await options.extraWorkspace?.(input);if(extra)return extra
       const store=getWebWorkspaceStore(),project=await store.project(input.projectId)
       if(!project||project.id!==input.projectId)throw Error('请先保存或打开有效项目，再启动助手')
       return store.serial.run(async()=>{

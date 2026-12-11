@@ -38,3 +38,7 @@ src/assets/ffmpeg/ffmpeg-core.wasm
 data/workspaces/
 data/juliu-agent-private/
 build/tools/
+
+# Independent task executor (credentials, database, immutable execution releases)
+data/juliu-executor/
+build/executor/
