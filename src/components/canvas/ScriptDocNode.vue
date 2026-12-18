@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import KnowledgeButton from './KnowledgeButton.vue'
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Handle, Position, useVueFlow } from '@vue-flow/core'
 import { useProjectStore, useScriptsStore, useSettingsStore, useToastStore } from '@/stores'
@@ -142,7 +143,6 @@ const llmModel = computed(() => settings.config.llm.model)
 function patchTopic(v: string) {
   if (!project.current?.script) return
   project.setScript({ ...project.current.script, topic: v })
-  project.applyPlayTitle(v)
 }
 
 function patchDraftBrief(v: string) {
@@ -204,7 +204,6 @@ async function submitGenerate(ev: Event) {
     playReady: false,
     createdAt: base?.createdAt ?? Date.now()
   })
-  if (topic) project.applyPlayTitle(topic)
   await project.save()
   await generateThis(ev, 'play')
 }
@@ -281,7 +280,6 @@ async function applyImportedMarkdown(text: string, filename: string) {
   try {
     const script = scriptFromImportedPlay(project.current, text, filename)
     project.setScript(script)
-    project.applyPlayTitle(script.topic)
     if (project.current.pipelineMode !== 'img2video') project.setPlayApproved(false)
     await project.save()
     editing.value = false
@@ -449,6 +447,7 @@ async function generateThis(ev: Event, kind: 'play' | 'extract' | 'continue' = '
           </button>
         </template>
         <template v-else-if="!emptyState">
+          <KnowledgeButton :node-id="props.id" :disabled="generating" />
           <button type="button" class="sdoc-btn" :disabled="generating" @click="openScriptLibrary" @mousedown.stop>
             剧本库
           </button>

@@ -37,6 +37,7 @@ const model=httpServer(async(req,res)=>{
   else if(serialized.includes('【不重复付费】')){kind='unsafe';const count=body.input.filter(i=>i.type==='function_call_output').length;tool=count<2?{tool:'generate_sheet',parameters:{subjectId:'s'}}:false;text='未重复生成，等待用户核对。'}
   else if(serialized.includes('【刷新提炼对话】')){kind=toolOutput?'agent-final':'agent-tool';tool=!toolOutput;text='提炼已完成，保留此前节点。'}
   else{kind='chat';text='刷新后的对话已完成。'}
+  if(kind==='roster'||kind==='design')assert(serialized.includes('后台约束验收'))
   requests.push({kind,body})
   if(kind===mode){held=kind;await new Promise(resolve=>{release=resolve})}
   if(kind==='design'&&failDesign){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message:'fixture art failure'}}));return}
@@ -45,7 +46,7 @@ const model=httpServer(async(req,res)=>{
 })
 let vite,browser,page,service
 const origin='http://127.0.0.1:5242'
-async function start(){vite=await viteServer({mode:'web',envDir:path.resolve('scripts/pack-env'),cacheDir:path.join(temp,'vite-cache'),server:{host:'127.0.0.1',port:5242,strictPort:true,watch:null}});await vite.listen()}
+async function start(){vite=await viteServer({mode:'web',envDir:path.resolve('scripts/pack-env'),cacheDir:path.join(temp,'vite-cache'),optimizeDeps:{entries:['index.html'],include:['@vue-flow/core','@vue-flow/background']},server:{host:'127.0.0.1',port:5242,strictPort:true,watch:null}});await vite.listen()}
 async function wait(fn){const until=Date.now()+90000;while(Date.now()<until){if(fixtureFailure)throw fixtureFailure;if(await page.evaluate(fn))return;await new Promise(r=>setTimeout(r,75))}throw Error('State timeout: '+String(fn)+' '+JSON.stringify(await page.evaluate(async()=>{const {backgroundTasks,taskConnectionError}=await import('/src/services/executor/client.ts');const {runningNodeIds}=await import('/src/services/canvas/jobs.ts');return {tasks:backgroundTasks.value.map(t=>({id:t.id,status:t.status,error:t.error})),running:runningNodeIds.value,connection:taskConnectionError.value}})))}
 async function waitHeld(kind){for(let i=0;i<1800;i++){if(fixtureFailure)throw fixtureFailure;if(held===kind)return;await new Promise(r=>setTimeout(r,50))}throw Error('No held '+kind+': '+JSON.stringify(requests.map(r=>r.kind)))}
 async function setup(){
@@ -53,9 +54,9 @@ async function setup(){
  await page.goto(origin);await page.waitForFunction(()=>!!document.querySelector('#app')?.__vue_app__)
  return page.evaluate(async({draft,endpoint})=>{
   localStorage.setItem('aicut:guide:canvas','done')
-  const {useProjectStore,useSettingsStore}=await import('/src/stores/index.ts');const p=useProjectStore(),s=useSettingsStore();await s.ensureHydrated();await p.ensureLoaded();await p.createNamed('刷新恢复隔离验收')
-  s.update({assistantEngine:'api',aiMode:'real'});s.patchLlm({baseUrl:endpoint,apiKey:'fixture-only',model:'gpt-6.2-sol'});await s.flush()
-  p.setAgentState({...p.current.agentState,autonomy:'autopilot'})
+  const {useProjectStore,useSettingsStore}=await import('/src/stores/index.ts');const p=useProjectStore(),s=useSettingsStore();await s.ensureHydrated();await p.ensureLoaded()
+  s.update({assistantEngine:'api',aiMode:'real'});s.patchLlm({baseUrl:endpoint,apiKey:'fixture-only',model:'gpt-6.2-sol'});await s.flush();await p.createNamed('刷新恢复隔离验收')
+  p.setAgentState({...p.current.agentState,autonomy:'autopilot',sharedConstraints:'后台约束验收：服装朴素、保留对白。'})
   p.current.script={...p.current.script,content:draft,topic:'归途',style:'photorealistic',playReady:true}
   p.current.scenes=[{id:'keep-scene',name:'旧场景',description:'已有场景不得覆盖'}]
   p.addCanvasNode({id:'script',type:'script',position:{x:0,y:0},status:'idle',data:{label:'完整剧本'}})
@@ -81,8 +82,8 @@ try{
  // Edit another field while the worker retains its original project snapshot.
  await page.evaluate(async()=>{const p=(await import('/src/stores/index.ts')).useProjectStore();p.current.name='用户刷新后修改的项目名';p.updateSubject(p.current.subjects[0].id,{sheetPrompt:'用户手工提示词，请保留',description:'用户等待时修改外貌'});await p.save()})
  await vite.close();vite=undefined;mode='none';release()
- for(let i=0;i<500;i++){const p=await service.store.project(id);if(p.subjects?.[0]?.visualDesign)break;await new Promise(r=>setTimeout(r,50))}
- const disk=await service.store.project(id);assert(disk.subjects[0].visualDesign);assert.equal(disk.name,'用户刷新后修改的项目名');assert.equal(disk.subjects[0].sheetPrompt,'用户手工提示词，请保留');assert.equal(disk.subjects[0].description,'用户等待时修改外貌');assert(disk.props[0].sheetPrompt.includes('扣袢'));assert(!disk.props[0].visualDesignPending);assert.deepEqual(requests.map(r=>r.kind),['roster','design'])
+ for(let i=0;i<500;i++){const p=await service.store.project(id);if(p.subjects?.[0]?.visualDesign&&p.agentState?.workflows?.[0]?.status==='success')break;await new Promise(r=>setTimeout(r,50))}
+ const disk=await service.store.project(id);assert(disk.subjects[0].visualDesign);assert.equal(disk.agentState.workflows[0].status,'success');assert.equal(disk.agentState.messages.filter(m=>m.workflow).length,2);assert.match(disk.agentState.messages.at(-1).content,/已保存 1 个角色/);assert.equal(disk.name,'用户刷新后修改的项目名');assert.equal(disk.subjects[0].sheetPrompt,'用户手工提示词，请保留');assert.equal(disk.subjects[0].description,'用户等待时修改外貌');assert(disk.props[0].sheetPrompt.includes('扣袢'));assert(!disk.props[0].visualDesignPending);assert.deepEqual(requests.map(r=>r.kind),['roster','design'])
  await start();await page.goto(origin);await page.waitForFunction(()=>!!document.querySelector('#app')?.__vue_app__);await finished()
  console.log('PASS 提炼角色在刷新和 Web 重启后完成，两个阶段各请求一次，保留并发项目名、外貌与手工提示词')
  // Fresh completed project: zero calls for identical repeat, one design for one changed asset.

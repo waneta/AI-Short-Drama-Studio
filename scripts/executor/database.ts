@@ -50,7 +50,17 @@ export class TaskDatabase {
  step(id:string,key:string) {return this.db.prepare('SELECT state,data FROM steps WHERE task_id=? AND key=?').get(id,key)}
  saveStep(id:string,key:string,state:string,data:any) {this.db.prepare('INSERT INTO steps VALUES(?,?,?,?) ON CONFLICT(task_id,key) DO UPDATE SET state=excluded.state,data=excluded.data').run(id,key,state,this.seal(data))}
  active() {return this.db.prepare("SELECT id FROM tasks WHERE status IN ('queued','starting','running','waiting','cancelling') ORDER BY created").all().map(r=>this.task(String(r.id)))}
- recoverLostWorkers() {for(const task of this.active())if(task.status!=='queued'){const unsafe=this.db.prepare("SELECT state FROM steps WHERE task_id=? AND state='uncertain' LIMIT 1").get(task.id);this.finish(task.id,unsafe?'uncertain':'interrupted',undefined,'执行器曾退出，已保存结果和阶段保留；请核对后继续原任务，不会自动重发生成请求')}}
- resume(id:string) {const task=this.task(id);if(!['interrupted','failed','uncertain','cancelled'].includes(task.status))throw Error('当前任务不能恢复');this.db.prepare('UPDATE tasks SET cancel=0 WHERE id=?').run(id);return this.patch(id,{status:'queued',finishedAt:undefined,error:undefined,recovery:undefined})}
+ recoverLostWorkers() {
+  for(const task of this.active()){
+   if(task.operation==='knowledge.analyze'){
+    this.finish(task.id,'interrupted',undefined,'执行器曾退出，已停止自动分析。请核对已保存批次、服务商记录和本轮预算后再继续。')
+    continue
+   }
+   if(task.status==='queued')continue
+   const unsafe=this.db.prepare("SELECT state FROM steps WHERE task_id=? AND state='uncertain' LIMIT 1").get(task.id);this.finish(task.id,unsafe?'uncertain':'interrupted',undefined,'执行器曾退出，已保存结果和阶段保留；请核对后继续原任务，不会自动重发生成请求')}}
+ resume(id:string) {
+  const task=this.task(id)
+  if(task.operation==='knowledge.analyze')throw Error('请在全剧知识库的阅读与分析页核对范围和本轮预算再继续。')
+  if(!['interrupted','failed','uncertain','cancelled'].includes(task.status))throw Error('当前任务不能恢复');this.db.prepare('UPDATE tasks SET cancel=0 WHERE id=?').run(id);return this.patch(id,{status:'queued',finishedAt:undefined,error:undefined,recovery:undefined})}
  close(){this.db.close()}
 }

@@ -23,9 +23,9 @@ Mesa Studio · 方寸 把剧本、角色、场景、分镜、图片、视频、�
 
 ## 直接下载
 
-Mesa Studio 当前请使用源码启动。以下为上游剧流 Studio 的历史发布入口，安装包尚不包含本分支的新品牌和定制功能：
+请通过源码启动 Mesa Studio。以下链接指向上游项目的历史安装包。
 
-### [下载上游剧流 Studio 安装包](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
+### [下载上游项目的安装包](https://github.com/JerrIsTheBesta/AI-Short-Drama-Studio/releases/latest)
 
 在 Release 页面下载 `Studio.Setup.*.exe`，双击安装即可，无需安装 Node.js、npm 或 FFmpeg。
 

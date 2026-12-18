@@ -7,6 +7,7 @@ import { fileURLToPath, URL } from 'node:url'
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { workspaceBridge } from './scripts/workspaces/web'
+import { teamBridge } from './scripts/workspaces/teamWeb'
 import { piAgentBridge } from './scripts/pi-agent/web'
 import { codexBridge } from './scripts/codex-bridge'
 import { tokenPlanWebProxy } from './scripts/token-plan-proxy'
@@ -16,11 +17,11 @@ import { volcTtsWebProxy } from './scripts/volc-tts-web-proxy'
 /** Packaged builds must not inline this machine's .env keys or endpoints. */
 const packEnvDir = path.join(__dirname, 'scripts/pack-env')
 
-function stripMachineEnvOnPack(): Plugin {
+function stripMachineEnvOnPack(team=false): Plugin {
   return {
     name: 'strip-machine-env-on-pack',
     configResolved(config) {
-      if (config.command !== 'build') return
+      if (config.command !== 'build' && !team) return
       for (const key of Object.keys(config.env)) {
         if (key.startsWith('VITE_')) config.env[key] = ''
       }
@@ -31,13 +32,14 @@ function stripMachineEnvOnPack(): Plugin {
 // https://vitejs.dev/config/
 export default defineConfig(async ({ command, mode }) => {
   const web = mode === 'web'
-  const executor = web && process.env.JULIU_EXECUTOR_DISABLED !== '1'
+  const team = web && process.env.MESA_WORKSPACE_MODE === 'team'
+  const executor = web && !team && process.env.JULIU_EXECUTOR_DISABLED !== '1'
   // Explicit local deployment only; never bake machine profiles into packaged builds.
-  const startupVideoProfileFile = command === 'serve' && web ? process.env.JULIU_VIDEO_PROFILE_FILE : ''
+  const startupVideoProfileFile = command === 'serve' && web && !team ? process.env.JULIU_VIDEO_PROFILE_FILE : ''
   const startupVideoProfile = startupVideoProfileFile
     ? JSON.stringify(JSON.parse(readFileSync(path.resolve(startupVideoProfileFile), 'utf8')))
     : ''
-  const startupImageProfileFile = command === 'serve' && web ? process.env.JULIU_IMAGE_PROFILE_FILE : ''
+  const startupImageProfileFile = command === 'serve' && web && !team ? process.env.JULIU_IMAGE_PROFILE_FILE : ''
   const startupImageProfile = startupImageProfileFile
     ? JSON.stringify(JSON.parse(readFileSync(path.resolve(startupImageProfileFile), 'utf8')))
     : ''
@@ -60,7 +62,7 @@ export default defineConfig(async ({ command, mode }) => {
       server.on('proxyReq', (request) => request.removeHeader('origin'))
     }
   })
-  const proxy = web ? {
+  const proxy = web && !team ? {
     '^/comfy-local(?:/|\\?|$)': comfyProxy(comfyTarget.origin, '/comfy-local'),
     ...(comfyImageTarget ? {
       '^/comfy-image(?:/|\\?|$)': comfyProxy(comfyImageTarget.origin, '/comfy-image')
@@ -71,26 +73,27 @@ export default defineConfig(async ({ command, mode }) => {
   } : undefined
   return {
     define: {
+      'import.meta.env.VITE_MESA_TEAM': JSON.stringify(team ? 'true' : 'false'),
       'import.meta.env.VITE_TASK_EXECUTOR': JSON.stringify(executor ? 'true' : 'false'),
-      'import.meta.env.VITE_COMFY_PROXY_TARGET': JSON.stringify(web ? comfyTarget.origin : ''),
-      'import.meta.env.VITE_COMFY_REMOTE_IMAGE_PROXY_TARGET': JSON.stringify(web ? comfyRemoteImageTarget?.origin || '' : ''),
-      'import.meta.env.VITE_COMFY_IMAGE_PROXY_TARGET': JSON.stringify(web ? comfyImageTarget?.origin || '' : ''),
-      'import.meta.env.VITE_AUTODL_WEB_PROXY': JSON.stringify(web ? 'true' : ''),
-      'import.meta.env.VITE_VOLC_TTS_WEB_PROXY': JSON.stringify(web ? 'true' : ''),
-      'import.meta.env.VITE_TOKEN_PLAN_WEB_PROXY': JSON.stringify(web ? 'true' : ''),
+      'import.meta.env.VITE_COMFY_PROXY_TARGET': JSON.stringify(web && !team ? comfyTarget.origin : ''),
+      'import.meta.env.VITE_COMFY_REMOTE_IMAGE_PROXY_TARGET': JSON.stringify(web && !team ? comfyRemoteImageTarget?.origin || '' : ''),
+      'import.meta.env.VITE_COMFY_IMAGE_PROXY_TARGET': JSON.stringify(web && !team ? comfyImageTarget?.origin || '' : ''),
+      'import.meta.env.VITE_AUTODL_WEB_PROXY': JSON.stringify(web && !team ? 'true' : ''),
+      'import.meta.env.VITE_VOLC_TTS_WEB_PROXY': JSON.stringify(web && !team ? 'true' : ''),
+      'import.meta.env.VITE_TOKEN_PLAN_WEB_PROXY': JSON.stringify(web && !team ? 'true' : ''),
       'import.meta.env.VITE_STARTUP_VIDEO_PROFILE': JSON.stringify(startupVideoProfile),
       'import.meta.env.VITE_STARTUP_IMAGE_PROFILE': JSON.stringify(startupImageProfile)
     },
     base: './',
-    envDir: command === 'build' ? packEnvDir : __dirname,
+    envDir: team || command === 'build' ? packEnvDir : __dirname,
     build: {
       sourcemap: false
     },
     plugins: [
-      stripMachineEnvOnPack(),
+      stripMachineEnvOnPack(team),
       // Runtime files can change during configureServer, before plugin-vue buildStart.
       vue({ compiler: vueCompiler }),
-      ...(web ? [maintenanceBridge(), ...(executor ? [executorBridge()] : []), tokenPlanWebProxy(), autodlWebProxy(), volcTtsWebProxy(), codexBridge(), workspaceBridge(), piAgentBridge()] : []),
+      ...(web ? team ? [teamBridge()] : [maintenanceBridge(), ...(executor ? [executorBridge()] : []), tokenPlanWebProxy(), autodlWebProxy(), volcTtsWebProxy(), codexBridge(), workspaceBridge(), piAgentBridge()] : []),
       ...(web ? [] : [(await import('vite-plugin-electron/simple')).default({
         main: {
           entry: 'electron/main.ts',

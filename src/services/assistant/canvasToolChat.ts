@@ -1,6 +1,7 @@
 import type { LLMMessage } from '@/services/ai/client'
 import { getLlmConfig } from '@/services/ai/runtime'
 import { modelContextWindow, publishContextUsage } from '@/services/ai/contextUsage'
+import {storyActions} from '@/services/knowledge/storyTools'
 import { registeredToolNames } from '@/services/canvas/toolRegistry'
 import { useProjectStore } from '@/stores'
 import { getAgentState } from '@/services/canvas/taskStore'
@@ -20,7 +21,7 @@ export class ToolsNotSupported extends Error {}
 export async function runCanvasToolChat(messages: LLMMessage[], discussion: boolean, onEvent: AgentProgress,
   execute: (action: Record<string,unknown>, signal?: AbortSignal) => Promise<string>, guard: () => void, signal?: AbortSignal,
   reasoningEffort?: 'low' | 'medium' | 'high', followSteering?: () => boolean, canAsk = false,
-  transcript?: {history:PiHistoryMessage[];currentMessage:PiHistoryMessage}, recovery?: {requestId:string;serviceInstance:string}) {
+  transcript?: {history:PiHistoryMessage[];currentMessage:PiHistoryMessage}, recovery?: {requestId:string;serviceInstance:string},linked=false) {
   guard()
   if (followSteering?.()) return {content:'收到补充引导，接下来按新消息继续。',model:getLlmConfig().model,tokenUsage:undefined}
   const project = useProjectStore().current
@@ -42,7 +43,7 @@ export async function runCanvasToolChat(messages: LLMMessage[], discussion: bool
     systemPrompt:messages.filter(m=>m.role==='system').map(m=>m.content).join('\n'),prompt,images,
     history:messages.slice(0,-1).flatMap(m=>(m.role==='user'||m.role==='assistant')&&typeof m.content==='string' ? [{role:m.role,content:m.content}] : []),
     ...(transcript ? {history:transcript.history,currentMessage:transcript.currentMessage,historyMode:'conversation-v1' as const} : {}),
-    historyRevision:getAgentState().apiHistoryRevision ?? 0,toolNames:registeredToolNames(),discussion,canAsk,maxTokens:6000}, {
+    historyRevision:getAgentState().apiHistoryRevision ?? 0,toolNames:linked?[...registeredToolNames(),...storyActions]:registeredToolNames(),discussion,canAsk,maxTokens:6000}, {
       signal:signal ? AbortSignal.any([signal,steering.signal]) : steering.signal,onProgress:label=>{if(!handoff())onEvent({kind:'think',label})},
       onUsage:event=>publishContextUsage(signal,{input:event.input,output:event.output,total:event.total,model:event.model}),
       onTool:async(action,toolSignal)=>{guard();if(handoff())throw steering.signal.reason;toolSignal.throwIfAborted();return execute(action,toolSignal)},

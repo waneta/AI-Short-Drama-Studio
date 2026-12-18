@@ -10,7 +10,9 @@ export interface TaskRecord {
   result?:any; events?:TaskEvent[]; sequence?:number; recovery?:'query'|'stage'|'verify'
 }
 export interface TaskInput { requestKey:string; projectId:string; operation:string; args:any[]; settings:any; project:any; clientId:string; label?:string }
+export const analysisProject=(id:string)=>'executor-kb-'+id
 export const OPERATIONS = [
+ 'knowledge.analyze',
  'runner.grabVideoLastFrameNode','runner.rewriteShotPerformance','runner.optimizeShotVideoPrompt',
  'runner.archivePlayToScriptLibrary','runner.runSavePlay','runner.runGeneratePlay','runner.runExtractStoryboard',
  'runner.runGenerateGroup','runner.runExtractGroup','runner.runScriptNode','runner.runStoryboard','runner.runVideoRemake','runner.rerunVideoRemake',

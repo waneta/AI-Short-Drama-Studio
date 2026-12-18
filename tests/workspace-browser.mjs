@@ -109,7 +109,7 @@ try{
    for(const key of Object.keys(localStorage))if(key.startsWith('juliu:disk-import:'))localStorage.removeItem(key)
  })
  await retry.route('**/__juliu-workspace/import/asset?**',route=>route.abort())
- await retry.unroute('**/__juliu-workspace/info');await retry.getByRole('button',{name:'重试',exact:true}).click();await retry.getByText('无法连接本机项目存储，请确认剧流 Web 服务已启动后重试',{exact:true}).waitFor()
+ await retry.unroute('**/__juliu-workspace/info');await retry.getByRole('button',{name:'重试',exact:true}).click();await retry.getByText('无法连接本机项目存储，请确认Mesa Web 服务已启动后重试',{exact:true}).waitFor()
  assert(!await fs.access(path.join(root,'retry-project','project.json')).then(()=>true,()=>false))
  await retry.unroute('**/__juliu-workspace/import/asset?**');await retry.getByRole('button',{name:'重试',exact:true}).click();await mounted(retry)
  assert.equal(await fs.readFile(path.join(root,'retry-project','assets','images','retry-asset.png'),'utf8'),'test')

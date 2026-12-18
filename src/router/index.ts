@@ -9,6 +9,7 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/HomeView.vue'),
     meta: { step: null, label: '项目' }
   },
+  { path: '/knowledge', name: 'knowledge', component: () => import('@/views/KnowledgeView.vue'), meta: { step: null, label: '全剧知识库' } },
   {
     path: '/studio',
     name: 'studio',
@@ -111,7 +112,7 @@ router.beforeEach(async (to) => {
   const llmReady = endpointReady(settings.config.llm)
   const section = String(to.params.section || '')
   // Web users can edit local media and use ComfyUI without a paid LLM endpoint.
-  if (isDesktop() && !llmReady && to.name !== 'settings') {
+  if (isDesktop() && !llmReady && to.name !== 'settings' && to.name !== 'knowledge') {
     return '/settings/llm'
   }
   if (to.name === 'settings' && !section) {
@@ -121,7 +122,7 @@ router.beforeEach(async (to) => {
   await project.ensureLoaded()
   await assets.ensureLoaded()
   project.startAutoSave()
-  if (to.name !== 'home' && to.name !== 'settings' && to.name !== 'generation-stats') {
+  if (to.name !== 'knowledge' && to.name !== 'home' && to.name !== 'settings' && to.name !== 'generation-stats') {
     if (!project.current && project.allProjects.length > 0) {
       await project.load(project.allProjects[0].id)
     }

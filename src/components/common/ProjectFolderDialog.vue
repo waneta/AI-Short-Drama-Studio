@@ -82,7 +82,7 @@ defineExpose({ open })
       <p id="project-folder-description" class="description">新建文件夹开始创作，或选择已有项目继续。</p>
       <div class="workspace-root">
         <HomeIcon name="folder" :size="18" />
-        <div><span>剧流工作区</span><p :title="root">{{ root || (loading ? '正在读取…' : '未能读取工作区') }}</p></div>
+        <div><span>Mesa工作区</span><p :title="root">{{ root || (loading ? '正在读取…' : '未能读取工作区') }}</p></div>
       </div>
       <div class="folder-toolbar">
         <span>项目文件夹</span>

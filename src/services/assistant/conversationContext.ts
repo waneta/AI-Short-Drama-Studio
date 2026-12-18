@@ -3,7 +3,7 @@ import type { PiHistoryMessage } from './piProtocol'
 
 /** The active conversation is the history boundary; a model/endpoint change is not a new chat. */
 export function apiConversationMessages(messages: readonly AgentChatMessage[]) {
-  return messages.filter(m=>m.engine!=='codex' && (m.role==='user'||m.role==='assistant'))
+  return messages.filter(m=>(m.workflow || m.engine!=='codex') && (m.role==='user'||m.role==='assistant'))
 }
 export function apiHistoryMessage(message: AgentChatMessage): PiHistoryMessage {
   return {id:message.id,role:message.role==='assistant'?'assistant':'user',

@@ -1,7 +1,10 @@
+import { imageInput } from '@/services/knowledge/imageEvidence'
 import { mergeProjectChanges } from '@/services/executor/merge'
 import { shouldDelegate, remoteWorkflow } from '@/services/executor/client'
 import { withRecoverableExtraction, savedExtractions } from './extractRecovery'
 import { extractionInput } from '@/services/assistant/runRecovery'
+import { withProductionTask, assertProductionProject } from '@/services/assistant/productionTask'
+import { workflowScope } from '@/services/assistant/workflowScope'
 import { withResourceRun, publishGeneratedResource, captureResourceRunInput } from './resourceVersionActions'
 import { resourceInputProject, resourceOutputs, assignResourceOutputs, allResourceTargets, writeResourceOutputs } from './resourceVersions'
 import { mergePlannedShotAssets } from '@/utils/storyboardPlanning'
@@ -106,7 +109,7 @@ import { isPlayApproved, PLAY_GATE_MSG } from './playGate'
 import { generateFinalCut } from './exportFinal'
 import { toDigitalHumanWav, extractVideoLastFrame } from '@/services/ffmpeg'
 import { referenceAudioIds, shotVideoInputs, videoReferenceBindings } from './videoReferences'
-import { bindLegacyVideoReferences, compileVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
+import { bindLegacyVideoReferences, compileVideoReferenceTokens, displayVideoReferenceTokens } from '@/services/ai/videoReferenceTokens'
 import type { Asset, StoryProp, AspectRatio, CanvasNode, GenerationRecord, ID, Project, Scene, Shot, Subject, VideoGenModel, VideoResolution } from '@/types'
 import {
   isH3VideoFamily,
@@ -330,7 +333,8 @@ async function generateSubjectSheetUnversioned(sub: Subject, onProgress?: (msg: 
       referenceImages: refs.referenceImages,
       signal
     },
-    onProgress
+    onProgress,
+    imageInput(source, { type: 'subject', id: latest.id }, prompt)
   )
   const asset = await assets.add(result.blob, 'image', 'ai-generated', {
     generation: result.generation,
@@ -371,7 +375,7 @@ async function generatePropSheetUnversioned(prop: StoryProp, onProgress?: (msg: 
     referenceImages: refs.blobs.length ? refs.blobs : undefined,
     referenceLabels: refs.labels.length ? refs.labels : undefined,
     signal
-  }, onProgress)
+  }, onProgress, imageInput(current, { type: 'prop', id: latest.id }, prompt))
   const quality = await reviewImageQuality(result.blob, prompt, signal)
   if (!quality.passed) throw new Error(`道具图片无效：${quality.issues.join('；')}`)
   ensureNotCancelled(signal)
@@ -478,7 +482,8 @@ async function generateScenePlateUnversioned(scn: Scene, onProgress?: (msg: stri
       referenceImages: refs.referenceImages,
       signal
     },
-    onProgress
+    onProgress,
+    imageInput(source, { type: 'scene', id: latest.id }, prompt)
   )
   const asset = await assets.add(result.blob, 'image', 'ai-generated', {
     generation: result.generation,
@@ -539,7 +544,8 @@ async function generateShotBoardUnversioned(shot: Shot, onProgress?: (msg: strin
       referenceLabels: labels.length ? labels : undefined,
       signal
     },
-    onProgress
+    onProgress,
+    imageInput(source, { type: 'shotBoard', id: shot.id }, prompt)
   )
   const asset = await assets.add(result.blob, 'image', 'ai-generated', {
     generation: result.generation && { ...result.generation, promptReferences: bundle.ids.map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
@@ -623,7 +629,8 @@ async function generateShotImageUnversioned(shot: Shot, onProgress?: (msg: strin
       referenceLabels: labels.length ? labels : undefined,
       signal
     },
-    onProgress
+    onProgress,
+    imageInput(source, { type: 'shotImage', id: shot.id }, prompt)
   )
   const asset = await assets.add(result.blob, 'image', 'ai-generated', {
     generation: result.generation && { ...result.generation, promptReferences: bundle.ids.map((assetId, i) => ({ assetId, kind: 'image' as const, number: i + 1 })) },
@@ -1274,6 +1281,14 @@ async function generateTrackedVideo(
   progress?: (msg: string) => void,
   referenceOverride?: GenerationRecord['promptReferences']
 ) {
+  const draft=trace.knowledgeDraft
+  const adopted=draft&&!input.audioSync&&!input.resumeTaskId&&input.promptAsIs&&
+    bindLegacyVideoReferences(draft.text,input.referenceBindings||[])===bindLegacyVideoReferences(input.prompt,input.referenceBindings||[])
+    ?draft.input:undefined
+  if(adopted){
+    const {verifySharedInputs}=await import('@/services/knowledge/grantsApi')
+    await verifySharedInputs(adopted.workId,adopted.projectId,adopted.nodeId,adopted.used)
+  }
   const result = await generateVideo({
     ...input,
     onTaskSubmitted: async taskId => {
@@ -1282,7 +1297,11 @@ async function generateTrackedVideo(
     }
   }, progress)
   const references = referenceOverride ?? input.referenceBindings?.map(({ id, kind, number }, index) => ({ assetId: id, kind, number: number ?? index + 1 }))
-  return { ...result, generation: trace.tag(result.generation, references) }
+  const generation=trace.tag(result.generation,references)
+  if(adopted&&generation&&!generation.parametersUnknown&&generation.promptVersionId===adopted.promptVersionId&&
+    generation.userPrompt===displayVideoReferenceTokens(input.prompt,input.referenceBindings||[]))
+    generation.knowledgeInput=adopted
+  return { ...result, generation }
 }
 
 async function generateTrackedShotVideo(
@@ -1707,12 +1726,13 @@ async function rewriteShotPerformanceLocal(shot: Shot, signal?: AbortSignal): Pr
   const shots = project.current.shots
   const shotIndex = shots.findIndex((item) => item.id === shot.id)
   const scene = sceneForShot(shot, project.current)
-  const play = project.current.script?.content || ''
+  const scoped=!!workflowScope(signal)?.knowledge
+  const play = scoped ? '' : project.current.script?.content || ''
   const performance = await enrichVideoPerformance({
     shot,
     force: true,
-    prevShot: shotIndex > 0 ? shots[shotIndex - 1] : undefined,
-    nextShot: shotIndex >= 0 ? shots[shotIndex + 1] : undefined,
+    prevShot: !scoped && shotIndex > 0 ? shots[shotIndex - 1] : undefined,
+    nextShot: !scoped && shotIndex >= 0 ? shots[shotIndex + 1] : undefined,
     subjects: subjectsForShot(shot, project.current),
     scene,
     chapterNotes: extractPlayDirectives(play),
@@ -1966,7 +1986,6 @@ async function runSavePlayLocal(text: string, onProgress?: (message: string) => 
     aspectRatio: current.settings.aspectRatio, shotDuration: current.settings.defaultShotDuration || 5, createdAt: Date.now(),
     ...current.script, topic, content, playReady: true
   })
-  project.applyPlayTitle(topic)
   ensurePlayNode()
   project.setCanvas(rebuildCanvasGraph(current))
   if (current.pipelineMode !== 'img2video') project.setPlayApproved(false)
@@ -1977,6 +1996,19 @@ async function runSavePlayLocal(text: string, onProgress?: (message: string) => 
 }
 
 async function runGeneratePlayLocal(
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal,
+  model?: string,
+  opts?: { mode?: 'write' | 'continue'; hint?: string; brief?: string; skillPrompt?: string }
+) {
+  const label = opts?.mode === 'continue' ? '续写剧本' : '创作剧本'
+  return withProductionTask({key:opts?.mode === 'continue'?'continue-play':'write-play',nodeId:'script',label,hint:opts?.hint || opts?.brief,
+    summarize:p=>({content:label + '已保存到剧本节点。下一步可确认剧本并分阶段提炼角色、场景和分镜。',
+      canvasResults:p.canvas?.nodes.filter(n=>n.type === 'script').map(n=>({nodeId:n.id,label:n.data.label || '剧本',detail:'查看已保存的完整剧本'}))})
+  }, scoped=>performGeneratePlay(onProgress,scoped,model,opts),signal)
+}
+
+async function performGeneratePlay(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
   model?: string,
@@ -2032,6 +2064,7 @@ async function runGeneratePlayLocal(
     onProgress?.(`已按你的原话锁定画风：${look.medium}`)
   }
   const previousPlay = project.current.script.content || ''
+  const originalScript = JSON.stringify(project.current.script)
   onProgress?.(continueMode ? '续写剧本…' : '写完整剧本…')
   const run = await generatePlay(
     {
@@ -2053,6 +2086,8 @@ async function runGeneratePlayLocal(
     onProgress,
     signal
   )
+  assertProductionProject(signal)
+  if (JSON.stringify(project.current.script) !== originalScript) throw Error('生成期间剧本已变化，保留当前稿，请重新生成。')
   if (!continueMode) {
     project.setShots([])
     project.setSubjects([])
@@ -2072,12 +2107,6 @@ async function runGeneratePlayLocal(
     ...(run.result.colorPalette ? { colorPalette: run.result.colorPalette } : {}),
     ...(run.result.lightingNote ? { lightingNote: run.result.lightingNote } : {})
   })
-  project.applyPlayTitle(
-    playTitleOf({
-      topic: run.result.topic || project.current.script.topic,
-      content: run.result.playMarkdown
-    })
-  )
   ensurePlayNode()
   if (!continueMode) {
     project.setCanvas(rebuildCanvasGraph(project.current, false))
@@ -2189,6 +2218,29 @@ function mergeShotAssets(next: Shot[], prev: Shot[]): Shot[] {
 
 /** 第二步：从完整剧本提炼人物 / 场景 / 分镜。可指定只重提其中一组，角色/场景按名字保留，分镜按原文身份与内容匹配素材。 */
 async function runExtractStoryboardLocal(
+  onProgress?: (msg: string) => void,
+  signal?: AbortSignal,
+  model?: string,
+  stage?: ExtractStage,
+  skillPrompt?: string
+) {
+  const project = useProjectStore().current
+  const actualStage = stage || (project && nextExtractStage(project))
+  const label = actualStage === 'subjects' ? '提炼角色' : actualStage === 'scenes' ? '提炼场景' : '提炼分镜'
+  return withProductionTask({key:actualStage || 'extract',nodeId:'script',label,summarize:p=>{
+    const rows = actualStage === 'subjects' ? p.subjects || [] : actualStage === 'scenes' ? p.scenes || [] : p.shots || []
+    const names = rows.map((row:any)=>row.name || row.title).filter(Boolean).slice(0,20)
+    const noun = actualStage === 'subjects' ? '角色' : actualStage === 'scenes' ? '场景' : '分镜'
+    const next = actualStage === 'subjects' ? '下一步可提炼场景。' : actualStage === 'scenes' ? '下一步可提炼分镜。' : '可在画布中检查分镜与角色、场景的关联。'
+    const groupId = actualStage === 'subjects' ? 'group-subjects' : actualStage === 'scenes' ? 'group-scenes' : 'group-shots'
+    const group = p.canvas?.nodes.find(n=>n.id === groupId)
+    return {content:`${label}完成，已保存 ${rows.length} 个${noun}${names.length ? '（' + names.join('、') + (rows.length > 20 ? '等' : '') + '）' : ''}。` +
+      (actualStage === 'subjects' ? `同时保存 ${(p.props || []).length} 个道具。` : '') + next,
+      canvasResults:group ? [{nodeId:group.id,label:group.data.label || noun,detail:`查看已保存的${noun}节点`}] : []}
+  }},scoped=>performExtractStoryboard(onProgress,scoped,model,stage,skillPrompt),signal)
+}
+
+async function performExtractStoryboard(
   onProgress?: (msg: string) => void,
   signal?: AbortSignal,
   model?: string,
@@ -2391,6 +2443,7 @@ async function runExtractStoryboardLocal(
       extractStartAt,
       extractStopAfter: extractStartAt,
       existingSubjects: JSON.parse(JSON.stringify(project.current.subjects || [])),
+      sharedContextKey:workflowScope(signal)?.contextKey,
       existingAssetArtDirection: project.current.script.assetArtDirection,
       existingAssetExtraction: project.current.script.assetExtractionCheckpoint,
       existingProps: JSON.parse(JSON.stringify(project.current.props || [])),
@@ -2716,12 +2769,6 @@ async function runVideoRemakeLocal(
       ...(analysis.result.colorPalette ? { colorPalette: analysis.result.colorPalette } : {}),
       ...(analysis.result.lightingNote ? { lightingNote: analysis.result.lightingNote } : {})
     })
-    project.applyPlayTitle(
-      playTitleOf({
-        topic: analysis.topic || topic,
-        content: analysis.playMarkdown
-      })
-    )
     project.setCanvas(rebuildCanvasGraph(project.current, false))
     project.setPlayApproved(false)
     await project.save()
@@ -2824,7 +2871,7 @@ async function generateTrackedFreeformImage(
       seed: settings.seed == null ? undefined : settings.seed + index,
       width: size.width, height: size.height, aspectRatio,
       referenceImages: blobs.length ? blobs : undefined, n: 1, signal
-    })
+    }, undefined, imageInput(p, { type: 'imageGen', id: nodeId }, prompt))
     const asset = await assets.add(result.blob, 'image', 'ai-generated', {
       generation: trace.tag(result.generation, references), filename: `${label}${count > 1 ? `-${index + 1}` : ''}.png`, prompt, projectId: p.id
     })
@@ -2840,7 +2887,7 @@ async function generateTrackedFreeformImage(
 
 /** Scene optimization shares history/stale-edit guards but uses environment-specific art direction. */
 function optimizeScenePlatePromptLocal(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
-  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
+  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt, signal) => {
     const p = useProjectStore().current
     const node = p?.canvas?.nodes.find(item => item.id === nodeId)
     const scene = node?.type === 'scene' ? p?.scenes?.find(item => item.id === node.data.sceneId) : undefined
@@ -2848,13 +2895,13 @@ function optimizeScenePlatePromptLocal(nodeId: string, signal?: AbortSignal, ski
     const context = {model:imageSettingsForNode(node).model || '当前图片模型',aspectRatio:'16:9',
       references:(scene.referenceAssetIds || []).slice(0,10).map((id,index)=>({number:index+1,label:`场景参考 ${id}`}))}
     return optimizeSceneImagePrompt(draft || sceneSendPrompt(scene,p),
-      {scene,script:p.script?.content || '',style:assetStyleBrief(p.script),direction:p.script?.assetArtDirection,context},signal,skillPrompt,hint)
-  })
+      {scene,script:workflowScope(signal)?.knowledge ? '' : p.script?.content || '',style:assetStyleBrief(p.script),direction:p.script?.assetArtDirection,context},signal,skillPrompt,hint)
+  },hint)
 }
 
 /** Explicit asset design optimization; history guards preserve edits made while the model runs. */
 function optimizeAssetSheetPromptLocal(nodeId: string, signal?: AbortSignal, skills: readonly Skill[] = selectedPromptSkills(nodeId), hint?: string) {
-  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
+  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt, signal) => {
     const p = useProjectStore().current
     const node = p?.canvas?.nodes.find(item => item.id === nodeId)
     const asset = node?.type === 'subject' ? p?.subjects?.find(item => item.id === node.data.subjectId)
@@ -2866,14 +2913,14 @@ function optimizeAssetSheetPromptLocal(nodeId: string, signal?: AbortSignal, ski
     const context = {model:imageSettingsForNode(node).model || '当前图片模型',aspectRatio:'16:9',
       references:referenceIds.map((_id,index)=>({number:index+1,label:slots[index]?.name || `参考图${index+1}`}))}
     return optimizeAssetImagePrompt(draft || (node.type === 'subject' ? subjectSendPrompt(asset as Subject,p) : propSendPrompt(asset as StoryProp,p)),
-      {assetType:node.type as 'subject'|'prop',asset,script:p.script?.content || '',style:assetStyleBrief(p.script),direction:p.script?.assetArtDirection,context},signal,skillPrompt,hint)
-  })
+      {assetType:node.type as 'subject'|'prop',asset,script:workflowScope(signal)?.knowledge ? '' : p.script?.content || '',style:assetStyleBrief(p.script),direction:p.script?.assetArtDirection,context},signal,skillPrompt,hint)
+  },hint)
 }
 
 /** Optimize a still-image prompt without changing references, settings or submitting generation. */
 function optimizeFreeformImagePromptLocal(nodeId: string, signal?: AbortSignal, skills?: readonly Skill[], hint?: string) {
   return withPromptOptimization(nodeId, skills ?? selectedPromptSkills(nodeId), signal,
-    (_draft, skillPrompt) => compileFreeformImagePrompt(nodeId, signal, skillPrompt, hint))
+    (_draft, skillPrompt, signal) => compileFreeformImagePrompt(nodeId, signal, skillPrompt, hint),hint)
 }
 
 async function compileFreeformImagePrompt(nodeId: string, signal?: AbortSignal, skillPrompt?: string, hint?: string) {
@@ -3012,7 +3059,7 @@ function optimizeFreeformVideoPromptLocal(nodeId: string, signal?: AbortSignal, 
 }
 
 function optimizeCoachedCanvasPromptLocal(nodeId: string, skills: readonly Skill[], signal?: AbortSignal, hint?: string, onProgress?: (msg: string) => void) {
-  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt) => {
+  return withPromptOptimization(nodeId, skills, signal, async (draft, skillPrompt, signal) => {
     const project = useProjectStore().current
     const node = project?.canvas?.nodes.find(item => item.id === nodeId)
     const shotId = node?.data.shotId || (nodeId.startsWith('shotVideo:') ? nodeId.slice('shotVideo:'.length) : undefined)
@@ -3033,12 +3080,12 @@ function optimizeCoachedCanvasPromptLocal(nodeId: string, skills: readonly Skill
       kind: image ? 'image' : 'video',
       nodeLabel,
       currentPrompt: draft, userHint: hint,
-      skillPrompt, script: project?.script?.content || '',
+      skillPrompt, script: workflowScope(signal)?.knowledge ? '' : project?.script?.content || '',
       duration: node?.data.duration ?? shot?.duration, signal
     }, onProgress)
     if (skills.length && draft.trim()) validatePromptTranslation(draft, result.prompt, '优化')
     return result.prompt
-  })
+  },hint)
 }
 
 async function compileFreeformVideoPrompt(nodeId: string, signal?: AbortSignal, skillPrompt?: string): Promise<string> {

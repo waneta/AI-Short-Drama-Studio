@@ -4,7 +4,7 @@
   "version": "0.1.16",
   "type": "module",
   "main": "dist-electron/main.js",
-  "description": "Mesa Studio：AI 原生影视创作工作台。",
+  "description": "Mesa Studio：AI 影视创作工作台。",
   "homepage": "https://github.com/waneta/mesa-studio",
   "repository": {
     "type": "git",

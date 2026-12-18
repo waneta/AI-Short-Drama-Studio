@@ -37,6 +37,13 @@ export interface LLMMessage {
 }
 
 export interface LLMRequest {
+  /** Budgeted jobs require a new confirmation before paid JSON repair. */
+  singleAttempt?: boolean
+  /** The callback is process-local. Only the opaque Codex revision goes to the bridge. */
+  checkConnection?: () => void
+  expectedCodexRevision?: string
+  /** Source analysis and explicit preview supply their own isolated evidence. */
+  skipProjectContext?: boolean
   reasoningEffort?: 'low' | 'medium' | 'high'
   toolChat?: boolean
   tools?: LLMTool[]
@@ -239,10 +246,12 @@ async function callLLMLocal(req: LLMRequest): Promise<LLMResponse> {
   return withAssistantTask(async () => {
     if (req.provider !== 'vision' && useSettingsStore().config.assistantEngine === 'codex') {
       const { callCodexText } = await import('@/services/assistant/transport')
+      req.checkConnection?.()
       return callCodexText(req)
     }
     if (req.provider !== 'vision' && !req.toolChat && getAIMode() === 'real' && !req.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url' && !p.image_url.url.startsWith('data:')))) {
       const { callPiText } = await import('@/services/assistant/piText')
+      req.checkConnection?.()
       return callPiText(req)
     }
     return callLLMApi(req)
@@ -460,4 +469,9 @@ async function callLLMApi(req: LLMRequest): Promise<LLMResponse> {
   }
 }
 
-export const callLLM = (...args: Parameters<typeof callLLMLocal>): ReturnType<typeof callLLMLocal> => workerStep('text',args[0],(_id,_submitted,signal) => callLLMLocal({...args[0],signal}),{paid:true,signal:args[0].signal})
+export const callLLM = async (req: LLMRequest): Promise<LLMResponse> => {
+  const { prepareProductionText } = await import('@/services/assistant/productionTask')
+  const prepared = await prepareProductionText(req)
+  // Include the frozen context in the journal identity so a retry cannot reuse another brief's answer.
+  return workerStep('text',prepared,(_id,_submitted,signal) => callLLMLocal({...prepared,signal}),{paid:true,signal:req.signal})
+}

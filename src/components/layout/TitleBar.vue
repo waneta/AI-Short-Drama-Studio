@@ -6,6 +6,9 @@ import { desktop, isDesktop } from '@/services/desktop'
 /** 无边框窗口里必须画出顶栏；不依赖 preload 是否已经挂上 */
 const show = /electron/i.test(navigator.userAgent) || isDesktop()
 const maximized = ref(false)
+const teamDialog=ref<HTMLDialogElement>(),teamAddress=ref('http://127.0.0.1:5877/')
+const teamBusy=ref(false),teamError=ref('')
+const canOpenTeam=isDesktop()&&typeof window.desktop?.openTeamWorkspace==='function'
 let off: (() => void) | undefined
 
 onMounted(async () => {
@@ -21,6 +24,18 @@ onMounted(async () => {
 })
 
 onUnmounted(() => off?.())
+
+async function openTeam(){
+  if(teamBusy.value)return
+  teamBusy.value=true
+  teamError.value=''
+  try{
+    await desktop().openTeamWorkspace(teamAddress.value.trim())
+    teamDialog.value?.close()
+  }catch(error){
+    teamError.value=(error as Error).message
+  }finally{teamBusy.value=false}
+}
 
 function run(fn: () => void) {
   try {
@@ -38,6 +53,7 @@ function run(fn: () => void) {
       <span class="name">{{ BRAND.name }}</span>
     </div>
     <div class="controls">
+      <button v-if="canOpenTeam" type="button" class="ctrl team-launch" @click="teamDialog?.showModal()">团队工作台</button>
       <button type="button" class="ctrl" title="最小化" @click="run(() => desktop().minimize())">
         <svg viewBox="0 0 12 12" aria-hidden="true">
           <path d="M2 6h8" />
@@ -62,6 +78,18 @@ function run(fn: () => void) {
         </svg>
       </button>
     </div>
+    <dialog v-if="canOpenTeam" ref="teamDialog" class="team-dialog" aria-label="打开团队工作台">
+      <form @submit.prevent="openTeam">
+        <label>团队工作台地址
+          <input v-model.trim="teamAddress" type="url" required autocomplete="off">
+        </label>
+        <p v-if="teamError" role="alert">{{teamError}}</p>
+        <div class="team-actions">
+          <button type="button" :disabled="teamBusy" @click="teamDialog?.close()">取消</button>
+          <button :disabled="teamBusy">打开</button>
+        </div>
+      </form>
+    </dialog>
   </header>
 </template>
 
@@ -117,6 +145,14 @@ function run(fn: () => void) {
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
+.team-launch{width:auto;padding:0 12px}
+.team-dialog{width:min(420px,90vw);padding:20px;background:var(--color-bg-1);color:var(--color-text-1);
+  border:1px solid var(--color-border);border-radius:10px;-webkit-app-region:no-drag;app-region:no-drag}
+.team-dialog::backdrop{background:rgba(0,0,0,.45)}
+.team-dialog label,.team-dialog form{display:grid;gap:9px}
+.team-dialog input{padding:8px;border-radius:6px;border:1px solid var(--color-border);font:inherit}
+.team-actions{display:flex;gap:8px;justify-content:flex-end}
+.team-actions button{padding:6px 12px}
 .ctrl svg {
   width: 12px;
   height: 12px;

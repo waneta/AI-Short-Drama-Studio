@@ -68,5 +68,5 @@ jobs:
           $files = @(Get-ChildItem -Path release -Recurse -Filter *Setup*.exe | ForEach-Object { $_.FullName })
           gh release create $tag @files `
             --repo '${{ github.repository }}' `
-            --title "剧流 Studio $tag" `
+            --title "Mesa Studio $tag" `
             --generate-notes

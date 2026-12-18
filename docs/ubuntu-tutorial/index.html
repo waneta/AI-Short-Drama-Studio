@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>剧流 Studio · 从云端到本地的 AI 漫剧实操</title><link rel="stylesheet" href="assets/book.css"></head><body><a class="skip" href="#start">跳到正文</a><header><strong>剧流 Studio</strong><span>从云端到本地的 AI 漫剧实操 · 2026.12</span><a href="README.md">Markdown 原稿</a></header><div class="layout"><aside><p class="eyebrow">DeepSeek · 百炼 · ComfyUI</p><h2>读一章，做一步。</h2><nav aria-label="章节目录"><a href="#start">剧流 Studio：从云端到本地的 AI 漫剧实操</a><a href="#00-workflow">第 00 章：从一个有事件的镜头开始</a><a href="#01-ubuntu">第 01 章：在 Ubuntu 启动剧流</a><a href="#02-project">第 02 章：导入人物、场景和三镜头项目</a><a href="#03-cloud">第 03 章：配置 DeepSeek 与阿里云百炼</a><a href="#04-story-assets">第 04 章：人物、场景与动作连续性</a><a href="#05-key">第 05 章：《忘带钥匙》</a><a href="#06-umbrella">第 06 章：《雨中的伞》</a><a href="#07-appointment">第 07 章：《迟到的约定》</a><a href="#08-visitor">第 08 章：《门后的来客》</a><a href="#06-edit-export">第 09 章：剪辑、字幕、声音与最终 MP4</a><a href="#10-local-migration">第 10 章：用同一个故事迁移到本地 ComfyUI</a><a href="#03-z-image">第 11 章：接入 Z-Image，生成第一张分镜图</a><a href="#05-h3-video">第 12 章：H3 视频生成选修</a><a href="#07-troubleshooting">第 13 章：备份、排障与继续学习</a><a href="#VALIDATION">验证记录：教程重做与媒体链路修正</a><a href="#SOURCES">接口与代码来源</a></nav><p class="note">14 章实操 · 4 个故事 · 28 个镜头<br>静态教程，可离线阅读</p></aside><main><section id="start"><h1>剧流 Studio：从云端到本地的 AI 漫剧实操</h1>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mesa Studio · 从云端到本地的 AI 漫剧实操</title><link rel="stylesheet" href="assets/book.css"></head><body><a class="skip" href="#start">跳到正文</a><header><strong>Mesa Studio</strong><span>从云端到本地的 AI 漫剧实操 · 2026.12</span><a href="README.md">Markdown 原稿</a></header><div class="layout"><aside><p class="eyebrow">DeepSeek · 百炼 · ComfyUI</p><h2>读一章，做一步。</h2><nav aria-label="章节目录"><a href="#start">Mesa Studio：从云端到本地的 AI 漫剧实操</a><a href="#00-workflow">第 00 章：从一个有事件的镜头开始</a><a href="#01-ubuntu">第 01 章：在 Ubuntu 启动Mesa</a><a href="#02-project">第 02 章：导入人物、场景和三镜头项目</a><a href="#03-cloud">第 03 章：配置 DeepSeek 与阿里云百炼</a><a href="#04-story-assets">第 04 章：人物、场景与动作连续性</a><a href="#05-key">第 05 章：《忘带钥匙》</a><a href="#06-umbrella">第 06 章：《雨中的伞》</a><a href="#07-appointment">第 07 章：《迟到的约定》</a><a href="#08-visitor">第 08 章：《门后的来客》</a><a href="#06-edit-export">第 09 章：剪辑、字幕、声音与最终 MP4</a><a href="#10-local-migration">第 10 章：用同一个故事迁移到本地 ComfyUI</a><a href="#03-z-image">第 11 章：接入 Z-Image，生成第一张分镜图</a><a href="#05-h3-video">第 12 章：H3 视频生成选修</a><a href="#07-troubleshooting">第 13 章：备份、排障与继续学习</a><a href="#VALIDATION">验证记录：教程重做与媒体链路修正</a><a href="#SOURCES">接口与代码来源</a></nav><p class="note">14 章实操 · 4 个故事 · 28 个镜头<br>静态教程，可离线阅读</p></aside><main><section id="start"><h1>Mesa Studio：从云端到本地的 AI 漫剧实操</h1>
 <p>先做出一个有主角、有场景、有事件的短故事，再增加人物和场景，最后迁移到本地 ComfyUI。主线采用 <strong>DeepSeek + 阿里云百炼</strong>，面向 Ubuntu 浏览器版。</p>
 <p>推荐打开<a href="index.html">离线网页版</a>。软件基线为本仓库 0.1.16 的 <code>fix/ubuntu-web-comfyui</code> 分支，2026-10-21 修订。教程中的云端配置依赖本次新增的原生适配，不能只把模型名填进未修改的上游版本。</p>
 <h2>当前定制版补充（2026-12-07）</h2>
@@ -125,14 +125,14 @@
 <li><a href="#SOURCES">官方接口来源</a>：模型名和地域以官方文档、账户可用列表为准。</li>
 <li><a href="examples/window-trip-project.json">旧玩具车练习</a>、<a href="examples/generated.png">本地生图样例</a>、<a href="examples/export-smoke.mp4">3 秒静态导出样例</a>：继续保留作环境诊断，不代表新漫剧已生成。</li>
 </ul>
-<p>网页是离线教材，点击模型生成需要回到剧流工作台。完整云端视频请在你自己的设置页填好 Key 后逐镜测试。</p></section><section id="00-workflow"><h1>第 00 章：从一个有事件的镜头开始</h1>
+<p>网页是离线教材，点击模型生成需要回到Mesa工作台。完整云端视频请在你自己的设置页填好 Key 后逐镜测试。</p></section><section id="00-workflow"><h1>第 00 章：从一个有事件的镜头开始</h1>
 <h2>你将完成什么</h2>
 <p>《忘带钥匙》：小满回家发现钥匙不在口袋里，想起包里的备用钥匙，最后找到它。三镜头各 5 秒，横屏生活漫剧。</p>
 <pre><code class="language-text">DeepSeek：故事 → 人物 / 场景卡 → 分镜与提示词
 百炼千问：角色参考图 / 场景图 → 单幅分镜首帧
 百炼万相：首帧 + 动作提示词 → 动态视频片段
 百炼 TTS：台词 → 配音（第二轮加入）
-剧流：保存与选片 → 时间线 → 字幕与声音 → FFmpeg → MP4
+Mesa：保存与选片 → 时间线 → 字幕与声音 → FFmpeg → MP4
 </code></pre>
 <p>先导入教材的手写剧本和分镜，减少自动拆分带来的变化；随后用 DeepSeek 改写，比较人工分镜和模型分镜。使用导入项目只验证了下游制作；要验收 LLM 环节，还需实际生成一次剧本或分镜并检查结果。</p>
 <h2>分四道关验收</h2>
@@ -146,7 +146,7 @@
 <h2>实操</h2>
 <p>阅读<a href="examples/01-key/story.md">剧本</a>，不看字幕讲一遍故事。找出每镜的唯一主要动作。然后到<a href="#01-ubuntu">第 01 章</a>打开工作台，第一轮保持 16:9、5 秒镜头、简单机位，配音在视频链路通过后加入。</p>
 <h2>练习</h2>
-<p>把“备用钥匙”换成“忘记带伞”，仍只用一个人物、一个地点、三个镜头。写清困境、转折和结果，不增加长段旁白。</p></section><section id="01-ubuntu"><h1>第 01 章：在 Ubuntu 启动剧流</h1>
+<p>把“备用钥匙”换成“忘记带伞”，仍只用一个人物、一个地点、三个镜头。写清困境、转折和结果，不增加长段旁白。</p></section><section id="01-ubuntu"><h1>第 01 章：在 Ubuntu 启动Mesa</h1>
 <h2>本章目标</h2>
 <p>打开 <code>http://127.0.0.1:5173</code>，确认 Web 界面和剪辑核心可用。云端阶段不要求启动 ComfyUI。</p>
 <h2>1. 认识仓库位置</h2>
@@ -185,7 +185,7 @@ systemctl --user start juliu-studio-web.service
 <p>ComfyUI 在同一台机器的 <code>127.0.0.1:8188</code> 运行时：</p>
 <pre><code class="language-bash">curl --noproxy '*' -fsS http://127.0.0.1:5173/comfy-local/system_stats
 </code></pre>
-<p>预期返回系统与显卡的 JSON。浏览器通过剧流的固定目标代理访问 ComfyUI，无需开启 ComfyUI 的全来源 CORS，也无需把服务暴露到局域网。</p>
+<p>预期返回系统与显卡的 JSON。浏览器通过Mesa的固定目标代理访问 ComfyUI，无需开启 ComfyUI 的全来源 CORS，也无需把服务暴露到局域网。</p>
 <p>如果你的 ComfyUI 改到了 8189：</p>
 <pre><code class="language-bash">COMFYUI_URL=http://127.0.0.1:8189 npm run web
 </code></pre>
@@ -718,7 +718,7 @@ npm run preview:web
 <ol>
 <li>有模型真正使用的图像加载节点，首帧连入模型；先在 ComfyUI 内生成一次。</li>
 <li>导出 API 格式工作流，确认输出节点保存 MP4。</li>
-<li>在剧流导入模板，将 image 角色映射到图像输入，使用上传模式；提示词和 seed 另行映射。</li>
+<li>在Mesa导入模板，将 image 角色映射到图像输入，使用上传模式；提示词和 seed 另行映射。</li>
 <li>生成时确认图片上传成功、工作流使用上传后的文件名、回收结果确实是视频。</li>
 <li>输入一张有明显色块或姿态的首帧，检查视频开始画面是否保留这些特征，不能仅看请求成功。</li>
 </ol>
@@ -754,7 +754,7 @@ npm run preview:web
 </table>
 <p>本次教程更新没有重跑 H3 推理，不能把模板字段检查算作视频生成通过。每完成一级，再更新自己的对照表。</p></section><section id="03-z-image"><h1>第 11 章：接入 Z-Image，生成第一张分镜图</h1>
 <h2>本章目标</h2>
-<p>让剧流通过本地 ComfyUI 真正生成一张图片，并知道如何核对输入是否生效。</p>
+<p>让Mesa通过本地 ComfyUI 真正生成一张图片，并知道如何核对输入是否生效。</p>
 <h2>1. 启动已有模型服务</h2>
 <p>本机已经安装 Z-Image-Turbo。工作流需要三个文件：</p>
 <table>
@@ -854,7 +854,7 @@ npm run preview:web
 <pre><code class="language-bash">systemctl --user stop z-image-turbo.service
 bash references/minimax-h3/start.sh
 </code></pre>
-<p>不要同时加载两套大模型。这个步骤使用你现有的 H3 启动配置，不是在剧流中安装 H3。</p>
+<p>不要同时加载两套大模型。这个步骤使用你现有的 H3 启动配置，不是在Mesa中安装 H3。</p>
 <h2>3. 添加独立视频接入</h2>
 <ol>
 <li>进入“设置 → 视频”，在本地 ComfyUI 区域只勾选视频。</li>
@@ -1050,7 +1050,7 @@ bash docs/comfyui_tutorial/examples/start_z_image_turbo.sh
 </tbody>
 </table>
 <p>先用<a href="examples/cloud-run-record.md">运行记录</a>保留脱敏证据，再定位代码或配置。单测和构建通过不是“仓库没有 bug”的证明。</p></section><section id="VALIDATION"><h1>验证记录：教程重做与媒体链路修正</h1>
-<p>更新日期：2026-10-21。剧流 0.1.16，<code>fix/ubuntu-web-comfyui</code> 工作区；保留此前已有修改，未创建提交。</p>
+<p>更新日期：2026-10-21。Mesa 0.1.16，<code>fix/ubuntu-web-comfyui</code> 工作区；保留此前已有修改，未创建提交。</p>
 <h2>本次完成</h2>
 <table>
 <thead>
@@ -1170,4 +1170,4 @@ npm run build:web
 </tbody>
 </table>
 <p>实现核查文件：<code>src/services/ai/providers.ts</code>、<code>dashscopeMedia.ts</code>、<code>image.ts</code>、<code>video.ts</code>、<code>tts.ts</code>、<code>adapters.ts</code>；项目格式见 <code>src/types/project.ts</code>，导入行为见 <code>src/views/SettingsView.vue</code>。</p>
-<p>“协议模拟测试通过”是本地代码证据，不能推导出某个账号当前拥有模型权限、浏览器一定允许跨域或真实模型必然生成符合剧情的画面。</p></section><footer>剧流 Studio · 当前定制本地兼容分支 · 文档更新 2026-12-07 · 生成能力和验证范围以记录为准。</footer></main></div></body></html>
+<p>“协议模拟测试通过”是本地代码证据，不能推导出某个账号当前拥有模型权限、浏览器一定允许跨域或真实模型必然生成符合剧情的画面。</p></section><footer>Mesa Studio · 当前定制本地兼容分支 · 文档更新 2026-12-07 · 生成能力和验证范围以记录为准。</footer></main></div></body></html>

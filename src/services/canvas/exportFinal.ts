@@ -155,7 +155,9 @@ async function generateFinalCutUnversioned(onProgress?: (msg: string) => void, f
     : working
 
   const keepAmbient = isSpeech ? true : p.settings.keepAmbientAudio !== false
+  const clipDurations:Array<{id:string;seconds:number}> = []
   const blob = await exportVideo({
+    onClipDuration: (id,seconds) => clipDurations.push({id,seconds}),
     timeline: exportTimeline,
     mediaMap,
     voiceoverMap,
@@ -185,7 +187,11 @@ async function generateFinalCutUnversioned(onProgress?: (msg: string) => void, f
   onProgress?.('写入视频...')
   const asset = await assets.add(blob, 'video', 'ai-generated', {
     filename: `final_${p.name || 'cut'}_${Date.now().toString(36)}.${format}`,
-    generation: { version: 1, kind: 'video', createdAt: Date.now(), model: 'ffmpeg', prompt: `视频合成 · ${p.name}`, promptReferences: usedReferences, requestedWidth: width, requestedHeight: height, fps: p.settings.fps, composition: { format, timeline: exportTimeline, settings: p.settings, captionCues } },
+    generation: { version: 1, runId: crypto.randomUUID(), kind: 'video', createdAt: Date.now(), model: 'ffmpeg',
+      prompt: `视频合成 · ${p.name}`, promptReferences: usedReferences, requestedWidth: width, requestedHeight: height, fps: p.settings.fps,
+      composition: { format: blob.type==='video/mp4'?'mp4':format, timeline: exportTimeline, settings: p.settings, captionCues,
+        clipDurations: clipDurations.length===exportTimeline.length?clipDurations:undefined,
+        shots: p.shots.map(({id,index,title,sourceKey})=>({id,index,title,sourceKey})) } },
     prompt: `视频 · ${p.script?.topic || p.name || ''}`,
     projectId: p.id
   })

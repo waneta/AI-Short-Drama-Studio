@@ -33,7 +33,14 @@ watch(router.currentRoute, async (route) => {
   }
 }, { immediate: true })
 
-watch(() => project.current?.id, id => { if (id) void settings.ensureHydrated().then(() => recoverExtractionTasks()) })
+watch(workspaceRoute, route => {
+  const globalPages = ['home', 'knowledge', 'scripts', 'drafts', 'generation-stats']
+  settings.setProjectAiScope(!!route && !globalPages.includes(String(route.name)))
+}, { immediate: true, flush: 'sync' })
+
+watch([() => project.current?.id, () => settings.projectAiActive], ([id, active]) => {
+  if (id && active) void settings.ensureHydrated().then(() => recoverExtractionTasks())
+})
 
 function closeSettings() {
   const workspace = workspaceRoute.value?.fullPath ?? '/'

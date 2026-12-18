@@ -405,6 +405,7 @@ function navReady(id: SettingsSection) {
 
         <section class="content" aria-labelledby="settings-panel-title">
           <h2 id="settings-panel-title">{{ currentNav.label }}</h2>
+          <p v-if="['agent', 'llm'].includes(section)" class="ai-scope-note" role="note">{{ settings.projectAiActive ? '当前项目的对话引擎与模型选择会随项目保存。' : '此处的对话引擎与模型选择用于新项目，已有项目保留各自配置。' }} 接入地址与凭证由本机共用。</p>
           <div ref="panelContent" class="main" :class="{ 'agent-main': section === 'agent', 'service-main': ['autodl', 'zealman', 'system'].includes(section) }">
             <p v-if="section === 'agent' && !isDesktop() && !llmReady" class="local-mode-note">
               本地练习可以暂不配置语言模型：<RouterLink to="/" replace>进入项目</RouterLink>，或在「图像生成」接入 ComfyUI。
@@ -629,6 +630,7 @@ function navReady(id: SettingsSection) {
   padding: 12px 18px 12px 22px;
   border-bottom: 1px solid var(--color-border);
 }
+.ai-scope-note { margin: 0; padding: 10px 24px; color: var(--color-text-3); font-size: 12px; line-height: 1.6; }
 .top h1 {
   margin: 0;
   font-size: 19px;

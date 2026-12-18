@@ -562,7 +562,6 @@ const llmModel = computed(() => settings.config.llm.model)
 function patchScript(field: 'topic' | 'content', value: string) {
   if (!project.current?.script) return
   project.setScript({ ...project.current.script, [field]: value })
-  if (field === 'topic') project.applyPlayTitle(value)
 }
 
 async function importPlayMarkdown() {
@@ -574,7 +573,6 @@ async function importPlayMarkdown() {
     if (!picked) return
     const script = scriptFromImportedPlay(project.current, picked.text, picked.filename)
     project.setScript(script)
-    project.applyPlayTitle(script.topic)
     if (project.current.pipelineMode !== 'img2video') project.setPlayApproved(false)
     await project.save()
     toast.success(`已导入「${script.topic}」`)

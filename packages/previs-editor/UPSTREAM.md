@@ -23,11 +23,11 @@
 - 按住物体可直接拖动；框选多件后可整批拖动，滚轮或 R 旋转，Shift 抬高，Ctrl+D 复制。
 - 场景编辑支持撤销和重做。
 
-## 剧流集成
+## Mesa集成
 
-编辑器源码、内置素材和运行所需的静态资源随剧流分发。在本目录运行 `npm ci` 和 `npm run build` 可重建 `public/juliu-previs/`。开发依赖的版本和来源记录在 `package-lock.json`。
+编辑器源码、内置素材和运行所需的静态资源随Mesa分发。在本目录运行 `npm ci` 和 `npm run build` 可重建 `public/juliu-previs/`。开发依赖的版本和来源记录在 `package-lock.json`。
 
-AI 对话使用剧流配置的文本模型。片场、对话和导入的 GLB 保存在剧流项目的 `previs/<节点ID>/`。在剧流顶部工具栏可以把当前视角、俯瞰图和每镜草图送回画布。
+AI 对话使用Mesa配置的文本模型。片场、对话和导入的 GLB 保存在Mesa项目的 `previs/<节点ID>/`。在Mesa顶部工具栏可以把当前视角、俯瞰图和每镜草图送回画布。
 
 ## 许可
 

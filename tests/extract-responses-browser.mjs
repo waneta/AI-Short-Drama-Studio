@@ -7,6 +7,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 const require=createRequire(import.meta.url),{chromium}=require(process.env.JULIU_PLAYWRIGHT_PATH||'playwright')
+process.env.JULIU_EXECUTOR_DISABLED='1'
 const temp=await fs.mkdtemp(path.join(os.tmpdir(),'juliu-extract-responses-'))
 process.env.JULIU_WORKSPACE_DIR=path.join(temp,'workspaces');process.env.JULIU_AGENT_DATA_DIR=path.join(temp,'agent')
 const draft=`# 断桥试剑
@@ -76,7 +77,7 @@ const model=httpServer(async(req,res)=>{
 let vite,browser
 try {
  await new Promise(resolve=>model.listen(0,'127.0.0.1',resolve))
- vite=await viteServer({mode:'web',envDir:path.resolve('scripts/pack-env'),cacheDir:path.join(temp,'vite-cache'),server:{port:5207,strictPort:true}});await vite.listen()
+ vite=await viteServer({mode:'web',envDir:path.resolve('scripts/pack-env'),cacheDir:path.join(temp,'vite-cache'),optimizeDeps:{entries:['index.html'],include:['@vue-flow/core','@vue-flow/background']},server:{port:5207,strictPort:true}});await vite.listen()
  browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/usr/bin/google-chrome',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']})
  const page=await browser.newPage({viewport:{width:1600,height:1100}}),errors=[]
  page.on('pageerror',e=>errors.push(e.message))
@@ -84,9 +85,11 @@ try {
  const id=await page.evaluate(async({draft,endpoint})=>{
   localStorage.setItem('aicut:guide:canvas','done')
   const {useProjectStore,useSettingsStore}=await import('/src/stores/index.ts')
-  const p=useProjectStore();await useSettingsStore().ensureHydrated();await p.ensureLoaded();await p.createNamed('提炼角色温度兼容验收')
+  const p=useProjectStore();await useSettingsStore().ensureHydrated();await p.ensureLoaded()
   useSettingsStore().update({assistantEngine:'api',llm:{baseUrl:endpoint,apiKey:'fixture-only',model:'gpt-6.2-sol'}})
+  await p.createNamed('提炼角色温度兼容验收')
   p.current.script={...p.current.script,topic:'断桥试剑',content:draft,playReady:true}
+  p.setAgentState({...p.current.agentState,sharedConstraints:'共享约束验收：服装朴素，保留原文对白与结局。',messages:[{id:'fixture-requirement',role:'user',engine:'api',content:'当前对话要求验收：保留米白外套。',createdAt:Date.now()}]})
   p.current.subjects=[{id:'old-linchuan',name:'林川',kind:'person',description:'旧设定',designSheetAssetId:'existing-sheet',sheetPrompt:'【16:9】林川，米白外套，保留“川”字衣扣。四视图：1. 面部特写 2. 全身正面 3. 全身侧面 4. 全身背面，纯白背景（#FFFFFF）。'},{id:'old-swords',name:'双剑',kind:'other',description:'旧错误分类'}]
   p.addCanvasNode({id:'script',type:'script',position:{x:0,y:0},status:'idle',data:{label:'完整剧本'}})
   p.addCanvasNode({id:'keep-custom',type:'imageGen',position:{x:850,y:0},status:'idle',data:{label:'已有节点'}})
@@ -106,6 +109,10 @@ try {
   const {useProjectStore}=await import('/src/stores/index.ts');const p=useProjectStore();await p.save()
   return {subjects:p.current.subjects,props:p.current.props,nodes:p.current.canvas.nodes,content:p.current.script.content,shots:p.current.shots,direction:p.current.script.assetArtDirection}
  })
+ const activity=await page.evaluate(async()=>{const {useProjectStore}=await import('/src/stores/index.ts');return useProjectStore().current.agentState})
+ assert.equal(activity.workflows.length,1);assert.equal(activity.workflows[0].status,'success')
+ assert.equal(activity.messages.filter(m=>m.workflow).length,2);assert.match(activity.messages.at(-1).content,/已保存 10 个角色/);assert(activity.messages.at(-1).canvasResults.length)
+ for(const request of requests) {const input=JSON.stringify(request.body.input);assert(input.includes('共享约束验收'));assert(input.includes('当前对话要求验收'))}
  assert.equal(requests.length,3) // Temperature negotiation, joint classification, shared art design.
  assert.equal(requests[0].body.temperature,0.25)
  assert(requests.slice(1).every(r=>r.body.temperature===undefined))
@@ -137,6 +144,8 @@ try {
  }
  assert(saved.subjects.some(s=>s.name==='林川'));assert.equal(saved.script.content,draft)
  assert(!saved.subjects.some(s=>s.name==='双剑'));assert(saved.props.some(p=>p.name==='双剑'))
+ // Changed shared requirements invalidate the roster/design caches before explicit re-extraction.
+ await page.evaluate(async()=>{const {useProjectStore}=await import('/src/stores/index.ts');const p=useProjectStore();p.setAgentState({...p.current.agentState,sharedConstraints:p.current.agentState.sharedConstraints+' 复提时保持朴素服装。'});await p.save()})
  // A missing props array must trigger repair rather than save a partial classification.
  await page.locator('.sdoc').getByRole('button',{name:'提炼角色',exact:true}).first().click()
  for(let attempt=0;attempt<600&&requests.length<6;attempt++)await new Promise(resolve=>setTimeout(resolve,50))

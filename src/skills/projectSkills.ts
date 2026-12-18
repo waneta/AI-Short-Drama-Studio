@@ -28,7 +28,7 @@ export function nextProjectSkillVersion(version?: string) {
 }
 
 const playbookNames: Record<string, string> = {
-  workflow: '剧流制作流程',
+  workflow: 'Mesa制作流程',
   'canvas': '画布操作',
   'cinematic-director-zh': '电影镜头导演',
   'impact-frame-studio': '冲击帧工坊',

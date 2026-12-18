@@ -1,6 +1,6 @@
 /** MiniMax H3 提示词：按素材用途选择基础三字段或参考六字段；台词只进 <d>。 */
 
-import { ambientVideoPrompt } from './videoSpeechPolicy'
+import { ambientVideoPrompt, stripVideoSpeechControl } from './videoSpeechPolicy'
 import writingGuide from '@/skills/h3-prompt-writing.md?raw'
 import type { AspectRatio, Shot } from '@/types'
 import { englishOrOmit, h3NameMap, h3UniqueName } from '@/utils/h3Names'
@@ -695,7 +695,7 @@ export function composeH3VideoPrompt(input: H3PromptInput): string {
     bindings.push(lines.splice(start, end - start).join('\n'))
     return lines.filter(line => line.trim() !== '【资产绑定结束】').join('\n')
   }).filter(Boolean).join('\n\n')
-  const source = stripAlignment(stripFrameLead(action)).replace(/【人声控制：(后期TTS|H3出镜对白|H3画外口播|无口播)】[\s\S]*?【剧流人声控制结束】/g, '').trim()
+  const source = stripVideoSpeechControl(stripAlignment(stripFrameLead(action))).trim()
   const ref = isRef2VA(input)
   const previous = (field: string) => extractField(source,field)
   const structured = previous('detailed_description') || previous('integrated_multimodal_description')

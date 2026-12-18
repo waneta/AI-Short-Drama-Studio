@@ -39,6 +39,7 @@ export function protectedResourceAssets(projects: Project[], assets: Asset[], de
   }
   // Includes outputs imported/copied into the shared library and references across projects.
   for (const asset of assets) {
+    if (asset.seriesArchive) protectedIds.add(asset.id)
     if (deleting?.assets.has(asset.id)) continue
     asset.generation?.promptReferences?.forEach(ref => protectedIds.add(ref.assetId))
     asset.generation?.referenceAudios?.forEach(ref => { if (ref.assetId) protectedIds.add(ref.assetId) })

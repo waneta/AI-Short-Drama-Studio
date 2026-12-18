@@ -20,7 +20,23 @@ async function main(){
  const [{useProjectStore,useSettingsStore,useAssetsStore,useScriptsStore},runner,{runAssistantTurn},{generateFinalCut},{buildSpeechWorkflow},{generatePlay,generateStoryboard,storyboardToShots},{appendAgentMessage,patchAgentTask},{decisionSummary},{runningNodeIds},{onCanvasActivity,setCanvasControls}]=await Promise.all([
  import('@/stores'),import('@/services/canvas/runner'),import('@/services/assistant/codexEngine'),import('@/services/canvas/exportFinal'),import('@/services/canvas/speechWorkflow'),import('@/services/ai'),import('@/services/canvas/taskStore'),import('@/services/assistant/decision'),import('@/services/canvas/jobs'),import('@/services/canvas/canvasBridge')])
  setActivePinia(createPinia())
- const settings=useSettingsStore();await settings.ensureHydrated();settings.config=input.settings
+ const settings=useSettingsStore();await settings.ensureHydrated()
+ if(input.operation==='knowledge.analyze'){
+  // No project creation, asset reads or project writes for a book-only task.
+  settings.config={...settings.config,...input.settings}
+  let progress='正在核对原著与已完成批次'
+  const beat=async()=>{const state=await workerRequest('heartbeat',{nodes:[],progress});if(state.cancelled)controller.abort()}
+  heartbeat=setInterval(()=>void beat().catch(()=>{}),1000)
+  await beat()
+  const {executeAnalysis}=await import('@/services/knowledge/analysisRun')
+  const result=await executeAnalysis(input.args[0],controller.signal,message=>{
+   progress=message;workerEvent('progress',{message})
+  },beat)
+  await flushWorkerEvents()
+  await workerRequest('complete',{ok:true,result})
+  return
+ }
+ settings.config=input.settings
  localStorage.setItem('juliu-codex-browser-id',input.clientId)
  const project=useProjectStore();project.current=input.project
  const {initializeWebWorkspace,seedProjectBase}=await import('@/services/storage/web');seedProjectBase(input.project);await initializeWebWorkspace()

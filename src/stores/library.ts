@@ -24,12 +24,15 @@ export const LIBRARY_PUBLIC_ID = 'public'
 export const useLibraryStore = defineStore('library', () => {
   const all = ref<Asset[]>([])
   const folders = ref<LibraryFolder[]>([])
+  const series = new Map<ID, Asset>()
   const urlCache = new Map<ID, string>()
   const ensureFolderJobs = new Map<string, Promise<LibraryFolder>>()
 
   async function refresh() {
     const [assets, list] = await Promise.all([listLibraryAssets(), listLibraryFolders()])
-    all.value = assets
+    series.clear()
+    for (const a of assets) if (a.seriesArchive) series.set(a.id, a)
+    all.value = assets.filter(a => !a.seriesArchive)
     folders.value = list.sort((a, b) => a.createdAt - b.createdAt)
   }
 
@@ -133,7 +136,7 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   function getMeta(id: ID): Asset | undefined {
-    return all.value.find((a) => a.id === id)
+    return all.value.find((a) => a.id === id) || series.get(id)
   }
 
   async function remove(id: ID) {

@@ -39,6 +39,7 @@ import StudioSidebar from '@/components/canvas/StudioSidebar.vue'
 import StudioWorkspaceHeader from '@/components/canvas/StudioWorkspaceHeader.vue'
 import CanvasGuide from '@/components/canvas/CanvasGuide.vue'
 import NodeInspector from '@/components/canvas/NodeInspector.vue'
+import { projectWork, getStoryContext } from '@/services/knowledge/context'
 import CanvasToolbarIcon from '@/components/canvas/CanvasToolbarIcon.vue'
 import CanvasActivityRail from '@/components/canvas/CanvasActivityRail.vue'
 import CanvasViewportToolbar from '@/components/canvas/CanvasViewportToolbar.vue'
@@ -455,6 +456,31 @@ const selected = computed<CanvasNode | null>(() => {
 })
 const selectedId = ref<string | null>(null)
 
+const KnowledgePanel = defineAsyncComponent(()=>import('@/components/canvas/KnowledgePanel.vue'))
+const knowledgeNode=ref('')
+const knowledgeLinked=ref(false)
+provide('knowledge-linked',knowledgeLinked)
+provide('open-knowledge-panel',(id:string)=>{knowledgeNode.value=id})
+watch(()=>project.current?.id, async id=>{
+  knowledgeNode.value=''
+  knowledgeLinked.value=false
+  if(!id) return
+  try {
+    const work=await projectWork(id)
+    if(project.current?.id===id)knowledgeLinked.value=!!work
+  } catch { /* The reference dialog reports connection errors on demand. */ }
+},{immediate:true})
+
+// Wait for selection to settle. Local search only, never calls a writing model.
+watch([knowledgeLinked,selectedId,()=>project.current?.id],([linked,node,id],_,onCleanup)=>{
+  if(!linked||!id)return
+  const timer=setTimeout(()=>{
+    const p=project.current
+    if(p?.id===id&&!knowledgeNode.value)void getStoryContext(p,node||'script').catch(()=>{})
+  },500)
+  onCleanup(()=>clearTimeout(timer))
+},{immediate:true})
+
 const studioSidebar = ref<InstanceType<typeof StudioSidebar>>()
 const editing = useCanvasEditing({
   select: ids => { selectedId.value = ids.length === 1 ? ids[0] : null },
@@ -518,6 +544,13 @@ onMounted(async () => {
   setCanvasSelect((nodeId) => {
     selectedId.value = nodeId
   })
+  const {productionProject,productionNode}=router.currentRoute.value.query
+  if(productionProject===project.current.id&&typeof productionNode==='string'){
+    if(project.current.canvas?.nodes.some(n=>n.id===productionNode)){
+      await editing.choose([productionNode])
+      revealCanvas(productionNode)
+    }else toast.warn('原镜头节点已变化，请核对当前画布。')
+  }
   window.addEventListener('keydown', onConnectionKey)
   window.addEventListener('resize', clampAgentToViewport)
 })
@@ -961,11 +994,13 @@ function goClassic() {
     }"
     @pointerdown="closeWorkspaceMenu"
   >
+    <KnowledgePanel v-if="knowledgeNode && project.current" :node-id="knowledgeNode" @close="knowledgeNode=''" />
     <StudioWorkspaceHeader
       class="studio-workspace-header"
       :class="{ 'panel-open': sidebarOpen }"
       @home="router.push('/')"
     >
+      <button type="button" class="kb-header" title="查看本次引用与改稿依据" @click="knowledgeNode=selectedId || 'script'">{{ knowledgeLinked?'本次引用':'关联作品' }}</button>
       <button class="icon-btn" type="button" title="设置" aria-label="设置" @click="openSettings"><CanvasToolbarIcon name="settings" /></button>
       <details ref="workspaceMenu" class="workspace-menu" @keydown.esc.stop.prevent="workspaceMenu && (workspaceMenu.open = false)">
         <summary class="icon-btn" title="更多工作区操作" aria-label="更多工作区操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
@@ -1231,6 +1266,8 @@ function goClassic() {
 .studio > .studio-sidebar { grid-column:2; grid-row:1; padding-top:46px; }
 .studio > .body { grid-column:3; grid-row:1; min-width:0; }
 .agent-dock-host { grid-column:4; grid-row:1; position:relative; min-width:0; min-height:0; border-left:1px solid var(--color-border-strong); background:var(--color-bg-1); }
+.kb-header {font:inherit;font-size:12px;padding:4px 7px;flex:none;border:0;border-radius:7px;background:var(--color-bg-2);color:var(--color-text-2);cursor:pointer}
+.kb-header:hover{color:var(--color-accent)}
 .studio-workspace-header {
   position: absolute;
   z-index: 35;

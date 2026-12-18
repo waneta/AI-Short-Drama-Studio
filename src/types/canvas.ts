@@ -125,7 +125,7 @@ export interface CanvasNode {
     directorChat?: DirectorChat
     previsSource?: { directorId: string; cameraId: string; destination: string; draftId: string }
     lookSubjectId?: string
-    lookRole?: 'portrait' | 'body' | 'expression' | 'turnaround'
+    lookRole?: 'portrait' | 'body' | 'expression' | 'turnaround' | 'costume' | 'accessory'
     subjectId?: string
     propId?: string
     sceneId?: string

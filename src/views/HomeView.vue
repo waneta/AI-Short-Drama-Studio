@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SeriesShelf from '@/components/knowledge/SeriesShelf.vue'
 import { BRAND } from '@/config/brand'
 import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -24,7 +25,7 @@ const covers = ref<Record<string, string>>({})
 const library = useLibraryStore()
 const libUrls = ref<Record<string, string>>({})
 const libUploading = ref(false)
-const homeTab = ref<'projects' | 'library'>('projects')
+const homeTab = ref<'projects' | 'library' | 'series'>('projects')
 const libFolderId = ref(LIBRARY_PUBLIC_ID)
 const libSelected = ref<Set<string>>(new Set())
 const libMoveTarget = ref(LIBRARY_PUBLIC_ID)
@@ -402,8 +403,8 @@ async function moveSelectedLibrary() {
       <div class="hero-content">
         <div class="hero-heading">
           <div class="brand-identity">
-            <img class="brand-mark" :src="BRAND.mark" alt="" width="48" height="48" />
-            <div>
+            <img class="brand-mark" :src="BRAND.mark" alt="" width="56" height="56" />
+            <div class="brand-copy">
               <h1>{{ BRAND.name }}</h1>
               <p class="brand-positioning">{{ BRAND.positioning }}</p>
             </div>
@@ -424,6 +425,10 @@ async function moveSelectedLibrary() {
           <GradientButton v-if="false" size="lg" type="secondary" @click="router.push({ name: 'smart-speech', query: { new: '1' } })">
             <template #icon><HomeIcon name="mic" :size="18" /></template>
             智能口播
+          </GradientButton>
+          <GradientButton size="lg" type="ghost" title="系列作品、原著检索、分集与全剧定稿" @click="router.push('/knowledge')">
+            <template #icon><HomeIcon name="library" :size="18" /></template>
+            全剧知识库
           </GradientButton>
           <GradientButton
             size="lg"
@@ -495,12 +500,13 @@ async function moveSelectedLibrary() {
             资产库
             <em>{{ library.all.length }}</em>
           </button>
+          <button type="button" role="tab" :class="{on:homeTab==='series'}" :aria-selected="homeTab==='series'" @click="homeTab='series'">系列作品</button>
         </div>
         <div v-if="homeTab === 'projects'" class="filter">
           <HomeIcon class="search-icon" name="search" :size="17" />
           <input v-model="search" class="search" type="search" aria-label="搜索项目" placeholder="搜索项目名称或主题" />
         </div>
-        <button v-else type="button" class="lib-upload" :disabled="libUploading" @click="uploadLibraryImages('image')">
+        <button v-else-if="homeTab==='library'" type="button" class="lib-upload" :disabled="libUploading" @click="uploadLibraryImages('image')">
           <HomeIcon name="upload" :size="16" />
           {{ libUploading ? '上传中…' : `上传到${currentFolderLabel}` }}
         </button>
@@ -552,6 +558,7 @@ async function moveSelectedLibrary() {
       </div>
       </div>
 
+      <SeriesShelf v-else-if="homeTab==='series'"/>
       <div v-else class="lib-layout">
         <aside class="lib-side">
           <div class="lib-side-title">分类</div>
@@ -710,16 +717,37 @@ display: flex;
   margin-bottom: 30px;
 }
 .brand-identity {
-display: flex; align-items: center; gap: 13px; min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
 }
 .brand-mark {
-width: 42px; height: 42px; flex-shrink: 0;
+  display: block;
+  width: 56px;
+  height: 56px;
+  flex-shrink: 0;
+}
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
 .brand-identity h1 {
-margin: 0; color: #f0f0f3; font-size: 24px; font-weight: 600; letter-spacing: -0.6px; line-height: 1.35;
+  margin: 0;
+  color: #f0f0f3;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.6px;
+  line-height: 32px;
 }
 .brand-positioning {
-margin: 5px 0 0; color: #8d929f; font-size: 11px; letter-spacing: 1px;
+  margin: 0;
+  color: #8d929f;
+  font-size: 12px;
+  letter-spacing: 1px;
+  line-height: 18px;
 }
 .brand-slogan { text-align: right; flex-shrink: 0; }
 .brand-slogan span {
@@ -931,11 +959,11 @@ display: grid;
 .proj:hover .proj-cover, .proj:focus-within .proj-cover { opacity: .82; }
 .proj-info { position: absolute; left: 16px; right: 16px; bottom: 14px; z-index: 1; display: flex; flex-direction: column; gap: 7px; }
 .proj-name {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  display: block;
+  min-width: 0;
   overflow: hidden;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: #f0f2f8;
   font-size: 16px;
   font-weight: 550;
@@ -1599,10 +1627,10 @@ display: grid;
     padding: 28px 0 24px;
   }
   .container { padding: 22px 16px 36px; }
-  .brand-identity { gap: 10px; }
-  .brand-identity h1 { font-size: 22px; }
-  .brand-mark { width: 42px; height: 42px; }
-  .brand-positioning { font-size: 11px; letter-spacing: 0.6px; }
+  .brand-identity { gap: 12px; }
+  .brand-identity h1 { font-size: 23px; line-height: 28px; }
+  .brand-mark { width: 48px; height: 48px; }
+  .brand-positioning { font-size: 11px; line-height: 16px; letter-spacing: 0.6px; }
   .hero-actions { gap: 8px; margin-bottom: 22px; }
   .hero-actions :deep(.grad-btn) { padding-inline: 12px; }
   .hero-actions :deep(.home-create) { min-width: 108px; margin-right: 0; }

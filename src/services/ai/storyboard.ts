@@ -86,6 +86,8 @@ export interface StoryboardInput {
   existingAssetExtraction?: import('@/types').AssetExtractionCheckpoint
   existingProps?: StoryProp[]
   existingSubjects?: Subject[]
+  /** Fingerprint of the task's frozen creative requirements, used to invalidate saved extraction stages. */
+  sharedContextKey?: string
   existingAssetArtDirection?: import('@/types').AssetArtDirection
   existingScenes?: Scene[]
   /** 原创电影章节：按场次/蒙太奇拆，不压成短视频口播表。 */
@@ -955,7 +957,7 @@ async function realStoryboard(
 同一人全片同一套外貌：名字、年龄、发型、衣服、配饰不要变着写。`
 
   const rosterKey = input.mode === 'extract' && (input.extractStartAt || 'subjects') === 'subjects'
-    ? await assetInputKey({version:1,content:input.content?.trim(),topic:input.topic,style:input.style,keywords:input.keywords,images:input.productImages||[],skill:input.skillPrompt||'',model:resolvePlayModel(input)||getLlmConfig().model,endpoint:getLlmConfig().baseUrl}) : ''
+    ? await assetInputKey({version:1,content:input.content?.trim(),topic:input.topic,style:input.style,keywords:input.keywords,images:input.productImages||[],skill:input.skillPrompt||'',sharedContext:input.sharedContextKey || '',model:resolvePlayModel(input)||getLlmConfig().model,endpoint:getLlmConfig().baseUrl}) : ''
   const cachedRoster = rosterKey && input.existingAssetExtraction?.version===1 && input.existingAssetExtraction.inputKey===rosterKey ? input.existingAssetExtraction : undefined
   let referenceAnalysis = cachedRoster?.referenceAnalysis || ''
   if (referenceAnalysis) productNote += `\n\n【视觉工具识别结果（只作事实依据）】\n${referenceAnalysis}`
@@ -1130,7 +1132,7 @@ ${stylePriority}
       }
       const checkpoint:import('@/types').AssetExtractionCheckpoint={version:1,inputKey:rosterKey,subjects:JSON.parse(JSON.stringify(facts.subjects)),props:JSON.parse(JSON.stringify(facts.props)),referenceAnalysis}
       const fixedDirection=hasAssetDirection(input.existingAssetArtDirection)?input.existingAssetArtDirection:undefined
-      const context=(direction?:import('@/types').AssetArtDirection)=>({style:assetStyleBrief({content:play,style:input.style,topic:input.topic})||styleCn,direction,referenceAnalysis:productNote,images:input.productImages||[],skill:input.skillPrompt||''})
+      const context=(direction?:import('@/types').AssetArtDirection)=>({style:assetStyleBrief({content:play,style:input.style,topic:input.topic})||styleCn,direction,referenceAnalysis:productNote,images:input.productImages||[],skill:input.skillPrompt||'',sharedContext:input.sharedContextKey || ''})
       const prepared=await prepareAssetDesigns(facts.subjects,facts.props,input.existingSubjects||[],input.existingProps||[],context(fixedDirection),play)
       let subjects=prepared.subjects,props=prepared.props
       // Publish and save the roster before waiting for the expensive design request.

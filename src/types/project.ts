@@ -20,6 +20,8 @@ export type ID = string
 export type AgentAutonomy = 'assist' | 'gated' | 'autopilot'
 
 export interface AgentChatMessage {
+  /** Project activity is shared by API and Codex within its originating conversation. */
+  workflow?: { id: string; phase: 'request' | 'result' }
   taskId?: string
   decision?: import('@/services/assistant/decision').DecisionRecord
   trace?: import('@/services/canvas/agentTrace').TraceRow[]
@@ -62,7 +64,24 @@ export interface AgentTaskRecord {
   finishedAt?: number
 }
 
+export interface ProductionDecision {
+  id: string
+  key: string
+  label: string
+  value: string
+  scope: 'project' | 'node'
+  nodeId?: string
+  active: boolean
+  source: {kind: 'chat' | 'answer'; id: string; excerpt: string}
+  updatedAt: number
+}
+
 export interface AgentWorkspaceState {
+  /** Automatically captured, source-linked user decisions. Script/node facts remain live. */
+  productionDecisions?: ProductionDecision[]
+  /** Legacy manually saved requirements, retained for compatibility; new UI is automatic. */
+  sharedConstraints?: string
+  workflows?: AgentWorkflowRun[]
   apiHistoryRevision?: number
   autonomy: AgentAutonomy
   messages: AgentChatMessage[]
@@ -73,6 +92,27 @@ export interface AgentWorkspaceState {
   activeConversationId?: ID
   conversations?: AgentConversation[]
   skills?: ProjectSkill[]
+}
+
+export interface AgentWorkflowRun {
+  id: string
+  projectId: string
+  conversationId: string
+  nodeId: string
+  label: string
+  engine: 'api' | 'codex'
+  model?: string
+  status: 'running' | 'success' | 'failed' | 'cancelled'
+  /** Frozen input for recovery and auditing; never includes model settings or credentials. */
+  context: string
+  /** Frozen references used by this operation and any retry. */
+  knowledge?: string
+  knowledgeWorkId?: string
+  /** Only requirements affect extraction caches; activity summaries must not invalidate them. */
+  contextKey?: string
+  startedAt: number
+  finishedAt?: number
+  summary?: string
 }
 
 export interface AgentConversation {
@@ -614,8 +654,21 @@ export interface Scene {
   propSheetPrompt?: string
 }
 
+/** Project text engine and model choices; never stores connection secrets. */
+export interface ProjectAiConfiguration {
+  assistantEngine: 'api' | 'codex'
+  llmProfileId: string
+  llmModel: string
+  codexModel: string
+  codexEffort: string
+}
+
 /** 完整项目 */
 export interface Project {
+  /** Local edit audit, separate from the published series bible and agent memory. */
+  knowledgeEdits?: Array<{createdAt:number; nodeId:string; workId:string; revision:number; range:[number,number];promptVersionId?:string
+    instruction:string; original:string; result:string; evidence:string}>
+  aiConfiguration?: ProjectAiConfiguration
   resourceHistories?: Record<string, ResourceHistory>
   /** Fixed references are scoped to the consuming resource, never the source. */
   resourcePins?: Record<string, Record<string, ResourcePin>>

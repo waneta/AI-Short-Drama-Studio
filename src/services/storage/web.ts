@@ -15,7 +15,7 @@ const clone=<T>(value:T):T=>JSON.parse(JSON.stringify(value))
 async function response(route:string,body?:unknown,method=body===undefined?'GET':'POST'){
   let result:Response
   try{result=await fetch(prefix+route,{method,headers:{...header,...(body!==undefined&&!(body instanceof Blob)?{'Content-Type':'application/json'}:{})},...(body===undefined?{}:{body:body instanceof Blob?body:JSON.stringify(body)})})}
-  catch{throw Error('无法连接本机项目存储，请确认剧流 Web 服务已启动后重试')}
+  catch{throw Error('无法连接本机项目存储，请确认Mesa Web 服务已启动后重试')}
   if(!result.ok){const info=await result.json().catch(()=>({}));throw Error(info.error||'本机项目存储暂不可用')};return result
 }
 async function request<T>(route:string,body?:unknown):Promise<T>{return(await response(route,body)).json()}

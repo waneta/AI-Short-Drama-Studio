@@ -24,12 +24,15 @@ import https from 'node:https'
 import { PiAgentRuntime } from '../scripts/pi-agent/runtime'
 import { adoptLegacyAgent } from '../scripts/workspaces/agent'
 import { Serial } from '../scripts/workspaces/files'
+import { knowledgeRequest } from '../scripts/workspaces/knowledge'
+import { registerTeamWorkspaceIpc } from './teamWorkspace'
 import { registerPiAgentIpc } from '../scripts/pi-agent/electron'
 import { closeAppDb, getDbPath, kvGet, kvSet, openAppDb } from './sqlite'
 
 // Keep the existing profile after the public product/package rename.
 // Electron installations may have used either the product name or package name.
-const legacyProfileNames = app.isPackaged ? ['剧流 Studio', 'ai-cut'] : ['ai-cut', '剧流 Studio']
+const legacyProductName = '\u5267\u6d41 Studio'
+const legacyProfileNames = app.isPackaged ? [legacyProductName, 'ai-cut'] : ['ai-cut', legacyProductName]
 const legacyProfile = legacyProfileNames.map(name => path.join(app.getPath('appData'), name))
   .find(directory => existsSync(directory))
 if (legacyProfile) app.setPath('userData', legacyProfile)
@@ -435,6 +438,8 @@ function resolveAppIcon() {
   return undefined
 }
 
+const personalWindows=new WeakSet<Electron.WebContents>()
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1540,
@@ -455,6 +460,7 @@ function createWindow() {
     }
   })
 
+  personalWindows.add(win.webContents)
   const sendMax = () => {
     win.webContents.send('window:maximized', win.isMaximized())
   }
@@ -514,6 +520,8 @@ app.whenReady().then(async () => {
     }
   })
 
+  registerTeamWorkspaceIpc(ipcMain,personalWindows)
+  ipcMain.handle('desktop:knowledge', (_event, request) => knowledgeRequest(currentRoot(), request))
   ipcMain.handle('desktop:getRoot', async () => {
     const root = currentRoot()
     await ensureDir(root)

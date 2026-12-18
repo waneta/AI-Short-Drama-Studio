@@ -32,6 +32,7 @@ import type { AgentAttachment } from '@/services/canvas/attachments'
 import type { TraceRow, TraceStatus } from '@/services/canvas/agentTrace'
 import type { AgentAutonomy, AgentTaskRecord, AspectRatio, CanvasNode } from '@/types'
 import AgentMemoryPanel from './AgentMemoryPanel.vue'
+import ProjectConstraints from './ProjectConstraints.vue'
 import AgentRichText from './AgentRichText.vue'
 import AgentTraceList from './AgentTraceList.vue'
 import DirectorIcon from './DirectorIcon.vue'
@@ -514,6 +515,7 @@ function savedCodexPage(): CodexPage {
   try {
     const page = localStorage.getItem(`juliu:codex-page:${project.current?.id}`)
     if (page === 'canvas') return page
+    if (!page && getAgentState().messages.some(m=>m.workflow)) return 'chat'
     return page === 'chat' && getAgentState().messages.length ? 'chat' : 'home'
   } catch { return 'home' }
 }
@@ -1391,6 +1393,7 @@ async function sendText(text: string, queued?:QueuedText, recovery?:AgentTaskRec
     if (!classicCodex.value && inConversation()) restoreFeed()
   } finally {
     localBusy.value = false
+    if (inConversation() && getAgentState().messages.some(m=>m.workflow)) restoreFeed()
     thinking.value = false
     trace.value = []
     controller = null
@@ -1421,7 +1424,11 @@ async function resumePendingChat() {
   } finally { restoringChat = false }
 }
 watch([conversationId, () => project.current?.id], () => { void nextTick().then(resumePendingChat) })
-watch(()=>project.current?.agentState?.messages,()=>{if(executorEnabled()&&!localBusy.value&&!classicCodex.value)void nextTick().then(restoreFeed)})
+watch(()=>project.current?.agentState?.messages,(messages,previous)=>{
+  if (localBusy.value) return
+  if (codexHome.value && messages?.some(m=>m.workflow && !previous?.some(old=>old.id === m.id))) codexPage.value = 'chat'
+  void nextTick().then(restoreFeed)
+})
 
 function cancel() {
   if(remoteChatTask.value)void cancelBackgroundTask(remoteChatTask.value.id)
@@ -1648,6 +1655,8 @@ function visibleRows(rows: TraceRow[]) {
         <button type="button" class="head-btn minimize-btn" title="收起 AI 助手" aria-label="收起 AI 助手" @click="emit('close')"><svg viewBox="0 0 24 24" aria-hidden="true"><path :d="classicCodex ? 'M5 12h14' : 'm6 6 12 12M18 6 6 18'" /></svg></button>
       </div>
     </header>
+
+    <ProjectConstraints />
 
     <section v-if="multiSelection.length && !codexHome" class="target">
       <p class="k">当前选中 {{ multiSelection.length }} 个节点</p>

@@ -738,7 +738,11 @@ async function generateMockWithReferences(
   )
 }
 
-async function generateImageLocal(input: ImageGenInput, onProgress?: (msg: string) => void): Promise<ImageGenOutput> {
+import {verifySharedInputs} from '../knowledge/grantsApi'
+
+async function generateImageLocal(input: ImageGenInput, onProgress?: (msg: string) => void,
+  knowledgeInput?: GenerationRecord['knowledgeInput']): Promise<ImageGenOutput> {
+  if(knowledgeInput)await verifySharedInputs(knowledgeInput.workId,knowledgeInput.projectId,knowledgeInput.nodeId,knowledgeInput.used)
   const startedAt = performance.now()
   const cfg: ReturnType<typeof getImageConfig> = JSON.parse(JSON.stringify(imageConfig(input)))
   const graph = (() => { try { return JSON.parse(cfg.adapter?.workflowTemplate || '{}') } catch { return {} } })()
@@ -776,6 +780,12 @@ async function generateImageLocal(input: ImageGenInput, onProgress?: (msg: strin
   const request = { ...input, quality, ...size, h3Resolution: resolution, imageProfileId: cfg.id, model: input.model || cfg.model }
   resolvedImageConfigs.set(request, cfg)
   const record = generationRecord('image', cfg, request)
+  // Local-only. A resumed worker step returns its original evidence; never
+  // attach the current draft to an earlier, cached result on the caller side.
+  if(knowledgeInput){
+    record.knowledgeInput=knowledgeInput
+    record.promptVersionId=knowledgeInput.promptVersionId
+  }
   record.simulated = getAIMode() === 'mock'
   record.model = actual || request.model || cfg.model
   try {
@@ -790,4 +800,4 @@ async function generateImageLocal(input: ImageGenInput, onProgress?: (msg: strin
   } finally { resolvedImageConfigs.delete(request) }
 }
 
-export const generateImage = (...args: Parameters<typeof generateImageLocal>): ReturnType<typeof generateImageLocal> => workerStep('image',args[0],(_id,_submitted,signal) => generateImageLocal({...args[0],signal},args[1]),{paid:true,journal:true,signal:args[0].signal})
+export const generateImage = (...args: Parameters<typeof generateImageLocal>): ReturnType<typeof generateImageLocal> => workerStep('image',args[0],(_id,_submitted,signal) => generateImageLocal({...args[0],signal},args[1],args[2]),{paid:true,journal:true,signal:args[0].signal})

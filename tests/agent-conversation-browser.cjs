@@ -57,7 +57,7 @@ const content='已调整选中镜头的时长。\n| 镜头 | 台词与节拍 | �
     const {useSettingsStore,useProjectStore}=await import('/src/stores/index.ts')
     localStorage.setItem('aicut:guide:canvas','done')
     const p=useProjectStore(),s=useSettingsStore()
-    p.create('剧流会话布局验收')
+    p.create('Mesa会话布局验收')
     s.update({assistantEngine:'api'})
     s.patchLlm({baseUrl:'https://ui-fixture.invalid/v1',apiKey:'fixture',model:'deepseek-v4.1-flash'})
     s.addVideo({name:'验收视频接入',provider:'apimart',baseUrl:'https://media-fixture.invalid',apiKey:'fixture',workflowId:'fixture'})

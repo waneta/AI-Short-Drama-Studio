@@ -1,5 +1,6 @@
 import { executorEnabled,executorWorker } from '@/services/executor/protocol'
 import { extractionRuns } from '@/services/assistant/runRecovery'
+import { finishWorkflowState } from '@/services/assistant/workflowState'
 import { activeResourceRuns, assignResourceOutputs, ensureResourceHistory, nodeResourceTarget, resourceOutputs, resourceKey, resourcePinKey } from '@/services/canvas/resourceVersions'
 import type { NodePromptHistory } from '@/types/promptHistory'
 /**
@@ -13,6 +14,8 @@ import type { NodePromptHistory } from '@/types/promptHistory'
 import { defineStore } from 'pinia'
 import { ref, shallowRef, computed, watch, watchEffect, nextTick } from 'vue'
 import { useSettingsStore } from './settings'
+import { inferProjectAi } from '@/services/settings/projectAi'
+import { syncProductionPlan } from '@/services/assistant/productionPlan'
 import { normalizeProjectSkills } from '@/skills/projectSkills'
 import { syncProjectReferencePrompts } from '@/services/canvas/assetBindings'
 import { pinCanvasGenerationSettings } from '@/services/canvas/nodeGeneration'
@@ -104,6 +107,7 @@ function newProject(): Project {
   return {
     id: 'p_' + now.toString(36),
     name: '未命名项目',
+    aiConfiguration: useSettingsStore().newProjectAi(),
     script: null,
     shots: [],
     subjects: [],
@@ -124,6 +128,15 @@ function newProject(): Project {
 
 export const useProjectStore = defineStore('project', () => {
   const current = ref<Project | null>(null)
+  // Workers already receive frozen effective settings with the task payload.
+  if (!executorWorker()) watch(current, p => {
+    const settings = useSettingsStore()
+    settings.bindProjectAi(p, selection => {
+      if (current.value !== p || !p) return
+      p.aiConfiguration = selection
+      touch()
+    }, flushForUpdate)
+  }, { flush: 'sync' })
   // Bind all loaded/new nodes together before any per-node selector can change a default.
   watch(() => current.value?.canvas?.nodes, nodes => {
     if (nodes) pinCanvasGenerationSettings(nodes, useSettingsStore().config)
@@ -200,6 +213,8 @@ export const useProjectStore = defineStore('project', () => {
 
   /** 加载项目 */
   async function load(id: string) {
+    if (current.value && dirty.value) await flushForUpdate()
+    await useSettingsStore().ensureHydrated()
     const p = await loadProject(id)
     if (p) {
       // 兼容旧数据：缺字段补默认
@@ -244,6 +259,7 @@ export const useProjectStore = defineStore('project', () => {
         for (const attempt of history.attempts) if (attempt.status === 'pending') { attempt.status = 'cancelled'; attempt.finishedAt = Date.now(); attempt.error = '应用重新打开，任务已中断；已保存的结果仍保留，需要时手动重试。' }
       }
       p.agentState = {
+        ...p.agentState,
         apiHistoryRevision:p.agentState?.apiHistoryRevision ?? 0,
         autonomy: p.agentState?.autonomy ?? 'gated',
         messages: p.agentState?.messages ?? [],
@@ -255,6 +271,14 @@ export const useProjectStore = defineStore('project', () => {
         ),
         callBudget: p.agentState?.callBudget ?? 24
       }
+      if (!executorEnabled() && !executorWorker()) {
+        const resumable = extractionRuns().filter(r=>r.projectId === p.id && !r.done)
+        for (const run of p.agentState.workflows || []) {
+          if (run.status !== 'running' || resumable.some(r=>run.id.startsWith('workflow-' + r.id + '-'))) continue
+          p.agentState = finishWorkflowState(p.agentState,{...run,status:'cancelled',finishedAt:Date.now()},
+            run.label + '因页面或应用重新打开而中断；已保存成果保留，请核对画布后重试。')
+        }
+      }
       if (p.folderPath) setActiveProjectDir(p.folderPath)
       p.settings = alignSettingsSize({
         ...defaultSettings(),
@@ -264,8 +288,14 @@ export const useProjectStore = defineStore('project', () => {
           ...(p.settings?.captionStyle ?? {})
         }
       })
+      const syncedPlan = syncProductionPlan(p)
+      const migratedPlan = syncedPlan !== p.agentState
+      if (syncedPlan) p.agentState = syncedPlan
+      const migratedAi = !p.aiConfiguration
+      if (migratedAi) p.aiConfiguration = await inferProjectAi(p, useSettingsStore().defaultSettings())
       current.value = p
       dirty.value = false
+      if (migratedAi || migratedPlan) touch()
       rememberCurrent()
     }
   }
@@ -284,6 +314,7 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   async function createNamed(name: string): Promise<Project> {
+    await useSettingsStore().ensureHydrated()
     const p = create(name)
     if (isDesktop()) {
       const dir = await desktop().ensureProjectDir(p.name, p.id)
@@ -296,6 +327,7 @@ export const useProjectStore = defineStore('project', () => {
 
   /** Prepare a Web project without switching away from the current one until disk creation succeeds. */
   async function createInWorkspaceFolder(folderName: string, createFolder: boolean): Promise<Project> {
+    await useSettingsStore().ensureHydrated()
     if (isDesktop()) throw Error('请使用桌面项目目录选择器')
     if (current.value && dirty.value) await save()
     const p = newProject()
@@ -308,6 +340,8 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   async function openFromFolder(dir: string) {
+    if (current.value && dirty.value) await flushForUpdate()
+    await useSettingsStore().ensureHydrated()
     const p = await loadProjectFromDir(dir)
     if (!p) return
     p.canvas = p.canvas ?? emptyCanvas()
@@ -319,8 +353,14 @@ export const useProjectStore = defineStore('project', () => {
         ...(p.settings?.captionStyle ?? {})
       }
     })
+    const migratedAi = !p.aiConfiguration
+    if (migratedAi) p.aiConfiguration = await inferProjectAi(p, useSettingsStore().defaultSettings())
+    const syncedPlan = syncProductionPlan(p)
+    const migratedPlan = syncedPlan !== p.agentState
+    if (syncedPlan) p.agentState = syncedPlan
     current.value = p
     dirty.value = false
+    if (migratedAi || migratedPlan) touch()
     rememberCurrent()
     await refreshList()
   }
@@ -351,15 +391,6 @@ export const useProjectStore = defineStore('project', () => {
   function setProductionChapterIds(ids: ID[]) {
     if (!current.value) return
     current.value.productionChapterIds = [...new Set(ids)]
-    touch()
-  }
-
-  /** 用剧本名称作为项目标题 */
-  function applyPlayTitle(title?: string) {
-    if (!current.value) return
-    const name = (title || '').replace(/\s+/g, ' ').trim().slice(0, 48)
-    if (!name || current.value.name === name) return
-    current.value.name = name
     touch()
   }
 
@@ -567,7 +598,7 @@ export const useProjectStore = defineStore('project', () => {
 
   function setAgentState(state: AgentWorkspaceState) {
     if (!current.value) return
-    current.value.agentState = state
+    current.value.agentState = syncProductionPlan({...current.value,agentState:state})
     touch()
   }
 
@@ -579,7 +610,8 @@ export const useProjectStore = defineStore('project', () => {
       tasks: [],
       callBudget: 24
     }
-    current.value.agentState = { ...currentState, ...patch }
+    const state = { ...currentState, ...patch }
+    current.value.agentState = syncProductionPlan({...current.value,agentState:state})
     touch()
   }
 
@@ -934,7 +966,6 @@ export const useProjectStore = defineStore('project', () => {
     setChapters,
     setSelectedChapterIds,
     setProductionChapterIds,
-    applyPlayTitle,
     setShots,
     setSubjects,
     updateSubject,

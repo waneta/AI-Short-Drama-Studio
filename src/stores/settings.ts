@@ -5,7 +5,9 @@
  */
 
 import { defineStore } from 'pinia'
-import { ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
+import type { Project, ProjectAiConfiguration } from '@/types/project'
+import { aiSelection } from '@/services/settings/projectAi'
 import { applyStartupVideoProfile } from '@/services/settings/startupVideoProfile'
 import { applyStartupImageProfile, retireUninstalledImageProfiles } from '@/services/settings/startupImageProfile'
 import { repairImageEndpoint, repairImageProfiles } from '@/services/settings/repairImageProfiles'
@@ -531,7 +533,7 @@ function parseSettings(raw: string | null): AppSettings {
       codexEffort: typeof parsed.codexEffort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(parsed.codexEffort) ? parsed.codexEffort : '',
       theme: 'dark',
       aiMode: 'real',
-      llm: llm.active,
+      llm: { ...llm.active, model: parsed.activeLlmId === llm.activeId && savedLlm?.model ? savedLlm.model : llm.active.model },
       llms: llm.list,
       activeLlmId: llm.activeId,
       vision: vision.active,
@@ -572,6 +574,7 @@ function loadFromLocal(): AppSettings {
 }
 
 function writeLocal(v: AppSettings) {
+  if (typeof window !== 'undefined' && (window as any).__JULIU_EXECUTOR_WORKER__) return
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(v))
   } catch {
@@ -628,7 +631,47 @@ export const useSettingsStore = defineStore('settings', () => {
   }
   const initial = retireUninstalledImageProfiles(withImage, imageFallback)
   if (initial !== saved) writeLocal(initial)
-  const config = ref<AppSettings>(initial)
+  // Persist only Home defaults and the shared connection registry.
+  const defaults = ref<AppSettings>(initial)
+  const boundProject = shallowRef<Project | null>(null)
+  const projectScope = ref(true)
+  let projectChanged: ((selection: ProjectAiConfiguration) => void) | undefined
+  let flushProject: (() => Promise<void>) | undefined
+  const projectAiActive = computed(() => projectScope.value && !!boundProject.value?.aiConfiguration)
+  const config = computed<AppSettings>({
+    get() {
+      const base = defaults.value
+      const selection = projectAiActive.value ? boundProject.value!.aiConfiguration! : aiSelection(base)
+      const profile = base.llms.find(p => p.id === selection.llmProfileId)
+      return {
+        ...base,
+        assistantEngine: selection.assistantEngine,
+        codexModel: selection.codexModel,
+        codexEffort: selection.codexEffort,
+        activeLlmId: selection.llmProfileId,
+        // A removed connection must not silently use another project's provider.
+        llm: profile ? { ...asEndpoint(profile), model: selection.llmModel }
+          : { baseUrl: '', apiKey: '', model: selection.llmModel, models: [] }
+      }
+    },
+    set(value) {
+      if (!projectAiActive.value) { defaults.value = value; return }
+      const next = aiSelection(value)
+      if (JSON.stringify(next) !== JSON.stringify(boundProject.value!.aiConfiguration)) projectChanged?.(next)
+      const previous = defaults.value
+      defaults.value = { ...value, assistantEngine: previous.assistantEngine,
+        codexModel: previous.codexModel, codexEffort: previous.codexEffort,
+        activeLlmId: previous.activeLlmId, llm: previous.llm }
+    }
+  })
+  function bindProjectAi(project: Project | null, changed?: typeof projectChanged, flush?: typeof flushProject) {
+    boundProject.value = project
+    projectChanged = changed
+    flushProject = flush
+  }
+  function setProjectAiScope(active: boolean) { projectScope.value = active }
+  function newProjectAi(): ProjectAiConfiguration { return aiSelection(defaults.value) }
+  function defaultSettings(): AppSettings { return defaults.value }
   const persistPath = ref('')
   const diskReady = ref(false)
   const lastSavedAt = ref(0)
@@ -642,7 +685,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   watch(
-    config,
+    defaults,
     (v) => {
       writeLocal(v)
       if (skipDisk) return
@@ -677,14 +720,14 @@ export const useSettingsStore = defineStore('settings', () => {
         if (raw) {
           skipDisk = true
           if (!userEdited) {
-            config.value = retireUninstalledImageProfiles(repairImageProfiles(parseSettings(raw)), imageFallback)
-            writeLocal(config.value)
+            defaults.value = retireUninstalledImageProfiles(repairImageProfiles(parseSettings(raw)), imageFallback)
+            writeLocal(defaults.value)
           }
           skipDisk = false
-          await writeDisk(config.value)
+          await writeDisk(defaults.value)
           lastSavedAt.value = Date.now()
         } else {
-          await writeDisk(config.value)
+          await writeDisk(defaults.value)
           lastSavedAt.value = Date.now()
         }
       } catch (e) {
@@ -705,8 +748,8 @@ export const useSettingsStore = defineStore('settings', () => {
 
   if (typeof window !== 'undefined') {
     const flushOnLeave = () => {
-      writeLocal(config.value)
-      if (diskReady.value) void writeDisk(config.value)
+      writeLocal(defaults.value)
+      if (diskReady.value) void writeDisk(defaults.value)
     }
     window.addEventListener('beforeunload', flushOnLeave)
     document.addEventListener('visibilitychange', () => {
@@ -715,14 +758,21 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   async function flush() {
-    writeLocal(config.value)
-    await writeDisk(config.value)
+    if (projectAiActive.value) await flushProject?.()
+    writeLocal(defaults.value)
+    await writeDisk(defaults.value)
     lastSavedAt.value = Date.now()
   }
 
   function update(patch: Partial<AppSettings>) {
     touch()
-    config.value = { ...config.value, ...patch }
+    const next = { ...config.value, ...patch }
+    // Keep programmatic endpoint updates compatible with the shared registry.
+    if (patch.llm) {
+      next.llm = { ...config.value.llm, ...patch.llm }
+      next.llms = next.llms.map(profile => profile.id === next.activeLlmId ? { ...profile, ...next.llm } : profile)
+    }
+    config.value = next
   }
 
   function syncLlm(next: LlmProfile, list?: LlmProfile[]) {
@@ -765,7 +815,7 @@ export const useSettingsStore = defineStore('settings', () => {
     const id = config.value.activeLlmId
     const cur =
       config.value.llms.find((p) => p.id === id) || profileFromEndpoint(config.value.llm, '默认 LLM', id)
-    syncLlm({ ...cur, ...patch, models: uniq(patch.models ?? cur.models) })
+    syncLlm({ ...cur, ...config.value.llm, ...patch, models: uniq(patch.models ?? cur.models) })
   }
 
   function addLlm(seed: {
@@ -1199,6 +1249,11 @@ export const useSettingsStore = defineStore('settings', () => {
 
   return {
     config,
+    projectAiActive,
+    bindProjectAi,
+    setProjectAiScope,
+    newProjectAi,
+    defaultSettings,
     persistPath,
     diskReady,
     lastSavedAt,

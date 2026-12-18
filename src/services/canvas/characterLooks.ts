@@ -9,7 +9,11 @@ const sheets: { role: Role; label: string; ratio: AspectRatio; refs: Role[]; pro
   { role: 'turnaround', label: '转身图', ratio: '16:9', refs: ['portrait', 'body'], prompt: '五官与发型参考 @1，服装、鞋子与体态参考 @2。白底角色四视图，同一人物的正面、侧面、背面和四分之三侧面全身等高排列，无文字。' }
 ]
 
-export function createCharacterLook(project: Project, subject: Subject, name: string, portraitId?: string) {
+export function createCharacterLook(project: Project, subject: Subject, name: string, portraitId?: string, detailed=false) {
+  const selected= detailed ? sheets.concat([
+    {role:'costume', label:'服装细节',ratio:'2:3',refs:['body'],prompt:'依据 @1 的服装，展示衣领、袖口、布料与层次，保持纹样与色彩。'},
+    {role:'accessory',label:'配饰细节',ratio:'1:1',refs:['portrait','body'],prompt:'依据 @1 与 @2 的定妆，展示关键配饰的材质、扣合方式与佩戴位置。'}
+  ]) : sheets
   const label = [subject.name, name.trim()].join(' · ')
   if (!name.trim()) throw new Error('请输入造型名称')
   const graph = project.canvas ?? rebuildCanvasGraph(project)
@@ -18,13 +22,13 @@ export function createCharacterLook(project: Project, subject: Subject, name: st
   const group: CanvasNode = {
     id: crypto.randomUUID(), type: 'groupFrame',
     position: { x: origin?.position.x ?? 24, y: Math.max(0, ...roots.map(n => n.position.y + (n.data.height || 400))) + 72 },
-    data: { kind: 'custom', lookSubjectId: subject.id, label, width: 870, height: 925 }
+    data: { kind: 'custom', lookSubjectId: subject.id, label, width: detailed ? 1160 : 870, height: 925 }
   }
-  const ids = new Map(sheets.map(sheet => [sheet.role, crypto.randomUUID()]))
+  const ids = new Map(selected.map(sheet => [sheet.role, crypto.randomUUID()]))
   const source = graph.nodes.find(n => n.type === 'subject' && n.data.subjectId === subject.id)
-  const children: CanvasNode[] = sheets.map((sheet, i) => ({
+  const children: CanvasNode[] = selected.map((sheet, i) => ({
     id: ids.get(sheet.role)!, type: 'imageGen', parentGroupId: group.id, status: 'idle',
-    position: sheet.role === 'turnaround' ? { x: 147, y: 500 } : { x: 28 + i * 288, y: 58 },
+    position: sheet.role === 'turnaround' ? { x: detailed ? 28 : 147, y: 500 } : i>3 ? {x: i===4 ? 892 : 626, y:i===4 ? 58 : 500} : { x: 28 + i * 288, y: 58 },
     data: {
       label: label + ' · ' + sheet.label, lookRole: sheet.role, aspectRatio: sheet.ratio,
       ...(sheet.role === 'turnaround' ? { width: 576 } : {}),

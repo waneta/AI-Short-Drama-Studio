@@ -23,7 +23,11 @@ export function getAIMode(): AIMode {
 
 export function getLlmConfig() {
   const d = envDefaults().llm
-  const s = pick()?.llm
+  const settings = pick()
+  const s = settings?.llm
+  if (settings && !settings.llms.some(p => p.id === settings.activeLlmId)) {
+    return { baseUrl: '', apiKey: '', model: s?.model || '', adapter: undefined, provider: undefined }
+  }
   return {
     baseUrl: (s?.baseUrl || d.baseUrl).replace(/\/+$/, ''),
     apiKey: s?.apiKey || d.apiKey,

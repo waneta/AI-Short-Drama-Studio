@@ -400,7 +400,6 @@ async function applyToProject() {
     playReady: true,
     createdAt: prev?.createdAt ?? Date.now()
   })
-  project.applyPlayTitle(doc.title)
   project.setPlayApproved(false)
   await project.save()
   toast.success('已写入当前项目，可去提炼分镜')

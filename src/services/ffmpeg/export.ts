@@ -43,6 +43,8 @@ export interface ExportInput {
   /** 分镜级原声音轨决策；H3 自带对白/口播可强制保留，不受全局环境音开关影响 */
   sourceAudioMap?: Map<string, boolean>
   format?: 'mp4' | 'webm'
+  /** Actual duration of the file submitted to the concat demuxer, after trimming and fades. */
+  onClipDuration?: (id:string,seconds:number)=>void
   onProgress?: (msg: string) => void
 }
 
@@ -103,6 +105,8 @@ async function exportVideoInternal(input: ExportInput): Promise<Blob> {
       }
 
       const inExt = guessExt(media.blob.type, media.kind)
+      const isWebM = media.kind === 'video' && (inExt === 'webm' || (media.blob.size >= 4 &&
+        new DataView(await media.blob.slice(0,4).arrayBuffer()).getUint32(0) === 0x1a45dfa3))
       const inName = `clip_${i}_in.${inExt}`
       let outName = `clip_${i}.mp4`
       await writeFile(ffmpeg, inName, media.blob)
@@ -128,6 +132,7 @@ async function exportVideoInternal(input: ExportInput): Promise<Blob> {
       )
       await transcodeClip(ffmpeg, {
         kind: media.kind,
+        isWebM,
         inName,
         outName,
         duration,
@@ -187,6 +192,21 @@ async function exportVideoInternal(input: ExportInput): Promise<Blob> {
         concatName = fadeName
       }
       concatLines.push(`file '${concatName}'`)
+      if (input.onClipDuration && typeof ffmpeg.ffprobe === 'function') {
+        // The concat demuxer offsets each new file by the previous container's
+        // measured duration. Never change the encoded result to collect a trace.
+        const info = 'clip_' + i + '_duration.txt'
+        try {
+          // The bundled wasm ffprobe can return -1 even on a successful read.
+          // Each output file is fresh so the parsed value is authoritative.
+          await ffmpeg.ffprobe(['-v','error','-show_entries','format=duration',
+            '-of','default=noprint_wrappers=1:nokey=1',concatName,'-o',info])
+          const seconds = Number(await ffmpeg.readFile(info,'utf8'))
+          if (Number.isFinite(seconds) && seconds > 0) input.onClipDuration(clip.id,seconds)
+        } catch {
+          // Older local cores may not include ffprobe. Keep the command timeline.
+        }
+      }
 
       if (input.burnCaptions) {
         const text = (input.voiceoverMap.get(clip.shotId) ?? '').trim()
@@ -510,6 +530,7 @@ async function transcodeClip(
   ffmpeg: Parameters<typeof writeFile>[0],
   opts: {
     kind: 'video' | 'image'
+    isWebM: boolean
     inName: string
     outName: string
     duration: number
@@ -554,7 +575,20 @@ async function transcodeClip(
 
   // 口播成片已是 mp4：画面直通，音轨统一重编码，避免 wasm 里 1080p libx264 把内存打爆。
   // 音轨不能 -c copy：按时长裁切 AAC 会切到帧中间，拼起来几秒后就是电流声。
-  if (opts.speed === 1 && (keepAmbient || volume > 0.01)) {
+  // A WebM/VP9 stream cannot be copied behind H.264 stills with the concat
+  // demuxer. FFmpeg can report success but silently drop that whole shot.
+  if (opts.isWebM && opts.speed === 1 && (keepAmbient || volume > 0.01)) {
+    // Browser recorders commonly produce video-only WebM. Supply silence only
+    // when we can positively establish that this file has no audio track.
+    const info = inName + '.streams.txt'
+    await ffmpeg.ffprobe(['-v','error','-show_entries','stream=codec_type',
+      '-of','default=noprint_wrappers=1:nokey=1',inName,'-o',info])
+    const streams=String(await ffmpeg.readFile(info,'utf8')).trim().split(/\s+/)
+    if (streams.includes('audio') || !streams.includes('video')) {
+      await encodeKeepAudio(ffmpeg, inName, outName, duration, sourceIn, videoFilter, volume)
+      return
+    }
+  } else if (opts.speed === 1 && (keepAmbient || volume > 0.01)) {
     if (await remuxNormalizeAudio(ffmpeg, inName, outName, duration, sourceIn, volume)) {
       log('  画面直通，音轨已重采样为 AAC 44100 立体声')
       return
@@ -572,7 +606,7 @@ async function transcodeClip(
   }
 
   log(`  使用静音轨（已关闭保留环境音）`)
-  if (opts.speed === 1 && (await remuxVideoWithSilence(ffmpeg, inName, outName, duration, sourceIn))) {
+  if (!opts.isWebM && opts.speed === 1 && (await remuxVideoWithSilence(ffmpeg, inName, outName, duration, sourceIn))) {
     log('  画面直通 + 静音音轨，未重编码画面')
     return
   }

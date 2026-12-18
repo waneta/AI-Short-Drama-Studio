@@ -93,7 +93,7 @@ export async function generatePlannedStoryboard(input:PlannedInput,model:string,
   const beats=extractStoryBeats(input.content,input.existingSubjects,input.existingScenes),assets=assetInput(input),contextAssets=modelAssets(input),art=artInput(input)
   const sourceBeats=beats.map(({sourceStart,sourceEnd,...beat})=>beat)
   const durationPolicy=storyboardDurationPolicy(input.minShotDuration,maxDuration,input.allowedShotDurations,target)
-  const inputKey=await digest({version:'planned-storyboard-v2',script:input.content,topic:input.topic,assets:contextAssets,art,target,maxDuration,durationPolicy,model,skillPrompt:input.skillPrompt})
+  const inputKey=await digest({version:'planned-storyboard-v2',script:input.content,topic:input.topic,assets:contextAssets,art,target,maxDuration,durationPolicy,model,skillPrompt:input.skillPrompt,sharedContext:input.sharedContextKey})
   const options={model,signal:input.signal,skillPrompt:input.skillPrompt,maxTokens:Math.min(30000,Math.max(8000,beats.length*600))}
   let checkpoint:ShotPlanCheckpoint|undefined
   const saved=input.resumeShotPlan

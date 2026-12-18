@@ -1,18 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="tile" x1="8" y1="2" x2="54" y2="64" gradientUnits="userSpaceOnUse"><stop stop-color="#222A36"/><stop offset="1" stop-color="#111720"/></linearGradient>
-    <linearGradient id="terrain" x1="23" y1="23" x2="38" y2="46" gradientUnits="userSpaceOnUse"><stop stop-color="#7895BD"/><stop offset="1" stop-color="#3E657F"/></linearGradient>
-    <linearGradient id="summit" x1="25" y1="18" x2="39" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="#BDD6F4"/><stop offset="1" stop-color="#83BCCC"/></linearGradient>
-    <linearGradient id="rim" x1="9" y1="46" x2="55" y2="46" gradientUnits="userSpaceOnUse"><stop stop-color="#7C96D8"/><stop offset="0.5" stop-color="#B8E5ED"/><stop offset="1" stop-color="#6AAEBF"/></linearGradient>
+    <linearGradient id="tile" x1="8" y1="2" x2="57" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#242A40"/><stop offset="1" stop-color="#111521"/>
+    </linearGradient>
+    <linearGradient id="mesa" x1="12" y1="20" x2="53" y2="46" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B7A9FF"/><stop offset=".5" stop-color="#A5BEFF"/><stop offset="1" stop-color="#80E1EA"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="16" y1="51" x2="48" y2="51" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A796FF"/><stop offset="1" stop-color="#80E1EA"/>
+    </linearGradient>
   </defs>
-  <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#tile)" stroke="#D0DEFF" stroke-opacity=".08"/>
-  <path d="M8 42.5v3C8 50.2 18.7 54 32 54s24-3.8 24-8.5v-3" stroke="#6D8EA9" stroke-opacity=".4" stroke-width="1.25"/>
-  <ellipse cx="32" cy="42.5" rx="24" ry="8.5" fill="#93D3E9" fill-opacity=".035" stroke="#91B7D6" stroke-opacity=".55" stroke-width="1.25"/>
-  <path d="m14 41 3-9 2-6-3-2 5-7h16l6 4 3 4 1 8 4 8-9 4-10 1-8-3-6 1-4-3Z" fill="url(#terrain)"/>
-  <path d="m32 30 7-2 7-3 1 8 4 8-9 4-10 1V30Z" fill="#24485F" fill-opacity=".65"/>
-  <path d="m19 28-3-4 5-7h16l6 4 3 4-7 3-7 2-7-3-6 1Z" fill="url(#summit)"/>
-  <path d="m19 28-3-4 5-7h16l6 4 3 4-7 3-7 2-7-3-6 1Z" stroke="#E1F7FF" stroke-opacity=".8" stroke-width=".9" stroke-linejoin="round"/>
-  <path d="m23 22 3-2h9l5 4-8 3-5-2h-5l1-3Z" stroke="#E9FFFF" stroke-opacity=".5" stroke-width=".7" stroke-linejoin="round"/>
-  <path d="m17 33 5 2 5-1 6 3 7-2 7-3M15.5 38.5 22 41l5-1 6 3 9-2 7-3" stroke="#BCE7EF" stroke-opacity=".65" stroke-width=".85" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M8 42.5C8 47.2 18.7 51 32 51s24-3.8 24-8.5" stroke="url(#rim)" stroke-width="1.25" stroke-linecap="round"/>
+  <rect x="1" y="1" width="62" height="62" rx="17" fill="url(#tile)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="16.5" stroke="#C5CDFF" stroke-opacity=".14"/>
+  <path d="M12 44V20H23L32 32L41 20H52V44H42V33L32 46L22 33V44H12Z" fill="url(#mesa)"/>
+  <path d="M12 20H23L32 32V46L22 33L12 20Z" fill="#DCD3FF" fill-opacity=".22"/>
+  <path d="M41 20H52L42 33L32 46V32L41 20Z" fill="#F0FFFF" fill-opacity=".16"/>
+  <path d="M17 51H47" stroke="url(#edge)" stroke-opacity=".65" stroke-width="2" stroke-linecap="round"/>
 </svg>

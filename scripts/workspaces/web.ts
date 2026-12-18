@@ -7,6 +7,8 @@ import { open } from 'node:fs/promises'
 import { previsFile } from './previs'
 import { WorkspaceStore } from './store'
 import { WorkspaceImport } from './import'
+import { knowledgeRequest } from './knowledge'
+import { pgMarker } from './knowledgePg'
 const prefix='/__juliu-workspace'
 let instance:WorkspaceStore|undefined
 export function getWebWorkspaceStore(){return instance??=new WorkspaceStore(path.resolve(process.env.JULIU_WORKSPACE_DIR||'data/workspaces'))}
@@ -15,14 +17,17 @@ function local(req:IncomingMessage){
   try{const host=new URL('http://'+req.headers.host);return ['127.0.0.1','localhost','[::1]'].includes(host.hostname)&&(!req.headers.origin||new URL(req.headers.origin).origin===host.origin)}catch{return false}
 }
 const json=(res:ServerResponse,status:number,value:unknown)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value))}
-async function body(req:IncomingMessage){const chunks:Buffer[]=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>32*1024**2)throw Object.assign(Error('工作区记录超过 32 MB'),{status:413});chunks.push(Buffer.from(chunk))}return JSON.parse(Buffer.concat(chunks).toString('utf8'))}
+async function body(req:IncomingMessage,maxMiB=32){const chunks:Buffer[]=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>maxMiB*1024**2)throw Object.assign(Error('工作区记录超过 '+maxMiB+' MB'),{status:413});chunks.push(Buffer.from(chunk))}return JSON.parse(Buffer.concat(chunks).toString('utf8'))}
 export function workspaceMiddleware(store:WorkspaceStore){
   const imports=new WorkspaceImport(store,path.resolve(process.env.JULIU_AGENT_DATA_DIR||'data/juliu-agent-private'))
   return async(req:IncomingMessage,res:ServerResponse,next:()=>void)=>{
     if(!req.url?.startsWith(prefix+'/'))return next()
-    if(!local(req))return json(res,403,{error:'仅允许本机剧流页面访问工作区'})
+    if(!local(req))return json(res,403,{error:'仅允许本机Mesa页面访问工作区'})
     try{
+      if((await pgMarker(path.join(store.root,'_shared','knowledge')))?.team)
+        return json(res,403,{error:'请登录多人工作台访问此工作区。'})
       const url=new URL(req.url,'http://localhost'),route=url.pathname.slice(prefix.length),param=(name:string)=>url.searchParams.get(name)||'',get=req.method==='GET',post=req.method==='POST',put=req.method==='PUT'
+      if(post&&route==='/knowledge')return json(res,200,await knowledgeRequest(store.root,await body(req,160)))
       if(route==='/previs') return await previsFile(store,req,res,url,()=>body(req))
       if(get&&route==='/info')return json(res,200,await store.info())
       if(get&&route==='/project-folders')return json(res,200,await store.projectFolders())

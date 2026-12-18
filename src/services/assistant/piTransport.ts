@@ -10,7 +10,7 @@ async function request(route: string, input?: unknown, signal?: AbortSignal) {
   const response = await fetch('/__juliu-agent' + route, { method: input === undefined ? 'GET' : 'POST', headers, ...(input === undefined ? {} : { body: JSON.stringify(input) }), signal })
   if (!response.ok) {
     const body = await response.json().catch(() => ({}))
-    throw Error(body.error || 'Pi Agent 本机服务不可用，请重新启动剧流')
+    throw Error(body.error || 'Pi Agent 本机服务不可用，请重新启动Mesa')
   }
   return response
 }

@@ -31,7 +31,7 @@ async function launch() {
   script.value = node.value?.data.prompt || store.current.script?.content || ''
   try { await store.save() } catch (error) { message.value = String(error); return }
   open.value = true
-  message.value = '正在加载剧流白模编辑器…'
+  message.value = '正在加载Mesa白模编辑器…'
   startupTimer = setTimeout(() => {
     if (!ready.value)
       message.value = '白模编辑器尚未就绪，请检查浏览器的 WebGL 支持或重新打开。'

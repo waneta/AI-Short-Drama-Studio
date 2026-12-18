@@ -81,6 +81,7 @@ export async function saveLibraryAsset(asset: Asset, blob: Blob, thumbBlob?: Blo
   }
   const dir = await libraryDir()
   await ensureLibraryDirs(dir)
+  if ((await loadManifest(dir)).some(a => a.id === stored.id && a.seriesArchive)) throw Error('作品定稿不可覆盖')
   const ext = extOf(stored)
   const rel = `assets/${stored.kind === 'audio' ? 'audio' : stored.kind === 'video' ? 'videos' : 'images'}/${stored.id}.${ext}`
   const abs = await desktop().join(dir, rel)
@@ -133,6 +134,7 @@ export async function deleteLibraryAsset(id: string): Promise<void> {
   const dir = await libraryDir()
   const list = await loadManifest(dir)
   const meta = list.find((a) => a.id === id)
+  if (meta?.seriesArchive) throw Error('作品定稿受保护')
   if (meta?.fileRelPath) {
     await desktop().remove(await desktop().join(dir, meta.fileRelPath))
   }
@@ -187,6 +189,7 @@ export async function updateLibraryAssetMeta(
   const list = await loadManifest(dir)
   const idx = list.findIndex((a) => a.id === id)
   if (idx < 0) return undefined
+  if (list[idx].seriesArchive) throw Error('作品定稿受保护')
   const next = { ...list[idx] }
   if (patch.filename) next.filename = patch.filename
   if (patch.tags) next.tags = [...new Set(patch.tags.map(t => t.trim()).filter(Boolean))]

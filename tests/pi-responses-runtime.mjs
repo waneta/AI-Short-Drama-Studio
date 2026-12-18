@@ -136,7 +136,7 @@ try {
     assert(events.some(event=>event.type==='done'&&event.text==='Responses 已完成'),JSON.stringify(events))
     assert.equal(requests.at(-1).url,'/v1/responses');assert.equal(requests.at(-1).body.temperature,undefined)
     assert.equal(requests.at(-1).body.max_output_tokens,1600)
-    console.log('PASS 当前运行的剧流 Web 服务完成独立文本任务的温度参数协商（合成上游，无用户项目写入）')
+    console.log('PASS 当前运行的Mesa Web 服务完成独立文本任务的温度参数协商（合成上游，无用户项目写入）')
   }
   console.log('All Responses checks passed; synthetic local model, no external model calls')
 } finally {runtime.close();fixture.closeAllConnections();await new Promise(resolve=>fixture.close(resolve));await fs.rm(temp,{recursive:true,force:true})}

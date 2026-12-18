@@ -1,5 +1,7 @@
 import type { PiEvent, PiRunInput, PiToolResult } from './assistant/piProtocol'
 export type DesktopAPI = {
+  knowledge: (request: unknown) => Promise<unknown>
+  openTeamWorkspace: (address: string) => Promise<void>
   piAgentRun: (requestId: string, input: PiRunInput) => Promise<{accepted:boolean;runId?:string;token?:string}>
   piAgentCancel: (input: {runId:string;token:string}) => Promise<boolean>
   piAgentToolResult: (input: {runId:string;token:string;callId:string;result:PiToolResult}) => Promise<boolean>

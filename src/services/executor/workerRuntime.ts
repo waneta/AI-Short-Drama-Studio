@@ -1,6 +1,7 @@
 import { executorWorker } from './protocol'
 import { encodeValue,decodeValue } from './codec'
 let token='',taskId='',signal:AbortSignal|undefined
+export function executorTaskId() { return executorWorker() ? taskId : undefined }
 const pending=new Set<Promise<any>>()
 export function configureWorker(value:{token:string;taskId:string;signal:AbortSignal}) {token=value.token;taskId=value.taskId;signal=value.signal}
 export async function workerRequest(route:string,value?:any) {

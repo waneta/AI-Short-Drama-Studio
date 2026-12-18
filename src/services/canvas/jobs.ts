@@ -2,6 +2,7 @@ import { onCanvasActivity } from './canvasBridge'
 import { beginOperation } from '@/services/taskActivity'
 import { ref,computed } from 'vue'
 import { throwIfAborted } from '@/services/ai/abort'
+import { inheritRecoveryScope } from '@/services/assistant/runRecovery'
 
 /** 正在生成的画布节点。各节点互不影响，可同时点。 */
 const localNodeIds = ref<string[]>([])
@@ -60,6 +61,7 @@ export async function withNodeJob<T>(
   }
   const finishOperation = beginOperation('画布生成与批量任务')
   const controller = new AbortController()
+  inheritRecoveryScope(parentSignal,controller.signal)
   const abort = () => controller.abort(parentSignal?.reason)
   parentSignal?.addEventListener('abort', abort, { once: true })
   if (parentSignal?.aborted) abort()

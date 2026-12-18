@@ -82,7 +82,7 @@ function modelKeys(event: KeyboardEvent) {
 }
 watch(() => settings.config.codexModel, () => {
   preview.value = undefined
-  if (!locked.value && settings.config.codexEffort && status.value && !efforts.value.includes(settings.config.codexEffort)) void save({ codexEffort: '' })
+  if (!locked.value && settings.config.codexEffort && efforts.value.length > 0 && !efforts.value.includes(settings.config.codexEffort)) void save({ codexEffort: '' })
 })
 watch(locked, value => { if (value) close() })
 function outside(event: PointerEvent) { if (root.value && !root.value.contains(event.target as Node)) close() }

@@ -6,6 +6,7 @@ import { assistantActiveTasks } from '@/services/assistant/state'
 import { codexStatusState, readCodexConnection, saveCodexConnection, readCodexStatus, readCliProvider,
   startCodexDeviceLogin, pollCodexDeviceLogin, cancelCodexDeviceLogin, type CodexConnection, type DeviceLogin } from '@/services/assistant/transport'
 import { isDesktop } from '@/services/desktop'
+import CodexRunSelect from '@/components/canvas/CodexRunSelect.vue'
 
 const settings = useSettingsStore()
 const connection = ref<CodexConnection>()
@@ -25,8 +26,8 @@ const status = computed(() => !dirty.value && codexStatusState.value?.connection
 const statusTitle = computed(() => error.value ? '操作未完成' : dirty.value ? '修改尚未应用' : status.value?.connectionIssue ? '需要补充凭证' : status.value?.authenticated ? (mode.value === 'chatgpt' ? '已识别账号登录' : '配置已加载') : '等待检查')
 const primaryLabel = computed(() => working.value || (mode.value === 'chatgpt' && !status.value?.authenticated ? '登录并使用' : dirty.value ? '应用并检查' : '重新检查'))
 let timer: ReturnType<typeof setTimeout> | undefined, disposed = false
-function fill(value: CodexConnection, followSelection = false) {
-  connection.value = value; mode.value = value.mode; baseUrl.value = value.baseUrl; model.value = followSelection ? settings.config.codexModel || value.model : value.model; proxy.value = value.proxy; apiKey.value = ''
+function fill(value: CodexConnection) {
+  connection.value = value; mode.value = value.mode; baseUrl.value = value.baseUrl; model.value = value.model; proxy.value = value.proxy; apiKey.value = ''
   keySource.value = value.keySource; envKey.value = value.envKey
 }
 function undo() { if (!locked.value && connection.value) { fill(connection.value); error.value = ''; notice.value = '' } }
@@ -67,8 +68,10 @@ async function check() {
 }
 async function persist() {
   if (!dirty.value) return
+  const modelChanged = model.value !== connection.value?.model
   fill(await saveCodexConnection({ mode: mode.value, baseUrl: baseUrl.value, apiKey: apiKey.value || undefined, keySource: keySource.value, envKey: envKey.value, model: model.value, proxy: proxy.value }))
-  settings.update({ codexModel: model.value }); await settings.flush()
+  if (modelChanged) settings.update({ codexModel: model.value })
+  await settings.flush()
 }
 async function poll() {
   const active = login.value
@@ -115,7 +118,7 @@ async function copyCode() {
 }
 async function load() {
   loading.value = true; error.value = ''
-  try { fill(await readCodexConnection(), true); if (settings.config.assistantEngine === 'codex') await check() }
+  try { fill(await readCodexConnection()); if (settings.config.assistantEngine === 'codex') await check() }
   catch (e: any) { error.value = e.message }
   finally { loading.value = false }
 }
@@ -136,6 +139,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); if (login.value) v
     </header>
     <p v-if="isDesktop()">Codex 桥接用于主机 Web，请打开 127.0.0.1:5173 配置。</p>
     <template v-else-if="settings.config.assistantEngine === 'codex'">
+      <div class="run-selection"><span>{{ settings.projectAiActive ? '本项目模型与强度' : '新项目默认模型与强度' }}</span><CodexRunSelect :disabled="locked || loading" /></div>
       <p v-if="loading" role="status">正在读取连接…</p>
       <template v-else-if="connection">
         <div class="connection-head"><h3>Codex 接入方式</h3><span class="status" :class="{ warning: dirty || status?.connectionIssue, failed: error }" role="status">{{ statusTitle }}</span></div>
@@ -178,6 +182,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); if (login.value) v
   </section>
 </template>
 <style scoped>
+.run-selection{display:flex;align-items:center;gap:12px;font-size:12px;color:var(--color-text-3)}
 .codex-settings{display:grid;gap:14px;padding:0 0 16px;border-bottom:1px solid var(--color-border);margin-bottom:16px;min-width:0}.engine-toolbar{display:flex;align-items:center;gap:24px;flex-wrap:wrap}.engine-heading{display:flex;align-items:center;gap:12px}.engine-heading p{font-size:11px}h2,h3,p{margin:0}h2{font-size:14px;font-weight:600}h3{font-size:13px}p{font-size:12px;line-height:1.6;color:var(--color-text-3)}button,input,select{font:inherit;color:var(--color-text-1);background:var(--color-bg-2);border:1px solid var(--color-border);border-radius:7px;padding:9px 11px;font-size:12px}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--color-accent);outline-offset:3px}input,select{width:100%;box-sizing:border-box;min-width:0}button:hover:enabled{border-color:var(--color-accent)}/* Keep both choices visibly clickable, with an explicit selection indicator. */
 .engine-options{display:inline-flex;gap:8px;flex-shrink:0}
 .engine-options button{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:34px;padding:6px 12px;border:1px solid var(--color-border-strong);border-radius:7px;background:var(--color-bg-2);color:var(--color-text-2);font-size:12px;font-weight:500;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import KnowledgeButton from './KnowledgeButton.vue'
 import ShotImagePromptEditor from './ShotImagePromptEditor.vue'
 import CreateCharacterLook from './CreateCharacterLook.vue'
 import ShotLookSelect from './ShotLookSelect.vue'
@@ -1175,6 +1176,7 @@ const cropStyle = computed(() => ({
     <ResourceHistoryControl :node-id="props.id" />
     <transition name="float-down">
       <div v-if="selected && panelOpen && showPrompt && !cropOn && !trimOn" class="prompt nodrag nowheel" @pointerdown.stop @mousedown.stop @click.stop>
+      <KnowledgeButton :node-id="props.id" :disabled="generating || optimizingPrompt" />
       <CreateCharacterLook v-if="type === 'subject' && subject" :subject="subject" />
       <ShotLookSelect v-if="shot && type.startsWith('shot')" :shot="shot" />
       <template v-if="type === 'prop' && storyProp">

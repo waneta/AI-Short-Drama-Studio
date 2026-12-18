@@ -1,4 +1,5 @@
 import { withOperation } from '@/services/taskActivity'
+import { withProductionTask } from '@/services/assistant/productionTask'
 import { subjectSendPrompt, propSendPrompt, sceneSendPrompt } from '@/utils/nodePrompt'
 import { useProjectStore } from '@/stores/project'
 import { explicitSkillPrompt, type Skill } from '@/skills'
@@ -68,7 +69,7 @@ function recordDraft(history: NodePromptHistory, text: string): PromptVersion {
   return version
 }
 
-function writePromptTarget(nodeId: string, text: string) {
+export function writePromptTarget(nodeId: string, text: string) {
   const store = useProjectStore(), node = store.current?.canvas?.nodes.find(item=>item.id===nodeId)
   if (node?.type === 'subject' && node.data.subjectId) store.updateSubject(node.data.subjectId,{sheetPrompt:text})
   else if (node?.type === 'prop' && node.data.propId) store.updateProp(node.data.propId,{sheetPrompt:text})
@@ -111,7 +112,7 @@ async function withPromptOptimizationInternal(
   nodeId: string,
   skills: readonly Skill[],
   signal: AbortSignal | undefined,
-  optimize: (draft: string, skillPrompt: string) => Promise<string>
+  optimize: (draft: string, skillPrompt: string, signal?: AbortSignal) => Promise<string>
 ) {
   const store = useProjectStore()
   const project = store.current
@@ -137,7 +138,7 @@ async function withPromptOptimizationInternal(
     const changed = () => store.current !== project || optimizationState(project, nodeId) !== baseState ||
       getPromptHistory(project, nodeId)?.activeVersionId !== event.versionId
     if (changed()) throw new Error('节点内容、版本、参数或素材已变化，请重新优化')
-    const text = await optimize(target.text, explicitSkillPrompt(skills))
+    const text = await optimize(target.text, explicitSkillPrompt(skills), signal)
     signal?.throwIfAborted()
     const latest = getPromptTarget(store.current, nodeId)
     if (!latest || changed()) {
@@ -175,6 +176,8 @@ async function withPromptOptimizationInternal(
 }
 
 export interface PromptGenerationTrace {
+  /** Local-only link to the draft, never part of the provider request. */
+  knowledgeDraft?: {text:string;input:NonNullable<GenerationRecord['knowledgeInput']>}
   tag: (record?: GenerationRecord, references?: GenerationRecord['promptReferences']) => GenerationRecord | undefined
   result: (asset: Pick<AssetBase, 'id' | 'generation'>) => Promise<void>
   submitted: (taskId: string) => Promise<void>
@@ -190,8 +193,14 @@ export async function withPromptGeneration<T>(
   const project = store.current
   if (!project) throw new Error('没有打开的项目')
   const event: PromptHistoryEvent = { id: newId(), kind: 'generate', versionId: '', createdAt: Date.now(), status: 'pending', results: [] }
+  let knowledgeDraft:PromptGenerationTrace['knowledgeDraft']
   store.editPromptHistory(project, nodeId, history => {
-    event.versionId = recordDraft(history, draft).id
+    const version = recordDraft(history, draft)
+    event.versionId = version.id
+    const input=version.knowledgeInput
+    if(input&&version.source==='optimize'&&input.adoptedAt===version.createdAt&&input.promptVersionId===version.id&&
+      input.projectId===project.id&&input.nodeId===nodeId&&/^(videoGen|shotVideo):/.test(input.target))
+      knowledgeDraft={text:draft,input:JSON.parse(JSON.stringify(input))}
     history.events.push(event)
   })
   const update = (edit: (entry: PromptHistoryEvent) => void) =>
@@ -208,6 +217,7 @@ export async function withPromptGeneration<T>(
     await update(() => undefined)
     if (store.current !== project) throw new Error('已切换项目，请重新发起生成')
     const result = await generate({
+      knowledgeDraft,
       tag: (record, references) => record && {
         ...record, promptRunId: event.id, promptVersionId: record.parametersUnknown ? undefined : event.versionId,
         promptReferences: record.parametersUnknown ? undefined : references
@@ -223,5 +233,10 @@ export async function withPromptGeneration<T>(
   }
 }
 
-export const withPromptOptimization = (...args: Parameters<typeof withPromptOptimizationInternal>) =>
-  withOperation('提示词优化', () => withPromptOptimizationInternal(...args))
+export const withPromptOptimization = (nodeId: string, skills: readonly Skill[], signal: AbortSignal | undefined,
+  optimize: Parameters<typeof withPromptOptimizationInternal>[3], hint?:string) =>
+  withProductionTask({hint,key:'optimize-' + nodeId,nodeId,label:'优化节点提示词',summarize:project=>{
+    const node = project.canvas?.nodes.find(n=>n.id === nodeId)
+    return {content:`已优化并保存「${node?.data.label || nodeId}」的提示词，版本和修改记录可在节点中查看。`,
+      canvasResults:node ? [{nodeId,label:node.data.label || nodeId,detail:'查看提示词与版本记录'}] : []}
+  }},scoped=>withOperation('提示词优化',()=>withPromptOptimizationInternal(nodeId,skills,scoped,optimize)),signal)

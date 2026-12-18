@@ -53,7 +53,7 @@ export class CodexRpc {
     this.cwd = workspace || mkdtempSync(path.join(tmpdir(), 'juliu-codex-'))
     const provider = useCliProvider || connection.mode === 'existing' ? [] : connection.mode === 'custom' ? [
       '-c', 'model_provider="juliu"',
-      '-c', `model_providers.juliu={name="剧流自定义接口",base_url=${JSON.stringify(connection.baseUrl)},wire_api="responses",env_key="JULIU_CODEX_API_KEY",requires_openai_auth=false}`,
+      '-c', `model_providers.juliu={name="Mesa自定义接口",base_url=${JSON.stringify(connection.baseUrl)},wire_api="responses",env_key="JULIU_CODEX_API_KEY",requires_openai_auth=false}`,
       '-c', `model=${JSON.stringify(connection.model)}`
     ] : ['-c', 'model_provider="openai"']
     const childEnv: NodeJS.ProcessEnv = { ...process.env, RUST_LOG: 'error', ...(!useCliProvider && connection.mode === 'custom' ? { JULIU_CODEX_API_KEY: effectiveKey(connection) } : {}) }
@@ -110,7 +110,7 @@ export class CodexRpc {
     })
   }
   async initialize() {
-    await this.request('initialize', { clientInfo: { name: 'juliu_studio', title: '剧流 AI 助手', version: '1.0.0' }, capabilities: { experimentalApi: true } })
+    await this.request('initialize', { clientInfo: { name: 'juliu_studio', title: 'Mesa AI 助手', version: '1.0.0' }, capabilities: { experimentalApi: true } })
     this.send({ method: 'initialized' })
   }
   close() {

@@ -7,7 +7,7 @@ import { shallowRef } from 'vue'
 export type ToolContent = { type: 'inputText'; text: string } | { type: 'inputImage'; imageUrl: string }
 export interface BridgeToolResult { success: boolean; contentItems: ToolContent[] }
 export interface CodexConnection { mode: 'existing' | 'chatgpt' | 'custom'; baseUrl: string; hasApiKey: boolean; keySource: 'stored' | 'env'; envKey: string; model: string; proxy: string; revision: string }
-export interface CodexStatus { available: boolean; authenticated: boolean; authType: string; connection?: CodexConnection; native?: { provider: string; baseUrl: string; model: string; envKey: string; hasEnvironmentKey: boolean }; connectionIssue?: string; credentialVerified?: boolean; defaultModel?: string; configuredEffort?: string; models: { id: string; model: string; name: string; isDefault: boolean; defaultReasoningEffort?: string; supportedReasoningEfforts?: string[] }[] }
+export interface CodexStatus { connectionRevision?: string; available: boolean; authenticated: boolean; authType: string; connection?: CodexConnection; native?: { provider: string; baseUrl: string; model: string; envKey: string; hasEnvironmentKey: boolean }; connectionIssue?: string; credentialVerified?: boolean; defaultModel?: string; configuredEffort?: string; models: { id: string; model: string; name: string; isDefault: boolean; defaultReasoningEffort?: string; supportedReasoningEfforts?: string[] }[] }
 export const codexStatusState = shallowRef<CodexStatus>()
 export const browserClientId = (() => {
   const key = 'juliu-codex-browser-id'
@@ -58,7 +58,7 @@ export async function cancelCodexDeviceLogin(login: DeviceLogin) {
   return post('/login/cancel', { id: login.id, token: login.token }, AbortSignal.timeout(10_000))
 }
 export async function runCodexBridge(input: {
-  kind: 'agent' | 'text'; prompt: string; images?: string[]; model?: string; effort?: string; projectId: string; conversationId: string; jsonMode?: boolean
+  kind: 'agent' | 'text'; expectedCodexRevision?: string; prompt: string; images?: string[]; model?: string; effort?: string; projectId: string; conversationId: string; jsonMode?: boolean
 }, options: { signal?: AbortSignal; onProgress?: (label: string) => void; onTool?: (tool: string, args: any) => Promise<BridgeToolResult> } = {}) {
   let identity: { runId: string; token: string } | undefined
   let finished = false
@@ -120,7 +120,7 @@ export async function callCodexText(req: LLMRequest): Promise<LLMResponse> {
       return { role: message.role, content: message.content }
     })
     const prompt = `这是一个独立的Mesa Studio文本子任务。只完成下面 messages 中的要求，直接返回最终正文；不调用工具、不修改文件。保留对白、@参考图编号和指定结构。${req.jsonMode ? '只输出有效 JSON，不要 Markdown 围栏。' : ''}\n\n${JSON.stringify(messages)}`
-    return await runCodexBridge({ kind: 'text', prompt, model: settings.config.codexModel || undefined, effort: settings.config.codexEffort || undefined,
+    return await runCodexBridge({ kind: 'text', expectedCodexRevision:req.expectedCodexRevision, prompt, model: settings.config.codexModel || undefined, effort: settings.config.codexEffort || undefined,
       projectId: project.current?.id || 'text-only', conversationId: crypto.randomUUID(), jsonMode: req.jsonMode }, { signal: control.signal })
   } finally { control.cleanup() }
 }

@@ -94,7 +94,7 @@ export function maintenanceBridge(): Plugin {
           return next()
         }
         const json = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type':'application/json', 'Cache-Control':'no-store' }); res.end(JSON.stringify(value)) }
-        if (!localRequest(req)) return json(403, {error:'仅允许本机剧流页面管理更新'})
+        if (!localRequest(req)) return json(403, {error:'仅允许本机Mesa页面管理更新'})
         if (route === '/__juliu-maintenance/status' && req.method === 'GET') return json(200,snapshot())
         if (req.method !== 'POST') return json(405, {error:'请使用 POST'})
         try {

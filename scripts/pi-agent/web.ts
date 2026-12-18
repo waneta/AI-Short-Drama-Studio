@@ -21,7 +21,7 @@ export function piAgentMiddleware(runtime: PiAgentRuntime) {
   const runs = new WebAgentRuns(runtime)
   return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     if (!(req.url || '').startsWith(prefix + '/')) return next()
-    if (!localRequest(req)) return json(res, 403, { error: '仅允许本机剧流页面访问 Agent' })
+    if (!localRequest(req)) return json(res, 403, { error: '仅允许本机Mesa页面访问 Agent' })
     const route = (req.url || '').slice(prefix.length).split('?')[0]
     try {
       if (route === '/status' && req.method === 'GET') return json(res, 200, { instanceId:runs.instanceId })

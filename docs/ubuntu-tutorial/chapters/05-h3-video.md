@@ -27,7 +27,7 @@ systemctl --user stop z-image-turbo.service
 bash references/minimax-h3/start.sh
 ```
 
-不要同时加载两套大模型。这个步骤使用你现有的 H3 启动配置，不是在剧流中安装 H3。
+不要同时加载两套大模型。这个步骤使用你现有的 H3 启动配置，不是在Mesa中安装 H3。
 
 ## 3. 添加独立视频接入
 

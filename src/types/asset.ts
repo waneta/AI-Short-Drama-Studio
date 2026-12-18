@@ -12,6 +12,15 @@ import type { ID, TimelineClip, ProjectSettings } from './project'
 
 export type AssetKind = 'image' | 'video' | 'audio'
 
+/** Local provenance of the exact adopted draft supplied to an image or video API.
+ * Never include provider configuration, author notes, chat or manuscript text. */
+export interface ImageKnowledgeInput {
+  workId:string; revision:number; projectId:string; episodeId:string; nodeId:string
+  target:string; promptVersionId:string; adoptedAt:number; sourceVersion?:number
+  viewerId:string|null; memoryBranch?:string; used:string[]; excluded:string[]
+  sources?:Array<{key:string;source:import('@/services/knowledge/types').SourceRef}>
+}
+
 export interface GenerationRecord {
   version: 1
   /** Stable request identity, preserved when an output is copied into the shared library. */
@@ -50,6 +59,7 @@ export interface GenerationRecord {
   checkpoints?: string[]
   promptId?: string
   promptVersionId?: string
+  knowledgeInput?: ImageKnowledgeInput
   promptRunId?: string
   promptReferences?: Array<{ assetId: string; kind: 'image' | 'audio' | 'video'; number: number }>
   fps?: number
@@ -64,11 +74,15 @@ export interface GenerationRecord {
   referenceAudio?: { assetId?: string; filename?: string }
   referenceAudios?: Array<{ assetId?: string; filename?: string }>
   /** A preexisting resumed task may not have recorded its original request. */
-  composition?: { format: 'mp4' | 'webm'; timeline: TimelineClip[]; settings: ProjectSettings; captionCues: unknown[] }
+  composition?: { format: 'mp4' | 'webm'; timeline: TimelineClip[]; settings: ProjectSettings; captionCues: unknown[]
+    clipDurations?:Array<{id:string;seconds:number}>
+    shots?:Array<{id:string;index:number;title:string;sourceKey?:string}> }
   parametersUnknown?: boolean
 }
 
 export interface AssetBase {
+  /** Immutable series master stored beside, but not listed as, public assets. */
+  seriesArchive?: string
   /** Immutable submission facts belonging to this result, independent of node draft settings. */
   generation?: GenerationRecord
   id: ID

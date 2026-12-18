@@ -2,6 +2,8 @@ import type { PiEvent, PiRunInput, PiToolResult } from '../src/services/assistan
 import { contextBridge, ipcRenderer } from 'electron'
 
 export type DesktopAPI = {
+  knowledge: (request: unknown) => Promise<unknown>
+  openTeamWorkspace: (address: string) => Promise<void>
   piAgentRun: (requestId: string, input: PiRunInput) => Promise<{accepted:boolean;runId?:string;token?:string}>
   piAgentCancel: (input: {runId:string;token:string}) => Promise<boolean>
   piAgentToolResult: (input: {runId:string;token:string;callId:string;result:PiToolResult}) => Promise<boolean>
@@ -72,6 +74,8 @@ export type DesktopAPI = {
 }
 
 const api: DesktopAPI = {
+  knowledge: request => ipcRenderer.invoke('desktop:knowledge', request),
+  openTeamWorkspace: address => ipcRenderer.invoke('desktop:openTeamWorkspace',address),
   piAgentRun: (id,input) => ipcRenderer.invoke('pi-agent:run',id,input),
   piAgentCancel: input => ipcRenderer.invoke('pi-agent:cancel',input),
   piAgentToolResult: input => ipcRenderer.invoke('pi-agent:tool-result',input),

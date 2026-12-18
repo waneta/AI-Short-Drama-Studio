@@ -22,7 +22,8 @@ let vite, browser
 const errors=[], checks=[]
 const pass = name => { checks.push(name); console.log('PASS',name) }
 try {
-  vite = await createServer({ mode:'web', envDir:path.resolve('scripts/pack-env'), cacheDir:path.join(temp,'vite-cache'), server:{port:5236,strictPort:true,watch:null} })
+  vite = await createServer({ mode:'web', envDir:path.resolve('scripts/pack-env'), optimizeDeps:{entries:['index.html']},
+    cacheDir:path.join(temp,'vite-cache'), server:{host:'127.0.0.1',port:5236,strictPort:true,watch:{ignored:['**/*']}} })
   await vite.listen()
   browser = await chromium.launch({executablePath:'/usr/bin/google-chrome',headless:true,args:['--no-sandbox','--disable-dev-shm-usage']})
   const page = await browser.newPage({viewport:{width:1500,height:1050}})
@@ -129,8 +130,17 @@ try {
   const shotVideos = await page.evaluate(async()=>{
     const {useProjectStore:ps,runner,core}=window.test,p=ps().current,t={type:'shotVideo',id:'shot'}
     const a=await runner.generateShotVideo(p.shots[0]),b=await runner.generateShotVideo(p.shots[0])
+    // A default production profile can be reference-only. Bind a local fixture
+    // supporting both modes for the explicit first / last frame assertion.
+    const settings=window.test.useSettingsStore(),node=p.canvas.nodes.find(n=>n.type==='shotVideo')
+    const previous=node.data.videoProfileId
+    const fixture={id:'frame-pair-fixture',name:'frame-pair-fixture',provider:'custom',workflowId:'fixture-only',baseUrl:'http://127.0.0.1:1',apiKey:''}
+    settings.config.videos.push(fixture)
+    node.data.videoProfileId=fixture.id
     p.shots[0].h3GenMode='fl2va';await ps().save()
-    const c=await runner.generateShotVideo(p.shots[0]);p.shots[0].h3GenMode=undefined;await ps().save()
+    const c=await runner.generateShotVideo(p.shots[0]);p.shots[0].h3GenMode=undefined
+    node.data.videoProfileId=previous
+    await ps().save()
     return {a:a.id,b:b.id,c:c.id,current:core.resourceOutputs(p,t).output,count:core.resourceHistory(p,t).versions.length,refs:c.generation.promptReferences.map(r=>r.assetId)}
   })
   assert.equal(shotVideos.current,shotVideos.a);assert.equal(shotVideos.count,3);assert.deepEqual(shotVideos.refs,[frames.pair.first,frames.pair.last]);pass('分镜参考图视频和首尾帧视频均保存候选，提交记录对应实际帧版本')
@@ -272,7 +282,7 @@ try {
   const desktopStorage=await page.evaluate(async()=>{
     const fs=await import('/src/services/storage/fs.ts'),prior=window.desktop,priorDir=fs.getActiveProjectDir()
     const p1='/isolated/owner',p2='/isolated/foreground',texts=new Map([[p1+'/project.json',JSON.stringify({id:'desktop-owner',folderPath:p1})],[p2+'/project.json',JSON.stringify({id:'desktop-other',folderPath:p2})]]),buffers=new Map()
-    window.desktop={isDesktop:true,listProjectDirs:async()=>[p1,p2],join:async(...p)=>p.join('/'),exists:async p=>texts.has(p)||buffers.has(p),readText:async p=>texts.get(p),writeText:async(p,t)=>texts.set(p,t),readBuffer:async p=>buffers.get(p),writeBuffer:async(p,b)=>buffers.set(p,b),remove:async p=>{texts.delete(p);buffers.delete(p)}}
+    window.desktop={isDesktop:true,getRoot:async()=>'/isolated',listProjectDirs:async()=>[p1,p2],join:async(...p)=>p.join('/'),exists:async p=>texts.has(p)||buffers.has(p),readText:async p=>texts.get(p),writeText:async(p,t)=>texts.set(p,t),readBuffer:async p=>buffers.get(p),writeBuffer:async(p,b)=>buffers.set(p,b),remove:async p=>{texts.delete(p);buffers.delete(p)}}
     try{
       fs.setActiveProjectDir(p2)
       const meta={id:'desktop-image',kind:'image',mimeType:'image/png',filename:'test.png',source:'uploaded',createdAt:1,size:4,projectId:'desktop-owner',width:1,height:1}

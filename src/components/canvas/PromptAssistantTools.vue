@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import KnowledgeButton from './KnowledgeButton.vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useProjectStore, useToastStore } from '@/stores'
 import PromptHistoryControl from './PromptHistoryControl.vue'
@@ -132,6 +133,7 @@ defineExpose({ optimize })
 
 <template>
   <div class="prompt-assistant-tools" role="group" aria-label="提示词工具">
+    <KnowledgeButton :node-id="nodeId" :disabled="disabled || !!busy" />
     <PromptHistoryControl :node-id="nodeId" :disabled="disabled || !!busy" />
     <button v-if="!isVideo || isH3 || hasSelectedSkill" type="button" class="prompt-assist-icon" :class="{ working: busy === 'optimize' }" :disabled="disabled || !!busy" :aria-busy="busy === 'optimize'" aria-label="优化提示词" :title="busy === 'optimize' ? '正在优化提示词…' : isVideo ? '优化提示词 · 整理画面和对白' : 'AI优化图片提示词 · 整理构图、人物关系和参考图用途'" @click="optimize"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7M8 11h5M8 15h8M8 18h5M18 2v6M15 5h6" /></svg><span v-if="busy === 'optimize'">优化中…</span></button>
     <button type="button" class="prompt-assist-icon" :disabled="disabled || !!busy" aria-label="翻译提示词" title="翻译提示词 · 画面描述转英文，保留中文台词与素材引用" @click="translate"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h11M8 3v2M5 5c0 5 3 8 7 10M12 5c-1 5-4 8-9 10M13 21l4-11 4 11M14.5 17h5" /></svg></button>

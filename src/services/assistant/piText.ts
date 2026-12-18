@@ -25,7 +25,7 @@ export async function callPiText(req: LLMRequest): Promise<LLMResponse> {
     let content = result.content
     if(req.jsonMode) {
       try { content=JSON.stringify(parseJsonRobust(content)) } catch(error) {
-        if(attempt===2)throw error
+        if(req.singleAttempt||attempt===2)throw error
         messages.push({role:'assistant',content:result.content},{role:'user',content:'上一次未返回有效 JSON。请修正为完整 JSON，保留原始字段、数值和约束，只输出 JSON。'})
         continue
       }

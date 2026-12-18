@@ -36,7 +36,7 @@ export function executorBridge():Plugin {
    const expected=req.url?.startsWith('/__juliu-tasks/')?'x-juliu-tasks':'x-juliu-workspace'
    let local=false
    try{const host=new URL('http://'+req.headers.host);local=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress||'')&&['127.0.0.1','localhost','[::1]'].includes(host.hostname)&&(!req.headers.origin||new URL(req.headers.origin).origin===host.origin)}catch{}
-   if(!local||req.headers[expected]!=='1'){res.writeHead(403);res.end(JSON.stringify({error:'仅允许本机剧流页面访问任务服务'}));return}
+   if(!local||req.headers[expected]!=='1'){res.writeHead(403);res.end(JSON.stringify({error:'仅允许本机Mesa页面访问任务服务'}));return}
    try{
     if(req.url?.startsWith('/__juliu-tasks/submit')&&req.method==='POST'){
      const publishing=release??=publish()

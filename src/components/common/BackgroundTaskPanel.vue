@@ -66,7 +66,7 @@ function taskTitle(task: TaskRecord) {
   if (task.label && task.label !== '项目后台任务') return task.label
   return ({ 'runner.runGenerateGroup': '批量生成', 'runner.runExtractGroup': '提炼分组' } as Record<string, string>)[task.operation] || '项目任务'
 }
-function projectName(task: TaskRecord) { return project.current?.id === task.projectId ? project.current.name : project.allProjects.find(item => item.id === task.projectId)?.name || '其他项目' }
+function projectName(task: TaskRecord) { if(task.operation==='knowledge.analyze')return '全剧知识库'; return project.current?.id === task.projectId ? project.current.name : project.allProjects.find(item => item.id === task.projectId)?.name || '其他项目' }
 function toggleError(id: string) { expandedErrors.value = expandedErrors.value.includes(id) ? expandedErrors.value.filter(item => item !== id) : [...expandedErrors.value, id] }
 function progress(task: TaskRecord) {
   const message = task.progress?.trim(), error = task.error?.trim()
@@ -141,12 +141,13 @@ async function answer(task: TaskRecord, accepted: boolean) {
             <button type="button" class="task-action" :disabled="pendingActions.includes(task.id)" @click="act(task, () => answer(task, false))">{{ task.question.path.endsWith('.approve') ? '拒绝' : '跳过' }}</button>
           </div></div>
           <p v-if="task.status === 'uncertain'" class="task-note">请先核对生成平台上的任务记录，系统不会自动重新提交。</p>
+          <p v-if="task.operation==='knowledge.analyze' && TERMINAL.includes(task.status) && task.status!=='succeeded'" class="task-note">到全剧知识库「阅读与分析」核对范围和本轮预算，继续时已完成批次会自动跳过。</p>
           <div class="task-footer">
             <details class="task-details"><summary>任务详情<svg viewBox="0 0 12 12" aria-hidden="true"><path d="m4 3 3 3-3 3" /></svg></summary><div class="detail-content">
               <dl><dt>提交时间</dt><dd>{{ dateText(task.createdAt, true) }}</dd><dt>开始时间</dt><dd>{{ dateText(task.startedAt, true) }}</dd><dt v-if="TERMINAL.includes(task.status)">结束时间</dt><dd v-if="TERMINAL.includes(task.status)">{{ dateText(task.finishedAt || task.updatedAt, true) }}</dd><dt>执行版本</dt><dd>{{ task.release }}</dd><dt>任务编号</dt><dd>{{ task.id }}</dd></dl>
             </div></details>
             <button v-if="!TERMINAL.includes(task.status) && task.status !== 'cancelling'" type="button" class="task-action cancel" :disabled="pendingActions.includes(task.id)" @click="act(task, () => cancelBackgroundTask(task.id))">{{ pendingActions.includes(task.id) ? '处理中…' : '取消任务' }}</button>
-            <button v-if="['failed', 'interrupted', 'cancelled'].includes(task.status)" type="button" class="task-action primary" :disabled="pendingActions.includes(task.id)" @click="act(task, () => resumeBackgroundTask(task.id))">{{ pendingActions.includes(task.id) ? '处理中…' : '继续原任务' }}</button>
+            <button v-if="task.operation!=='knowledge.analyze' && ['failed', 'interrupted', 'cancelled'].includes(task.status)" type="button" class="task-action primary" :disabled="pendingActions.includes(task.id)" @click="act(task, () => resumeBackgroundTask(task.id))">{{ pendingActions.includes(task.id) ? '处理中…' : '继续原任务' }}</button>
           </div>
         </article>
         <button v-if="visibleTasks.length < filtered.length" type="button" class="load-more" @click="limit += 20">查看更多任务 · 还有 {{ filtered.length - visibleTasks.length }} 项</button>

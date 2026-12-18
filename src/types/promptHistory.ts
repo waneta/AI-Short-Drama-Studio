@@ -9,6 +9,7 @@ export interface PromptSkillSnapshot {
 
 export interface PromptVersion {
   id: string
+  knowledgeInput?: import('./asset').ImageKnowledgeInput
   text: string
   createdAt: number
   source: 'draft' | 'optimize'

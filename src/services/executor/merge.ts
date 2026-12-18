@@ -9,10 +9,13 @@ export function mergeProjectChanges(base:any,incoming:any,current:any,conflicts:
   // then restore the current selection so a late reply cannot land in another chat.
   if(path==='agentState' && record(base) && record(incoming) && record(current)) {
     const normalize=(state:any)=>{const {messages,apiHistoryRevision,...rest}=state;const id=state.activeConversationId||'legacy';return {...rest,conversations:[...(state.conversations||[]).filter((c:any)=>c.id!==id),{...((state.conversations||[]).find((c:any)=>c.id===id)||{id,title:'对话',createdAt:messages?.[0]?.createdAt||0}),messages:messages||[],apiHistoryRevision:apiHistoryRevision||0}]}}
-    const merged=mergeProjectChanges(normalize(base),normalize(incoming),normalize(current),conflicts,'conversationState')
+    const normalized=(state:any)=>({...normalize(state),workflows:state.workflows||[],productionDecisions:state.productionDecisions||[]})
+    const merged=mergeProjectChanges(normalized(base),normalized(incoming),normalized(current),conflicts,'conversationState')
     const selected=merged.conversations.find((c:any)=>c.id===(merged.activeConversationId||'legacy'))
     return {...merged,messages:selected?.messages||[],apiHistoryRevision:selected?.apiHistoryRevision||0}
   }
+  // A creative decision and its source form one record; never combine an older value with a newer quote.
+  if (/productionDecisions\[[^\]]+\]$/.test(path) && record(incoming) && record(current)) return incoming.updatedAt > current.updatedAt ? incoming : current
   if (Array.isArray(base) && Array.isArray(incoming) && Array.isArray(current) && keyed(base) && keyed(incoming) && keyed(current)) {
     const b=new Map(base.map(v=>[v.id,v])), n=new Map(incoming.map(v=>[v.id,v])), c=new Map(current.map(v=>[v.id,v]))
     const ids=[...current.map(v=>v.id),...incoming.map(v=>v.id).filter(id=>!c.has(id))]

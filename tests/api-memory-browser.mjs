@@ -36,7 +36,7 @@ const model=httpServer(async(req,res)=>{
 })
 let vite,browser,page,projectId
 const origin='http://127.0.0.1:5217'
-const startWeb=async()=>{vite=await viteServer({mode:'web',envDir:path.resolve('scripts/pack-env'),cacheDir:path.join(temp,'vite-cache'),server:{port:5217,strictPort:true}});await vite.listen()}
+const startWeb=async()=>{vite=await viteServer({mode:'web',envDir:path.resolve('scripts/pack-env'),cacheDir:path.join(temp,'vite-cache'),optimizeDeps:{entries:['index.html'],include:['@vue-flow/core','@vue-flow/background']},server:{port:5217,strictPort:true}});await vite.listen()}
 const wait=async fn=>{for(let i=0;i<160;i++){if(await page.evaluate(fn))return;await new Promise(resolve=>setTimeout(resolve,150))}throw Error('browser state timeout')}
 const openProject=async()=>{
  await page.goto(origin);await page.waitForFunction(()=>!!document.querySelector('#app')?.__vue_app__)
@@ -101,7 +101,7 @@ try{
  })
  assert.deepEqual(lookup,{headLen:24000,tail:'尾部事实',next:null,rejected:true})
  await page.evaluate(async()=>{const {startAgentConversation}=await import('/src/services/canvas/taskStore.ts');await startAgentConversation()})
- calls=await send('新对话你好');assert(!JSON.stringify(calls[0].messages).includes('原文锁定'));assert(!JSON.stringify(calls[0].messages).includes('新增约定服装红色'))
+ calls=await send('新对话你好');assert(!JSON.stringify(calls[0].messages).includes('原文锁定'));assert(JSON.stringify(calls[0].messages).includes('新增约定服装红色'),'confirmed wardrobe requirement is shared across conversations')
  assert.deepEqual(errors,[]);await page.screenshot({path:path.join(temp,'api-memory.png'),fullPage:true})
  console.log('PASS 长附件可分页回查；新对话独立，无历史任务重放、真实模型调用或真实项目修改')
  console.log('Evidence:',temp)

@@ -3,10 +3,17 @@ import { effectiveShotAudioMode, isDigitalHumanSpeechProject } from '@/utils/sho
 import { spokenTextOnly } from './dialogue'
 
 export interface VideoSpeechPolicy { mode: ShotAudioMode; speech?: string }
-const END = '【剧流人声控制结束】'
+const END = '【Mesa人声控制结束】'
+// Match the current and legacy markers in saved prompts.
+const generatedControl = /(\n\n)?【人声控制：(?:后期TTS|H3出镜对白|H3画外口播|无口播)】[\s\S]*?【(?:Mesa|\u5267\u6d41)人声控制结束】/g
+
 const LEGACY_TTS = '【人声控制：后期TTS】\n人物不说话、不做说话口型；保留剧情需要的动作，以及与场景和动作对应的环境声、脚步声、衣物摩擦等音效。提示词中的台词仅供后期配音，不得生成对白、旁白、口播或演唱。No spoken dialogue, no voiceover, no singing. Do not animate speaking lip movements. Preserve scene ambience and action sound effects.'
 const AMBIENT_ONLY = '音轨仅包含与场景和动作对应的环境声及音效；人物通过目光、表情和肢体动作完成表演，保留吃东西、呼吸等剧情需要的自然动作。Audio consists exclusively of scene ambience and physical action effects. Preserve the visual performance and all story-required actions.'
 export const TTS_VIDEO_DIRECTIVE = `【人声控制：后期TTS】\n${AMBIENT_ONLY}\n${END}`
+
+export function stripVideoSpeechControl(prompt: string): string {
+  return prompt.replace(generatedControl, '$1')
+}
 
 /** Trust the dedicated speech field first, or explicit d tags / speech declarations in the prompt. */
 export function trustedShotSpeech(shot: Pick<Shot, 'voiceover' | 'compiledVideoPrompt' | 'videoPrompt'>): string {
@@ -17,7 +24,7 @@ export function trustedShotSpeech(shot: Pick<Shot, 'voiceover' | 'compiledVideoP
     return prefix ? `${prefix}：${body}` : body
   }).filter(Boolean).join('\n')
   if (String(shot.voiceover || '').trim()) return clean(shot.voiceover)
-  const raw = String(shot.compiledVideoPrompt || shot.videoPrompt || '').replace(/【人声控制：(后期TTS|H3出镜对白|H3画外口播|无口播)】[\s\S]*?【剧流人声控制结束】/g, '')
+  const raw = stripVideoSpeechControl(String(shot.compiledVideoPrompt || shot.videoPrompt || ''))
   const tagged = [...raw.matchAll(/<d>\s*(?:\[[^\]]*\]\s*)?([\s\S]*?)<\/d>/gi)].map(m => spokenTextOnly(m[1])).filter(Boolean)
   if (tagged.length) return tagged.join('\n')
   const lines: string[] = []
@@ -57,7 +64,7 @@ export function videoSpeechDirective(policy?: boolean | VideoSpeechPolicy): stri
 }
 
 function stripGeneratedControl(prompt: string): string {
-  let text = prompt.replace(/(?:\n\n)?【人声控制：(后期TTS|H3出镜对白|H3画外口播|无口播)】[\s\S]*?【剧流人声控制结束】/g, '').trimEnd()
+  let text = prompt.replace(generatedControl, '').trimEnd()
   if (text.endsWith(LEGACY_TTS)) text = text.slice(0, -LEGACY_TTS.length).trimEnd()
   return text
 }

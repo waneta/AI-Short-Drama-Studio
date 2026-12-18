@@ -1,3 +1,4 @@
+import { isSeriesProject } from '@/services/knowledge/membership'
 import { resourceInputProject } from '@/services/canvas/resourceVersions'
 import { getVideoConfig } from '@/services/ai/runtime'
 import { isWan3VideoProfile, isDashScopeEndpoint } from '@/services/ai/dashscopeMedia'
@@ -381,14 +382,30 @@ function sceneFromVideoEdges(shot: Shot, project: Project): Scene | undefined {
 
 /**
  * 出图/出视频用的场景底板。提示词仍走 sceneForShot（冲突时空不灌词），
- * 图必须跟画布连线一致：已绑定的场景、连到本镜视频节点的场景、名字对得上的场景，最后才退回第一张场景卡。
+ * 图必须跟画布连线一致：已绑定的场景、连到本镜视频节点的场景、名字对得上的场景，非系列项目最后才退回第一张场景卡。
  */
 export function sceneAssetForShot(shot: Shot, project: Project): Scene | undefined {
   const all = project.scenes ?? []
   if (!all.length) return undefined
   const bound = shot.sceneId ? all.find((item) => item.id === shot.sceneId) : undefined
-  if (bound) return bound
-  return sceneFromVideoEdges(shot, project) || all.find((item) => shotMentionsScene(shot, item)) || all[0]
+  if (bound) {
+    // A shared fixed plate is also the preflight source. Avoid creating a new
+    // plate just because the local scene has no output of its own.
+    const key = 'scene:' + bound.id + '#output'
+    const pins = ['shotImage','shotFrames','shotBoard','shotVideo']
+      .map(kind => project.resourcePins?.[kind + ':' + shot.id]?.[key]?.assetId)
+    if (pins[0]?.startsWith('image_kb_') && pins.every(id=>id===pins[0])) {
+      return { ...bound, plateAssetId:pins[0] }
+    }
+    return bound
+  }
+  const linked = isSeriesProject(project.id)
+  if (linked && shot.sceneId) return
+  const wired = sceneFromVideoEdges(shot, project)
+  if (wired) return wired
+  const mentioned = all.filter(item => shotMentionsScene(shot, item))
+  if (linked) return mentioned.length === 1 ? mentioned[0] : undefined
+  return mentioned[0] || all[0]
 }
 
 export type ShotRefSlot = {

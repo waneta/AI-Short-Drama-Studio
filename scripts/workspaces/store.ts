@@ -134,9 +134,12 @@ export class WorkspaceStore {
     }
     return (await this.assets()).find(a=>a.id===id)
   }
-  async assetFile(id:string,thumb=false){
-    const meta=await this.asset(id);if(!meta)return
-    const dir=await this.assetDir(meta),relative=thumb?`thumbs/${meta.id}.jpg`:this.assetRelative(meta),parts=relative.split('/'),name=parts.pop()!
+  async assetFile(id:string,thumb=false,projectId?:string){
+    const project=projectId===undefined?undefined:await this.existingProjectDir(projectId)
+    if(projectId!==undefined&&!project)return
+    const meta=project?(await this.manifest(project)).find(item=>item.id===id&&item.projectId===projectId&&!item.library):await this.asset(id)
+    if(!meta)return
+    const dir=project??await this.assetDir(meta),relative=thumb?`thumbs/${meta.id}.jpg`:this.assetRelative(meta),parts=relative.split('/'),name=parts.pop()!
     const parent=await inside(dir,...parts),file=path.join(parent,name)
     const info=await stat(file).catch(error=>absent(error)?undefined:Promise.reject(error))
     if(!info)return
@@ -163,6 +166,7 @@ export class WorkspaceStore {
     if(receipt.bytes!==plan.bytes)throw Error('素材上传未完成')
     if(plan.thumbBytes!==undefined&&!(await readJson<{bytes:number}>(path.join(pending,'thumb.json'))).bytes&&plan.thumbBytes!==0)throw Error('缩略图上传未完成')
     const existing=await this.asset(plan.meta.id)
+    if(existing?.seriesArchive)throw Error('作品定稿不可覆盖')
     if(existing&&(existing.projectId!==plan.meta.projectId||!!existing.library!==!!plan.meta.library))throw Error('素材 ID 已属于其他项目')
     const dir=await this.assetDir(plan.meta),rel=this.assetRelative(plan.meta),parts=rel.split('/'),name=parts.pop()!,folder=await inside(dir,...parts)
     // Uploads finish before metadata is published. Existing files are replaced only here.
@@ -179,12 +183,14 @@ export class WorkspaceStore {
   })}
   updateAsset(id:string,patch:Partial<Asset>){return this.serial.run(async()=>{
     const meta=await this.asset(id);if(!meta)throw Error('素材不存在')
+    if(meta.seriesArchive)throw Error('作品定稿受保护')
     const next={...meta};for(const key of ['folderId','filename','tags'] as const)if(Object.hasOwn(patch,key))(next as any)[key]=key==='folderId'?(patch as any)[key]||undefined:(patch as any)[key]
     const dir=await this.assetDir(meta),all=await this.manifest(dir);all[all.findIndex(a=>a.id===id)]=next
     await atomicJson(path.join(dir,'assets','manifest.json'),all);return next
   })}
   deleteAsset(id:string){return this.serial.run(async()=>{
     const meta=await this.asset(id);if(!meta)return
+    if(meta.seriesArchive)throw Error('作品定稿受保护')
     const dir=await this.assetDir(meta),all=(await this.manifest(dir)).filter(a=>a.id!==id)
     await atomicJson(path.join(dir,'assets','manifest.json'),all)
     for(const file of [path.join(dir,this.assetRelative(meta)),path.join(dir,'thumbs',id+'.jpg')])await unlink(file).catch(error=>{if(!absent(error))throw error})

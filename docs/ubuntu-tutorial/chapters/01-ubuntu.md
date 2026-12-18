@@ -1,4 +1,4 @@
-# 第 01 章：在 Ubuntu 启动剧流
+# 第 01 章：在 Ubuntu 启动Mesa
 
 ## 本章目标
 
@@ -60,7 +60,7 @@ ComfyUI 在同一台机器的 `127.0.0.1:8188` 运行时：
 curl --noproxy '*' -fsS http://127.0.0.1:5173/comfy-local/system_stats
 ```
 
-预期返回系统与显卡的 JSON。浏览器通过剧流的固定目标代理访问 ComfyUI，无需开启 ComfyUI 的全来源 CORS，也无需把服务暴露到局域网。
+预期返回系统与显卡的 JSON。浏览器通过Mesa的固定目标代理访问 ComfyUI，无需开启 ComfyUI 的全来源 CORS，也无需把服务暴露到局域网。
 
 如果你的 ComfyUI 改到了 8189：
 

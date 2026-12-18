@@ -89,7 +89,7 @@ window.addEventListener('message', async (e) => {
     let timer: ReturnType<typeof setTimeout> | undefined
     async function persist() {
       await files.write('scene.json', parseSceneDocument(doc.value))
-      status.value = '已保存到剧流项目'
+      status.value = '已保存到Mesa项目'
       return true
     }
     async function save() {
@@ -108,9 +108,9 @@ window.addEventListener('message', async (e) => {
     }
     const model = {
       providerId: 'juliu',
-      providerLabel: '剧流',
+      providerLabel: 'Mesa',
       modelId: 'project',
-      label: '剧流当前文本模型',
+      label: 'Mesa当前文本模型',
     }
     const props = {
       loadModel,

@@ -6,7 +6,7 @@ import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager
 import type { PiEvent, PiRunInput, PiToolResult } from '../../src/services/assistant/piProtocol'
 import { ModelNetwork } from './modelNetwork'
 import { compatibleModelFetch, modelApi } from './modelFetch'
-import { modelFailureCode } from '../../src/services/assistant/modelFailure'
+import { modelFailureCode, publicModelError } from '../../src/services/assistant/modelFailure'
 import { ToolManager } from './tools'
 import { acquireSession, atomicJson, privateDirectory, readJson } from './storage'
 import { transcriptBinding, transcriptMatches, type TranscriptBinding } from './transcript'
@@ -197,7 +197,7 @@ export class PiAgentRuntime {
       } finally { signal.removeEventListener('abort', aborted) }
     } catch (error) {
       const message = signal.aborted ? abortError(signal).message : error instanceof Error ? error.message : String(error)
-      emit({ type: 'error', message, code: modelFailureCode(message) || 'provider' })
+      emit({ type: 'error', message:publicModelError(message, input.model.apiKey), code: modelFailureCode(message) || 'provider' })
     } finally {
       try {
         for (const pending of run.pending.values()) pending.finish(undefined, Error('本轮任务已结束'))

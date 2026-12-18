@@ -11,7 +11,7 @@ provide(routeLocationKey, workspaceRoute)
 watch(() => props.route, (route) => Object.assign(workspaceRoute, route), { flush: 'sync' })
 
 const showLayout = computed(() =>
-  !['home', 'studio', 'smart-speech', 'generation-stats'].includes(String(props.route.name))
+  !['home', 'knowledge', 'studio', 'smart-speech', 'generation-stats'].includes(String(props.route.name))
 )
 </script>
 

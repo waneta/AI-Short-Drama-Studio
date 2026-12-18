@@ -10,15 +10,18 @@ import { MediaBroker } from './mediaBroker'
 import { ProjectWriter } from './projectWriter'
 import { WorkspaceStore } from '../workspaces/store'
 import { workspaceMiddleware } from '../workspaces/web'
+import { pgMarker } from '../workspaces/knowledgePg'
 import { atomicJson,receive,validId } from '../workspaces/files'
 import { mergeProjectChanges } from '../../src/services/executor/merge'
 import { validateAnswer } from '../../src/services/assistant/decision'
-import { TERMINAL,type TaskInput } from '../../src/services/executor/protocol'
+import { analysisProject, TERMINAL,type TaskInput } from '../../src/services/executor/protocol'
 
 type Worker={context:string;token:string;seen:number;release:string;booted:boolean;cancelAt?:number}
 const safePublic=(value:any):any=>JSON.parse(JSON.stringify(value, (key,item)=>/^(?:apiKey|authorization|password|secret|credential)$/i.test(key)?undefined:item))
 async function body(req:IncomingMessage,max=32*1024**2) {const chunks:Buffer[]=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>max)throw Error('请求超过大小限制');chunks.push(Buffer.from(chunk))}return JSON.parse(Buffer.concat(chunks).toString())}
 export async function startTaskServer(options:{root:string;workspace:string;port?:number;secret?:string;maxWorkers?:number;onShutdown?:()=>void}) {
+ if((await pgMarker(path.join(options.workspace,'_shared','knowledge')))?.team)
+  throw Error('多人工作区需要启用按任务授权后再启动执行器。')
  const tasks=new TaskDatabase(options.root),secret=options.secret||randomBytes(32).toString('hex'),store=new WorkspaceStore(options.workspace),writer=new ProjectWriter(store,tasks),workspace=workspaceMiddleware(store),browser=new ExecutionBrowser(options.root)
  const workers=new Map<string,Worker>(),backends=new Map<string,any>(),starting=new Set<string>(),tokens=new Map<string,string>();let current='',closing=false,scheduling=false,draining=false;const launches=new Set<Promise<void>>()
  const media=new MediaBroker(tasks)
@@ -32,7 +35,7 @@ export async function startTaskServer(options:{root:string;workspace:string;port
    if(auth.length!==expected.length||!timingSafeEqual(Buffer.from(auth),Buffer.from(expected)))return json(403,{error:'本机任务服务需要凭据'})
    const url=new URL(req.url||'/','http://localhost'),route=url.pathname,taskId=String(req.headers['x-juliu-executor-task']||'')||undefined
    if(taskId&&!workers.has(taskId))return json(409,{error:'原工作进程已失效，未接受迟到的写入'})
-   if(route==='/__juliu-tasks/status')return json(200,{protocol:1,release:current,pid:process.pid,active:tasks.active().length,workers:workers.size,draining})
+   if(route==='/__juliu-tasks/status')return json(200,{protocol:1,release:current,pid:process.pid,active:tasks.active().length,workers:workers.size,draining,knowledgeAnalysis:true})
    if(route==='/__juliu-tasks/control'&&req.method==='POST'&&!taskId){
     const input=await body(req)
     if(input.action==='drain')draining=true
@@ -64,9 +67,15 @@ export async function startTaskServer(options:{root:string;workspace:string;port
    }
    if(route==='/__juliu-tasks/submit'&&req.method==='POST'){
     if(!current)throw Error('执行包尚未准备完成，请等待首次初始化')
-    const input=await body(req) as TaskInput;if(input.operation!=='library.generatePlay'&&!await store.project(input.projectId))throw Error('请先保存有效项目')
+    const input=await body(req) as TaskInput
+    if(input.operation==='knowledge.analyze'){
+     const workId=input.args?.[0]?.id
+     validId(workId)
+     if(input.projectId!==analysisProject(workId))throw Error('作品任务标识无效')
+    }else if(input.operation!=='library.generatePlay'&&!await store.project(input.projectId))throw Error('请先保存有效项目')
     const target=(value:TaskInput)=>value.operation==='assistant.runAssistantTurn'?value.project.agentState?.activeConversationId||'legacy':typeof value.args[0]==='string'?value.args[0]:value.args[0]?.id||''
     for(const prior of tasks.active())if(prior.projectId===input.projectId&&prior.operation===input.operation&&target(tasks.input(prior.id))===target(input)){
+     if(input.operation==='knowledge.analyze'&&tasks.input(prior.id).requestKey!==input.requestKey)throw Error('该作品已有后台分析，请查看任务中心。')
      if(input.operation==='assistant.runAssistantTurn'&&tasks.input(prior.id).args[1]!==input.args[1])throw Error('该对话已有后台任务，请等待完成或在后台任务面板停止后继续发送')
      return json(200,prior)
     }
@@ -117,7 +126,7 @@ export async function startTaskServer(options:{root:string;workspace:string;port
     if(workers.size+starting.size>=(options.maxWorkers||3))break;if(activeProjects.has(task.projectId))continue
     // Incorporate results produced while this task was queued. Use the previous
     // worker's delta, so edits already captured in the queued request still win.
-    if(!task.startedAt){
+    if(!task.startedAt&&task.operation!=='knowledge.analyze'){
      let shadow=tasks.open(tasks.row(task.id).shadow)
      const predecessors=tasks.db.prepare("SELECT id,shadow FROM tasks WHERE project_id=? AND id<>? AND status IN ('succeeded','failed','cancelled','interrupted','uncertain') ORDER BY updated").all(task.projectId,task.id)
      for(const previous of predecessors){const record=tasks.task(String(previous.id));if((record.finishedAt||0)>task.createdAt)shadow=mergeProjectChanges(tasks.input(String(previous.id)).project,tasks.open(previous.shadow),shadow)}

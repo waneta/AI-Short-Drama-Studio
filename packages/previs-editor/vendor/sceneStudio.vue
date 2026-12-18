@@ -314,7 +314,7 @@
           <button type="submit" class="sendPrompt" :disabled="sendDisabled" :aria-label="aiController ? '排队发送' : editingMessageId ? '重发消息' : '发送给 Agent'" :title="sendTitle"><icon-arrow-up :size="17" /></button>
           </div>
         </div>
-        <p v-if="!modelsLoading && !aiModels?.length" class="modelHint">{{ generateAi ? '请先在剧流设置中配置文本模型。' : '请在剧流设置中选择文本模型。' }}</p>
+        <p v-if="!modelsLoading && !aiModels?.length" class="modelHint">{{ generateAi ? '请先在Mesa设置中配置文本模型。' : '请在Mesa设置中选择文本模型。' }}</p>
         <p v-if="voiceActive" class="voiceStatus" role="status">{{ voiceState === 'stopping' ? '正在完成识别…' : '正在听，点击停止后发送' }}</p>
         <p v-if="imagesReading" class="imageStatus" role="status">正在读取图片…</p>
       </form>
@@ -4040,7 +4040,7 @@ async function runNextQueued() {
 }
 function notifyDone() {
   if (!window.document.hidden || typeof Notification === "undefined" || Notification.permission !== "granted") return;
-  try { new Notification("剧流", { body: "Agent 已完成回复" }); }
+  try { new Notification("Mesa", { body: "Agent 已完成回复" }); }
   catch { /* 有的环境只允许 Service Worker 发通知 */ }
 }
 function formatFileSize(bytes: number) {
@@ -5669,7 +5669,7 @@ async function hostPrevis({ script }: StudioEventInput<"editorPrevisScript">) {
 }
 async function hostExport({ items, longEdge, to }: StudioEventInput<"editorExport">) {
   const destination = to ?? (props.exportCanvas ? "canvas" : "files");
-  if (destination === "canvas" && !props.exportCanvas) throw new Error("请用剧流白模预演顶部的导出按钮将草图送回画布");
+  if (destination === "canvas" && !props.exportCanvas) throw new Error("请用Mesa白模预演顶部的导出按钮将草图送回画布");
   const files: File[] = [];
   fileSink = file => files.push(file);
   let result: Awaited<ReturnType<typeof runExport>>;
@@ -5690,7 +5690,7 @@ async function hostAgentChat(args: StudioEventInput<"editorAgentChat">): Promise
   if (performanceDraft.value) throw new Error("编辑器里正在画演绎路线，先完成或取消再发");
   if (locked.value) throw hostBusyError();
   const models = await hostEnsureModels();
-  if (!models.length) throw new Error("还没有可用的文本模型：先在剧流设置里添加模型");
+  if (!models.length) throw new Error("还没有可用的文本模型：先在Mesa设置里添加模型");
   const model = args.model ? hostFindModel(args.model, models) : selectedAiModel.value ?? models[0]!;
   // 先校验再切换，校验失败不改用户对话框里选的模型。
   const levels = model.reasoningLevels?.filter(level => Object.hasOwn(thinkingLabels, level)) ?? [];

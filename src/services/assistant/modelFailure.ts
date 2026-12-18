@@ -1,3 +1,11 @@
+/** Provider error bodies may echo a credential. Clean them before streaming
+ * or journaling failures. Never interpolate the secret as a regular expression. */
+export function publicModelError(message:string, key?:string) {
+  const literal=key?.trim()
+  const clean=literal?message.split(literal).join('[已隐藏]'):message
+  return clean.replace(/\bBearer\s+(?!\[已隐藏\])[^\s"',;)}\]]+/gi,'Bearer [已隐藏]')
+}
+
 /** Shared by the local runtime and browser; never imports Node or stores. */
 export type ModelFailureCode = 'length' | 'overloaded' | 'timeout' | 'network' | 'provider'
 export function modelFailureCode(message: string): ModelFailureCode | undefined {
